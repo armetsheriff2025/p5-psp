@@ -82,12 +82,13 @@ constexpr uint32_t kPm4EventWrite = 0x46u;
 constexpr uint32_t kPm4ReleaseMem = 0x49u;
 constexpr uint32_t kPm4SetShReg = 0x76u;
 
-// AMD GFX10 Compute SH register offsets (relative to SH base 0x2C00).
-constexpr uint32_t kShComputePgmLo = 0x200u;           // 0x2E00
-constexpr uint32_t kShComputeNumThreadX = 0x207u;      // 0x2E07..0x2E09 (X, Y, Z)
+// AMD GFX10 Compute SH register offsets (relative to SH base 0x2C00, verified against Mesa gfx10.json).
+constexpr uint32_t kShComputeStartX = 0x204u;          // 0x2E04..0x2E06 (START_X, Y, Z)
+constexpr uint32_t kShComputeNumThreadX = 0x207u;      // 0x2E07..0x2E09 (NUM_THREAD_X, Y, Z)
+constexpr uint32_t kShComputePgmLo = 0x20Cu;           // 0x2E0C..0x2E0D (PGM_LO, PGM_HI)
 constexpr uint32_t kShComputePgmRsrc1 = 0x212u;        // 0x2E12..0x2E13 (RSRC1, RSRC2)
-constexpr uint32_t kShComputeResourceLimits = 0x215u;  // 0x2E15
-constexpr uint32_t kShComputePgmRsrc3 = 0x228u;        // 0x2E28
+constexpr uint32_t kShComputeResourceLimits = 0x215u;  // 0x2E15..0x2E1A (LIMITS, SE0, SE1, TMPRING, SE2, SE3)
+constexpr uint32_t kShComputePgmRsrc3 = 0x228u;        // 0x2E28 (RSRC3)
 constexpr uint32_t kShComputeUserData0 = 0x240u;       // 0x2E40..0x2E4F
 
 // Independently compiled LLVM 21 (-target amdgcn-amd-amdhsa -mcpu=gfx1013 -O3) Wave32 compute kernel:
@@ -98,7 +99,8 @@ constexpr uint32_t kShComputeUserData0 = 0x240u;       // 0x2E40..0x2E4F
 constexpr uint32_t kProbeFillRsrc1 = 0xE0AF0040u;
 constexpr uint32_t kProbeFillRsrc2 = 0x0000008Cu;
 constexpr uint32_t kProbeFillRsrc3 = 0x00000000u;
-constexpr uint32_t kDispatchInitiatorWave32 = 0x00008001u;
+// COMPUTE_SHADER_EN (bit 0) | FORCE_START_AT_000 (bit 2) | CS_W32_EN (bit 15)
+constexpr uint32_t kDispatchInitiatorWave32 = 0x00008005u;
 
 constexpr uint32_t kGfx1013ProbeFillIsa[18] = {
     0xBFA10001u,               // s_clause 0x1
@@ -186,7 +188,7 @@ struct ProbeArenaLayout {
 void run_ps5_gpu_probe(Ps5GpuProbeReport& out_report) noexcept {
     out_report = Ps5GpuProbeReport{};
 #ifdef P5PSP_PLATFORM_PS5
-    log_info("GPU Probe (M5.1f): starting sceAgcInit + 8dw RELEASE_MEM PS5 RDNA2 (gfx1013) probe...");
+    log_info("GPU Probe (M5.1g): starting sceAgcInit + 8dw RELEASE_MEM + gfx1013 CS64 probe...");
 
     using AgcInitFn = int32_t (*)(void*, uint32_t);
     using SubmitDcbFn = int32_t (*)(const AgcDcbSubmitDesc*);
@@ -317,20 +319,24 @@ void run_ps5_gpu_probe(Ps5GpuProbeReport& out_report) noexcept {
         const uint64_t fence_cs_addr = reinterpret_cast<uint64_t>(const_cast<uint64_t*>(&arena->fence_cs));
 
         uint32_t* c = arena->dcb_compute;
+        const uint32_t start_xyz[3] = {0u, 0u, 0u};
+        c = emit_set_sh_reg_compute(c, kShComputeStartX, start_xyz, 3u);
+
+        const uint32_t num_threads[3] = {32u, 1u, 1u};
+        c = emit_set_sh_reg_compute(c, kShComputeNumThreadX, num_threads, 3u);
+
         const uint32_t pgm_regs[2] = {
             static_cast<uint32_t>(shader_addr >> 8),
             static_cast<uint32_t>(shader_addr >> 40),
         };
         c = emit_set_sh_reg_compute(c, kShComputePgmLo, pgm_regs, 2u);
 
-        const uint32_t num_threads[3] = {32u, 1u, 1u};
-        c = emit_set_sh_reg_compute(c, kShComputeNumThreadX, num_threads, 3u);
-
         const uint32_t rsrc12[2] = {kProbeFillRsrc1, kProbeFillRsrc2};
         c = emit_set_sh_reg_compute(c, kShComputePgmRsrc1, rsrc12, 2u);
 
-        const uint32_t res_limits = 0u;
-        c = emit_set_sh_reg_compute(c, kShComputeResourceLimits, &res_limits, 1u);
+        // RESOURCE_LIMITS=0, DESTINATION_EN_SE0=0xFFFFFFFF, SE1=0xFFFFFFFF, TMPRING_SIZE=0, SE2=0xFFFFFFFF, SE3=0xFFFFFFFF
+        const uint32_t res_and_se[6] = {0u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0u, 0xFFFFFFFFu, 0xFFFFFFFFu};
+        c = emit_set_sh_reg_compute(c, kShComputeResourceLimits, res_and_se, 6u);
 
         const uint32_t rsrc3 = kProbeFillRsrc3;
         c = emit_set_sh_reg_compute(c, kShComputePgmRsrc3, &rsrc3, 1u);
