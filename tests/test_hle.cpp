@@ -1909,3 +1909,132 @@ P5_TEST(hle_ms0_file_io_and_utility_savedata_roundtrip) {
     p5psp::platform::set_persistent_root_dir(prev_root.c_str());
     fs::remove_all(root, ec);
 }
+
+P5_TEST(dualsense_right_stick_remapping_deadzones_and_overlay_select) {
+    using namespace p5psp::hle;
+    using namespace p5psp::platform;
+
+    // 1. Deadzone clamping and rescaling.
+    {
+        PadState pad{};
+        pad.lx = 136u;  // within default deadzone 14 -> snaps to 128
+        pad.ly = 120u;
+        CtrlRemapConfig cfg{};
+        cfg.right_stick_mode = RightStickMode::Off;
+        cfg.left_deadzone = 14u;
+        const CtrlSnapshot out = map_pad_to_psp_ctrl(pad, cfg);
+        P5_EXPECT_EQ(out.lx, 128u);
+        P5_EXPECT_EQ(out.ly, 128u);
+
+        pad.lx = 0u;
+        pad.ly = 255u;
+        const CtrlSnapshot ext = map_pad_to_psp_ctrl(pad, cfg);
+        P5_EXPECT_EQ(ext.lx, 0u);
+        P5_EXPECT_EQ(ext.ly, 255u);
+    }
+
+    // 2. RightStickMode::DPadCamera injects D-pad camera directions past threshold.
+    {
+        PadState pad{};
+        pad.rx = 128u - 60u;
+        pad.ry = 128u + 60u;
+        CtrlRemapConfig cfg{};
+        cfg.right_stick_mode = RightStickMode::DPadCamera;
+        cfg.right_threshold = 48u;
+        const CtrlSnapshot out = map_pad_to_psp_ctrl(pad, cfg);
+        P5_EXPECT_TRUE((out.buttons & kPspCtrlLeft) != 0u);
+        P5_EXPECT_TRUE((out.buttons & kPspCtrlDown) != 0u);
+        P5_EXPECT_TRUE((out.buttons & (kPspCtrlRight | kPspCtrlUp)) == 0u);
+    }
+
+    // 3. RightStickMode::FaceCamera injects Square/Circle/Triangle/Cross.
+    {
+        PadState pad{};
+        pad.rx = 220u;
+        pad.ry = 20u;
+        CtrlRemapConfig cfg{};
+        cfg.right_stick_mode = RightStickMode::FaceCamera;
+        cfg.right_threshold = 48u;
+        const CtrlSnapshot out = map_pad_to_psp_ctrl(pad, cfg);
+        P5_EXPECT_TRUE((out.buttons & kPspCtrlCircle) != 0u);
+        P5_EXPECT_TRUE((out.buttons & kPspCtrlTriangle) != 0u);
+        P5_EXPECT_TRUE((out.buttons & (kPspCtrlSquare | kPspCtrlCross)) == 0u);
+    }
+
+    // 4. RightStickMode::SwapSticks routes DualSense right stick to PSP analog nub.
+    {
+        PadState pad{};
+        pad.lx = 10u;
+        pad.ly = 240u;
+        pad.rx = 255u;
+        pad.ry = 0u;
+        CtrlRemapConfig cfg{};
+        cfg.right_stick_mode = RightStickMode::SwapSticks;
+        cfg.left_deadzone = 12u;
+        const CtrlSnapshot out = map_pad_to_psp_ctrl(pad, cfg);
+        P5_EXPECT_EQ(out.lx, 255u);
+        P5_EXPECT_EQ(out.ly, 0u);
+    }
+
+    // 5. reserve_touchpad_for_overlay reserves Touchpad for overlay and maps L2+Options -> Select.
+    {
+        CtrlRemapConfig cfg{};
+        cfg.reserve_touchpad_for_overlay = true;
+
+        PadState tp_only{};
+        tp_only.buttons = kPadTouchPad;
+        P5_EXPECT_EQ(map_pad_to_psp_ctrl(tp_only, cfg).buttons, 0u);
+
+        PadState opt_only{};
+        opt_only.buttons = kPadOptions;
+        P5_EXPECT_EQ(map_pad_to_psp_ctrl(opt_only, cfg).buttons, kPspCtrlStart);
+
+        PadState l2_opt{};
+        l2_opt.buttons = kPadL2 | kPadOptions;
+        const CtrlSnapshot sel = map_pad_to_psp_ctrl(l2_opt, cfg);
+        P5_EXPECT_TRUE((sel.buttons & kPspCtrlSelect) != 0u);
+        P5_EXPECT_TRUE((sel.buttons & kPspCtrlStart) == 0u);
+
+        // Legacy 1-arg mapping keeps Touchpad -> Select.
+        P5_EXPECT_TRUE((map_pad_to_psp_ctrl(tp_only).buttons & kPspCtrlSelect) != 0u);
+    }
+}
+
+P5_TEST(sas_peak_amplitude_tracks_active_voices_and_silence) {
+    PspMemory mem;
+    p5psp::audio::PspSasEngine sas;
+    sas.init(128u, 32u, 0u, 44100u);
+
+    constexpr uint32_t kPcmAddr = 0x08900000u;
+    constexpr uint32_t kOutAddr = 0x08910000u;
+    for (uint32_t i = 0u; i < 256u; ++i) {
+        const int16_t s = ((i & 1u) == 0u) ? 20000 : -20000;
+        mem.write16(kPcmAddr + i * 2u, static_cast<uint16_t>(s));
+    }
+
+    // Silent render yields peak 0 even when mix_existing has loud BGM samples in out buffer.
+    for (uint32_t i = 0u; i < 128u; ++i) {
+        mem.write16(kOutAddr + i * 4u, static_cast<uint16_t>(18000));
+        mem.write16(kOutAddr + i * 4u + 2u, static_cast<uint16_t>(-18000));
+    }
+    sas.render(mem, kOutAddr, true, 0x1000, 0x1000);
+    P5_EXPECT_EQ(sas.last_peak_amplitude(), 0u);
+    P5_EXPECT_EQ(sas.consume_peak_amplitude(), 0u);
+
+    // Active PCM SFX voice produces strong peak amplitude and consume resets accumulator.
+    sas.set_voice_pcm(0u, kPcmAddr, 256u, 0);
+    sas.set_pitch(0u, p5psp::audio::PspSasEngine::kUnityPitch);
+    sas.set_volume(0u, 0x1000, 0x1000, 0, 0);
+    sas.key_on(0u);
+    sas.render(mem, kOutAddr, false);
+    P5_EXPECT_TRUE(sas.last_peak_amplitude() >= 15000u);
+    const uint16_t consumed = sas.consume_peak_amplitude();
+    P5_EXPECT_TRUE(consumed >= 15000u);
+    P5_EXPECT_EQ(sas.consume_peak_amplitude(), 0u);
+
+    // After key-off and instant release, peak drops back to 0.
+    sas.key_off(0u);
+    sas.render(mem, kOutAddr, false);
+    sas.render(mem, kOutAddr, false);
+    P5_EXPECT_EQ(sas.last_peak_amplitude(), 0u);
+}

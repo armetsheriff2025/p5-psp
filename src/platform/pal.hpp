@@ -99,6 +99,15 @@ bool init_pad() noexcept;
 /// Release platform controller handle cleanly.
 void shutdown_pad() noexcept;
 
+/// Drive DualSense vibration motors (0..255 each; cached to avoid redundant IPC calls).
+void set_pad_vibration(uint8_t small_motor, uint8_t large_motor) noexcept;
+
+/// Set DualSense lightbar RGB color (cached to avoid redundant IPC calls).
+void set_pad_lightbar(uint8_t r, uint8_t g, uint8_t b) noexcept;
+
+/// Restore DualSense lightbar to the system default color.
+void reset_pad_lightbar() noexcept;
+
 inline constexpr uint32_t kAudioSampleRate = 48000u;
 inline constexpr uint32_t kAudioGrainFrames = 256u;
 

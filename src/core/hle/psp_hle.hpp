@@ -81,7 +81,23 @@ struct CtrlSnapshot {
     uint8_t ly = 128u;
 };
 
+enum class RightStickMode : uint8_t {
+    Off = 0u,
+    DPadCamera = 1u,
+    FaceCamera = 2u,
+    SwapSticks = 3u,
+};
+
+struct CtrlRemapConfig {
+    RightStickMode right_stick_mode = RightStickMode::Off;
+    uint8_t left_deadzone = 0u;
+    uint8_t right_threshold = 48u;
+    bool reserve_touchpad_for_overlay = false;
+};
+
 /// Map a platform DualSense / host PadState into standard PSP SCE_CTRL_* buttons + analog stick.
+[[nodiscard]] CtrlSnapshot map_pad_to_psp_ctrl(const platform::PadState& pad,
+                                                const CtrlRemapConfig& cfg) noexcept;
 [[nodiscard]] CtrlSnapshot map_pad_to_psp_ctrl(const platform::PadState& pad) noexcept;
 
 using HleLogFn = void (*)(const char* line, void* user_data) noexcept;
@@ -131,6 +147,7 @@ public:
     [[nodiscard]] const gpu::PspGe& ge() const noexcept { return ge_; }
     [[nodiscard]] gpu::PspGe& ge_mut() noexcept { return ge_; }
     [[nodiscard]] const audio::PspSasEngine& sas() const noexcept { return sas_; }
+    [[nodiscard]] audio::PspSasEngine& sas_mut() noexcept { return sas_; }
     [[nodiscard]] const audio::PspAtracEngine& atrac() const noexcept { return atrac_; }
     [[nodiscard]] bool exit_requested() const noexcept { return exit_requested_; }
     [[nodiscard]] bool cpu_halted() const noexcept { return cpu_halted_; }

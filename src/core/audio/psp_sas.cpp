@@ -44,6 +44,8 @@ void PspSasEngine::reset() noexcept {
     output_mode_ = 0u;
     sample_rate_ = 44100u;
     samples_rendered_ = 0u;
+    last_peak_amplitude_ = 0u;
+    peak_since_consume_ = 0u;
 }
 
 void PspSasEngine::init(uint32_t grain, uint32_t max_voices, uint32_t output_mode, uint32_t sample_rate) noexcept {
@@ -455,6 +457,8 @@ void PspSasEngine::render(core::PspMemory& mem,
         std::memset(mix_r, 0, n * sizeof(int32_t));
     }
 
+    int32_t sas_voice_peak = 0;
+
     for (uint32_t vi = 0u; vi < max_voices_; ++vi) {
         Voice& v = voices_[vi];
         if (!v.playing || v.paused || v.ended || v.type == VoiceType::None) {
@@ -483,8 +487,16 @@ void PspSasEngine::render(core::PspMemory& mem,
             const int32_t env15 = v.env_height >> 15;  // 0..32768
             const int32_t scaled = (interp * env15) >> 15;
 
-            mix_l[i] += (scaled * vl) >> 12;
-            mix_r[i] += (scaled * vr) >> 12;
+            const int32_t dl = (scaled * vl) >> 12;
+            const int32_t dr = (scaled * vr) >> 12;
+            mix_l[i] += dl;
+            mix_r[i] += dr;
+            if (mix_existing) {
+                const int32_t al = (dl < 0) ? -dl : dl;
+                const int32_t ar = (dr < 0) ? -dr : dr;
+                if (al > sas_voice_peak) sas_voice_peak = al;
+                if (ar > sas_voice_peak) sas_voice_peak = ar;
+            }
 
             v.frac_pos += v.pitch;
             while (v.frac_pos >= kUnityPitch) {
@@ -496,18 +508,38 @@ void PspSasEngine::render(core::PspMemory& mem,
         }
     }
 
+    int32_t out_peak = 0;
     if (raw) {
         for (uint32_t i = 0u; i < n; ++i) {
             const int16_t ol = clamp_s16(mix_l[i]);
             const int16_t or_ = clamp_s16(mix_r[i]);
+            if (!mix_existing) {
+                const int32_t al = (ol < 0) ? -static_cast<int32_t>(ol) : static_cast<int32_t>(ol);
+                const int32_t ar = (or_ < 0) ? -static_cast<int32_t>(or_) : static_cast<int32_t>(or_);
+                if (al > out_peak) out_peak = al;
+                if (ar > out_peak) out_peak = ar;
+            }
             std::memcpy(raw + i * 4u, &ol, 2u);
             std::memcpy(raw + i * 4u + 2u, &or_, 2u);
         }
     } else {
         for (uint32_t i = 0u; i < n; ++i) {
-            mem.write16(out_addr + i * 4u, static_cast<uint16_t>(clamp_s16(mix_l[i])));
-            mem.write16(out_addr + i * 4u + 2u, static_cast<uint16_t>(clamp_s16(mix_r[i])));
+            const int16_t ol = clamp_s16(mix_l[i]);
+            const int16_t or_ = clamp_s16(mix_r[i]);
+            if (!mix_existing) {
+                const int32_t al = (ol < 0) ? -static_cast<int32_t>(ol) : static_cast<int32_t>(ol);
+                const int32_t ar = (or_ < 0) ? -static_cast<int32_t>(or_) : static_cast<int32_t>(or_);
+                if (al > out_peak) out_peak = al;
+                if (ar > out_peak) out_peak = ar;
+            }
+            mem.write16(out_addr + i * 4u, static_cast<uint16_t>(ol));
+            mem.write16(out_addr + i * 4u + 2u, static_cast<uint16_t>(or_));
         }
+    }
+    const int32_t grain_peak = std::min<int32_t>(mix_existing ? sas_voice_peak : out_peak, 32767);
+    last_peak_amplitude_ = static_cast<uint16_t>(grain_peak);
+    if (last_peak_amplitude_ > peak_since_consume_) {
+        peak_since_consume_ = last_peak_amplitude_;
     }
     samples_rendered_ += n;
 }

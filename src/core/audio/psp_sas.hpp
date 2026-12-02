@@ -58,6 +58,17 @@ public:
 
     [[nodiscard]] uint64_t samples_rendered() const noexcept { return samples_rendered_; }
 
+    /// Peak absolute SAS sample amplitude [0..32767] from the most recent render() grain.
+    [[nodiscard]] uint16_t last_peak_amplitude() const noexcept { return last_peak_amplitude_; }
+
+    /// Return and clear the maximum SAS peak amplitude observed since the previous call
+    /// (ideal for 60 Hz frame-paced DualSense SFX rumble envelopes).
+    [[nodiscard]] uint16_t consume_peak_amplitude() noexcept {
+        const uint16_t peak = peak_since_consume_;
+        peak_since_consume_ = 0u;
+        return peak;
+    }
+
 private:
     enum class VoiceType : uint8_t {
         None = 0,
@@ -137,6 +148,8 @@ private:
     uint32_t output_mode_ = 0u;
     uint32_t sample_rate_ = 44100u;
     uint64_t samples_rendered_ = 0u;
+    uint16_t last_peak_amplitude_ = 0u;
+    uint16_t peak_since_consume_ = 0u;
 };
 
 }  // namespace p5psp::audio

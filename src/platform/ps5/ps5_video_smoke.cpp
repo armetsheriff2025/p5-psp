@@ -138,7 +138,7 @@ struct Glyph {
     std::array<std::uint8_t, 7> rows;
 };
 
-constexpr std::array<Glyph, 51> kGlyphs{{
+constexpr std::array<Glyph, 53> kGlyphs{{
     {' ', {0, 0, 0, 0, 0, 0, 0}},
     {'-', {0, 0, 0, 31, 0, 0, 0}},
     {'_', {0, 0, 0, 0, 0, 0, 31}},
@@ -146,6 +146,8 @@ constexpr std::array<Glyph, 51> kGlyphs{{
     {',', {0, 0, 0, 0, 12, 12, 8}},
     {':', {0, 12, 12, 0, 12, 12, 0}},
     {'/', {1, 2, 2, 4, 8, 8, 16}},
+    {'%', {25, 25, 2, 4, 8, 19, 19}},
+    {'&', {12, 18, 20, 8, 21, 18, 13}},
     {'=', {0, 0, 31, 0, 31, 0, 0}},
     {'+', {0, 4, 4, 31, 4, 4, 0}},
     {'[', {14, 8, 8, 8, 8, 8, 14}},
@@ -775,6 +777,37 @@ RenderMode next_render_mode(RenderMode mode) noexcept {
     return RenderMode::Hd15x;
 }
 
+RenderMode prev_render_mode(RenderMode mode) noexcept {
+    switch (mode) {
+        case RenderMode::Hd15x: return RenderMode::Native1x;
+        case RenderMode::Hd2x: return RenderMode::Hd15x;
+        case RenderMode::Native1x: return RenderMode::Hd2x;
+    }
+    return RenderMode::Hd15x;
+}
+
+const char* right_stick_mode_label(std::uint8_t mode) noexcept {
+    switch (mode) {
+        case 1u: return "D-PAD CAMERA";
+        case 2u: return "FACE CAMERA";
+        case 3u: return "SWAP STICKS";
+        default: return "OFF";
+    }
+}
+
+std::uint8_t step_rumble_preset(std::uint8_t current, int delta) noexcept {
+    constexpr std::uint8_t kPresets[4] = {0u, 30u, 60u, 100u};
+    int idx = 2;
+    for (int i = 0; i < 4; ++i) {
+        if (current <= kPresets[i]) {
+            idx = i;
+            break;
+        }
+    }
+    idx = (idx + delta + 4) % 4;
+    return kPresets[idx];
+}
+
 void apply_render_mode(p5psp::gpu::PspGe& ge, RenderMode mode) noexcept {
     ge.set_hd_enabled(true);
     switch (mode) {
@@ -1154,7 +1187,7 @@ void draw_game_hud_frame(std::uint32_t* ps5_fb, const char* title) noexcept {
     char header[112];
     std::snprintf(header, sizeof(header), "P5PSP // %s", title);
     draw_text(ps5_fb, 240u, 36u, header, 5u, white);
-    draw_text(ps5_fb, 240u, 86u, "R3: 4X ZOOM   L3: 1.5X/2X/1X   L3+R3 OR L1+R1+OPT: MENU", 3u, accent);
+    draw_text(ps5_fb, 240u, 86u, "TOUCHPAD: MENU   R3: ZOOM   L3: RES   L2+OPT: SELECT", 3u, accent);
 }
 
 void draw_game_hud_footer(std::uint32_t* ps5_fb,
@@ -1185,6 +1218,274 @@ void draw_game_hud_footer(std::uint32_t* ps5_fb,
     draw_text(ps5_fb, 240u, 982u, status, 3u, dim);
 }
 
+// Fast SWAR 50% darken over RDNA2 tiled framebuffer memory (layout-preserving).
+void darken_tiled_frame_copy(std::uint32_t* dst, const std::uint32_t* src) noexcept {
+    constexpr std::size_t kWordCount = kActiveFrameBytes / sizeof(std::uint32_t);
+    for (std::size_t i = 0u; i < kWordCount; ++i) {
+        dst[i] = ((src[i] >> 1) & 0x007F7F7Fu) | 0xFF000000u;
+    }
+}
+
+void darken_tiled_frame_inplace(std::uint32_t* pixels) noexcept {
+    constexpr std::size_t kWordCount = kActiveFrameBytes / sizeof(std::uint32_t);
+    for (std::size_t i = 0u; i < kWordCount; ++i) {
+        pixels[i] = ((pixels[i] >> 1) & 0x007F7F7Fu) | 0xFF000000u;
+    }
+}
+
+void draw_pause_overlay_card(std::uint32_t* ps5_fb,
+                             const char* title,
+                             const char* disc_id,
+                             std::size_t selected,
+                             bool fullscreen_4x,
+                             RenderMode render_mode,
+                             const p5psp::core::GameConfig& game_cfg,
+                             const char* overlay_msg) noexcept {
+    constexpr unsigned kCardX = 340u;
+    constexpr unsigned kCardY = 140u;
+    constexpr unsigned kCardW = 1240u;
+    constexpr unsigned kCardH = 800u;
+
+    const std::uint32_t border = rgba(155, 92, 255);
+    const std::uint32_t card_bg = rgba(15, 22, 42);
+    const std::uint32_t row_hi = rgba(44, 34, 88);
+    const std::uint32_t white = rgba(242, 247, 255);
+    const std::uint32_t dim = rgba(164, 182, 212);
+    const std::uint32_t accent = rgba(66, 224, 140);
+    const std::uint32_t warn_col = rgba(255, 198, 88);
+
+    fill_rect(ps5_fb, kCardX - 4u, kCardY - 4u, kCardW + 8u, kCardH + 8u, border);
+    fill_rect(ps5_fb, kCardX, kCardY, kCardW, kCardH, card_bg);
+    fill_rect(ps5_fb, kCardX + 36u, kCardY + 112u, kCardW - 72u, 4u, border);
+
+    char hdr[96];
+    std::snprintf(hdr, sizeof(hdr), "PSP PRO MENU // %s", title);
+    draw_text(ps5_fb, kCardX + 36u, kCardY + 32u, hdr, 4u, white);
+
+    char sub[96];
+    std::snprintf(sub, sizeof(sub), "DISC:%s   CFG AUTO-SAVED TO /DOWNLOAD0", disc_id);
+    draw_text(ps5_fb, kCardX + 36u, kCardY + 76u, sub, 3u, dim);
+
+    char rows[7][96]{};
+    std::snprintf(rows[0], sizeof(rows[0]), "RESUME GAME");
+    std::snprintf(rows[1], sizeof(rows[1]), "RESOLUTION: < %s >", render_mode_menu_label(render_mode));
+    std::snprintf(rows[2],
+                  sizeof(rows[2]),
+                  "DISPLAY ZOOM: < %s >",
+                  fullscreen_4x ? "4X FULLSCREEN (1080P)" : "3X CENTERED + HUD");
+    std::snprintf(rows[3],
+                  sizeof(rows[3]),
+                  "RIGHT STICK: < %s >",
+                  right_stick_mode_label(game_cfg.right_stick_mode));
+    std::snprintf(rows[4],
+                  sizeof(rows[4]),
+                  "DUALSENSE RUMBLE: < %u%% >",
+                  static_cast<unsigned>(game_cfg.rumble_strength));
+    std::snprintf(rows[5], sizeof(rows[5]), "EXPORT SAVES & CONFIGS");
+    std::snprintf(rows[6], sizeof(rows[6]), "RETURN TO LAUNCHER");
+
+    for (std::size_t i = 0u; i < 7u; ++i) {
+        const unsigned ry = kCardY + 144u + static_cast<unsigned>(i) * 74u;
+        const bool is_sel = (i == selected);
+        if (is_sel) {
+            fill_rect(ps5_fb, kCardX + 32u, ry - 10u, kCardW - 64u, 52u, row_hi);
+        }
+        char line[104];
+        std::snprintf(line, sizeof(line), "%s %s", is_sel ? ">" : " ", rows[i]);
+        draw_text(ps5_fb, kCardX + 48u, ry, line, 4u, is_sel ? accent : dim);
+    }
+
+    fill_rect(ps5_fb, kCardX + 36u, kCardY + kCardH - 118u, kCardW - 72u, 3u, border);
+    draw_text(ps5_fb, kCardX + 36u, kCardY + kCardH - 96u, overlay_msg, 3u, warn_col);
+    draw_text(ps5_fb,
+              kCardX + 36u,
+              kCardY + kCardH - 52u,
+              "UP/DOWN: SELECT   LEFT/RIGHT/X: CHANGE   O/TOUCHPAD: RESUME",
+              3u,
+              white);
+}
+
+// In-game Touchpad quick pause overlay. Returns true if user chose "RETURN TO LAUNCHER".
+bool run_ingame_pause_overlay(int video,
+                              std::uint32_t* frame0,
+                              std::uint32_t* frame1,
+                              std::uint32_t& active_buf,
+                              std::int64_t& flip_arg,
+                              const char* title,
+                              const char* disc_id,
+                              p5psp::core::GameConfig& game_cfg,
+                              bool& fullscreen_4x,
+                              RenderMode& render_mode) noexcept {
+    p5psp::platform::clear_audio_queue();
+    p5psp::platform::set_pad_vibration(0u, 0u);
+    p5psp::platform::set_pad_lightbar(150u, 80u, 255u);
+
+    std::size_t selected = 0u;
+    char overlay_msg[128]{};
+    std::snprintf(overlay_msg, sizeof(overlay_msg), "PAUSED  (L2+OPTIONS SENDS PSP SELECT IN-GAME)");
+
+    // Dim the currently displayed live frame into the back buffer, flip once, then dim the old front buffer.
+    std::uint32_t* front_ptr = (active_buf == 0u) ? frame0 : frame1;
+    std::uint32_t back_buf = 1u - active_buf;
+    std::uint32_t* back_ptr = (back_buf == 0u) ? frame0 : frame1;
+    darken_tiled_frame_copy(back_ptr, front_ptr);
+    draw_pause_overlay_card(back_ptr, title, disc_id, selected, fullscreen_4x, render_mode, game_cfg, overlay_msg);
+    flush_range_parallel(back_ptr, kActiveFrameBytes);
+    if (sceVideoOutSubmitFlip(video, static_cast<std::int32_t>(back_buf), 1, flip_arg++) == 0) {
+        active_buf = back_buf;
+    }
+    (void)sceVideoOutWaitVblank(video);
+    darken_tiled_frame_inplace(front_ptr);
+
+    p5psp::platform::PadState prev_pad = p5psp::platform::poll_pad();
+    bool wait_touchpad_release = (prev_pad.buttons & p5psp::platform::kPadTouchPad) != 0u;
+    std::uint32_t test_rumble_frames = 0u;
+    bool exit_to_launcher = false;
+
+    for (;;) {
+        const auto pad = p5psp::platform::poll_pad();
+        if (wait_touchpad_release && (pad.buttons & p5psp::platform::kPadTouchPad) == 0u) {
+            wait_touchpad_release = false;
+        }
+        const std::uint32_t pressed = pad.buttons & ~prev_pad.buttons;
+        prev_pad = pad;
+
+        if (test_rumble_frames > 0u) {
+            --test_rumble_frames;
+            if (test_rumble_frames == 0u) {
+                p5psp::platform::set_pad_vibration(0u, 0u);
+            }
+        }
+
+        if ((pressed & p5psp::platform::kPadCircle) != 0u ||
+            (!wait_touchpad_release && (pressed & p5psp::platform::kPadTouchPad) != 0u)) {
+            exit_to_launcher = false;
+            break;
+        }
+
+        bool redraw = false;
+        bool config_changed = false;
+
+        if ((pressed & p5psp::platform::kPadUp) != 0u) {
+            selected = (selected == 0u) ? 6u : (selected - 1u);
+            redraw = true;
+        } else if ((pressed & p5psp::platform::kPadDown) != 0u) {
+            selected = (selected + 1u) % 7u;
+            redraw = true;
+        }
+
+        const bool act_left = (pressed & p5psp::platform::kPadLeft) != 0u;
+        const bool act_right = (pressed & p5psp::platform::kPadRight) != 0u;
+        const bool act_cross = (pressed & p5psp::platform::kPadCross) != 0u;
+
+        if (act_left || act_right || act_cross) {
+            const int dir = act_left ? -1 : 1;
+            switch (selected) {
+                case 0u:
+                    if (act_cross) {
+                        exit_to_launcher = false;
+                        goto overlay_done;
+                    }
+                    break;
+                case 1u:
+                    render_mode = (dir < 0) ? prev_render_mode(render_mode) : next_render_mode(render_mode);
+                    apply_render_mode(g_hle.ge_mut(), render_mode);
+                    game_cfg.render_mode = static_cast<std::uint8_t>(render_mode);
+                    std::snprintf(overlay_msg, sizeof(overlay_msg), "RESOLUTION -> %s", render_mode_menu_label(render_mode));
+                    config_changed = true;
+                    redraw = true;
+                    break;
+                case 2u:
+                    fullscreen_4x = !fullscreen_4x;
+                    game_cfg.fullscreen_zoom = fullscreen_4x ? 1u : 0u;
+                    std::snprintf(overlay_msg,
+                                  sizeof(overlay_msg),
+                                  "DISPLAY ZOOM -> %s",
+                                  fullscreen_4x ? "4X FULLSCREEN" : "3X CENTERED + HUD");
+                    config_changed = true;
+                    redraw = true;
+                    break;
+                case 3u:
+                    game_cfg.right_stick_mode = static_cast<std::uint8_t>((game_cfg.right_stick_mode + dir + 4) % 4);
+                    std::snprintf(overlay_msg,
+                                  sizeof(overlay_msg),
+                                  "RIGHT STICK -> %s",
+                                  right_stick_mode_label(game_cfg.right_stick_mode));
+                    config_changed = true;
+                    redraw = true;
+                    break;
+                case 4u:
+                    game_cfg.rumble_strength = step_rumble_preset(game_cfg.rumble_strength, dir);
+                    std::snprintf(overlay_msg,
+                                  sizeof(overlay_msg),
+                                  "DUALSENSE RUMBLE -> %u%%",
+                                  static_cast<unsigned>(game_cfg.rumble_strength));
+                    if (game_cfg.rumble_strength > 0u) {
+                        const std::uint8_t pulse = static_cast<std::uint8_t>((game_cfg.rumble_strength * 140u) / 100u);
+                        p5psp::platform::set_pad_vibration(pulse, 0u);
+                        test_rumble_frames = 8u;
+                    } else {
+                        p5psp::platform::set_pad_vibration(0u, 0u);
+                        test_rumble_frames = 0u;
+                    }
+                    config_changed = true;
+                    redraw = true;
+                    break;
+                case 5u:
+                    if (act_cross) {
+                        char dst[128]{};
+                        const std::size_t n = p5psp::core::export_persistent_backup(nullptr, dst, sizeof(dst));
+                        std::snprintf(overlay_msg, sizeof(overlay_msg), "EXPORTED %zu FILES -> %s", n, dst);
+                        p5psp::platform::log_info(overlay_msg);
+                        redraw = true;
+                    }
+                    break;
+                case 6u:
+                    if (act_cross) {
+                        exit_to_launcher = true;
+                        goto overlay_done;
+                    }
+                    break;
+                default:
+                    break;
+            }
+        }
+
+        if (config_changed) {
+            (void)p5psp::core::save_game_config(disc_id, game_cfg);
+        }
+
+        if (redraw) {
+            back_buf = 1u - active_buf;
+            back_ptr = (back_buf == 0u) ? frame0 : frame1;
+            draw_pause_overlay_card(
+                back_ptr, title, disc_id, selected, fullscreen_4x, render_mode, game_cfg, overlay_msg);
+            flush_range_parallel(back_ptr, kActiveFrameBytes);
+            if (sceVideoOutSubmitFlip(video, static_cast<std::int32_t>(back_buf), 1, flip_arg++) == 0) {
+                active_buf = back_buf;
+            }
+        }
+
+        (void)sceVideoOutWaitVblank(video);
+    }
+
+overlay_done:
+    p5psp::platform::set_pad_vibration(0u, 0u);
+    p5psp::platform::clear_audio_queue();
+    for (int i = 0; i < 15; ++i) {
+        const auto p = p5psp::platform::poll_pad();
+        if ((p.buttons & (p5psp::platform::kPadCross | p5psp::platform::kPadCircle |
+                          p5psp::platform::kPadTouchPad)) == 0u) {
+            break;
+        }
+        (void)sceVideoOutWaitVblank(video);
+    }
+    if (!exit_to_launcher) {
+        p5psp::platform::set_pad_lightbar(32u, 210u, 120u);
+    }
+    return exit_to_launcher;
+}
+
 void run_live_hle_loop(int video,
                        std::uint32_t* frame0,
                        std::uint32_t* frame1,
@@ -1200,9 +1501,11 @@ void run_live_hle_loop(int video,
                        char* out_status,
                        std::size_t out_cap) noexcept {
     p5psp::platform::clear_audio_queue();
+    p5psp::platform::set_pad_vibration(0u, 0u);
+    p5psp::platform::set_pad_lightbar(32u, 210u, 120u);
     apply_render_mode(g_hle.ge_mut(), render_mode);
     char toast[160];
-    std::snprintf(toast, sizeof(toast), "P5PSP: %s (R3: Zoom, L3: 1.5X/2X/1X, L1+R1+OPT: Menu)", title);
+    std::snprintf(toast, sizeof(toast), "P5PSP: %s (Touchpad: Menu, R3: Zoom, L3: Res, L2+Opt: Select)", title);
     notify(toast);
 
     std::uint8_t chrome_dirty = 0x03u;
@@ -1210,10 +1513,12 @@ void run_live_hle_loop(int video,
     bool wait_release_cross = true;
     bool prev_r3 = false;
     bool prev_l3 = false;
+    bool prev_touchpad = true;
     bool manual_exit = false;
     std::uint64_t played_frames = 0u;
     std::uint32_t avg_emu_us = 0u;
     std::uint32_t avg_blit_us = 0u;
+    std::uint32_t rumble_env = 0u;
     constexpr std::uint64_t kFramePeriodUs = 16667u;
     std::uint64_t next_deadline_us = p5psp::platform::monotonic_time_us() + kFramePeriodUs;
     bool flip_pending_this_vblank = false;
@@ -1231,11 +1536,41 @@ void run_live_hle_loop(int video,
                                (pad.buttons & p5psp::platform::kPadOptions) != 0u;
         const bool l3_now = (pad.buttons & p5psp::platform::kPadL3) != 0u;
         const bool r3_now = (pad.buttons & p5psp::platform::kPadR3) != 0u;
+        const bool touchpad_now = (pad.buttons & p5psp::platform::kPadTouchPad) != 0u;
         const bool l3_r3 = l3_now && r3_now;
         if (l1_r1_opt || l3_r3) {
             manual_exit = true;
             break;
         }
+
+        if (touchpad_now && !prev_touchpad) {
+            if (flip_pending_this_vblank) {
+                (void)sceVideoOutWaitVblank(video);
+                flip_pending_this_vblank = false;
+            }
+            const bool exit_now = run_ingame_pause_overlay(video,
+                                                           frame0,
+                                                           frame1,
+                                                           active_buf,
+                                                           flip_arg,
+                                                           title,
+                                                           disc_id,
+                                                           game_cfg,
+                                                           fullscreen_4x,
+                                                           render_mode);
+            if (exit_now) {
+                manual_exit = true;
+                break;
+            }
+            chrome_dirty = 0x03u;
+            footer_dirty = 0x03u;
+            rumble_env = 0u;
+            prev_touchpad = true;
+            consecutive_catchups = 0u;
+            next_deadline_us = p5psp::platform::monotonic_time_us() + kFramePeriodUs;
+            continue;
+        }
+        prev_touchpad = touchpad_now;
 
         if (r3_now && !prev_r3 && !l3_now) {
             fullscreen_4x = !fullscreen_4x;
@@ -1259,7 +1594,13 @@ void run_live_hle_loop(int video,
         if (wait_release_cross) {
             guest_pad.buttons &= ~p5psp::platform::kPadCross;
         }
-        g_hle.set_ctrl_input(p5psp::hle::map_pad_to_psp_ctrl(guest_pad));
+        p5psp::hle::CtrlRemapConfig remap_cfg{};
+        remap_cfg.right_stick_mode = static_cast<p5psp::hle::RightStickMode>(
+            game_cfg.right_stick_mode <= 3u ? game_cfg.right_stick_mode : 0u);
+        remap_cfg.left_deadzone = 14u;
+        remap_cfg.right_threshold = 48u;
+        remap_cfg.reserve_touchpad_for_overlay = true;
+        g_hle.set_ctrl_input(p5psp::hle::map_pad_to_psp_ctrl(guest_pad, remap_cfg));
 
         const std::uint64_t t0 = p5psp::platform::monotonic_time_us();
         const bool running = g_hle.run_frame(mem, cpu, 5550000u);
@@ -1267,6 +1608,35 @@ void run_live_hle_loop(int video,
         const std::uint32_t emu_us = static_cast<std::uint32_t>(t1 - t0);
         avg_emu_us = (played_frames == 0u) ? emu_us : ((avg_emu_us * 7u + emu_us) >> 3);
         ++played_frames;
+
+        // DualSense SFX-envelope haptics & subtle lightbar pulse from hardware SAS voice peaks.
+        const std::uint16_t sas_peak = g_hle.sas_mut().consume_peak_amplitude();
+        if (game_cfg.rumble_strength == 0u) {
+            rumble_env = 0u;
+            p5psp::platform::set_pad_vibration(0u, 0u);
+            p5psp::platform::set_pad_lightbar(32u, 210u, 120u);
+        } else {
+            constexpr std::uint32_t kRumbleThreshold = 7500u;
+            if (sas_peak > kRumbleThreshold) {
+                std::uint32_t target =
+                    ((static_cast<std::uint32_t>(sas_peak) - kRumbleThreshold) * 255u) / (32767u - kRumbleThreshold);
+                if (target > 255u) target = 255u;
+                if (target > rumble_env) {
+                    rumble_env = target;
+                }
+            }
+            const std::uint32_t scaled = (rumble_env * static_cast<std::uint32_t>(game_cfg.rumble_strength)) / 100u;
+            const std::uint8_t small_motor = static_cast<std::uint8_t>(scaled > 255u ? 255u : scaled);
+            const std::uint8_t large_motor =
+                (scaled > 90u) ? static_cast<std::uint8_t>(((scaled - 90u) * 200u) / 165u) : 0u;
+            p5psp::platform::set_pad_vibration(small_motor, large_motor);
+            if (scaled >= 120u) {
+                p5psp::platform::set_pad_lightbar(190u, 180u, 45u);
+            } else {
+                p5psp::platform::set_pad_lightbar(32u, 210u, 120u);
+            }
+            rumble_env = (rumble_env * 13u) >> 4;
+        }
 
         if ((played_frames % 30u) == 0u) {
             footer_dirty = 0x03u;
@@ -1389,6 +1759,8 @@ void run_live_hle_loop(int video,
     }
 
     p5psp::platform::clear_audio_queue();
+    p5psp::platform::set_pad_vibration(0u, 0u);
+    p5psp::platform::set_pad_lightbar(30u, 110u, 255u);
     if (manual_exit) {
         std::snprintf(out_status,
                       out_cap,
@@ -1929,6 +2301,8 @@ int main() {
 
     const SelfTestReport report = run_emulator_self_test();
     (void)p5psp::platform::init_pad();
+    p5psp::platform::set_pad_vibration(0u, 0u);
+    p5psp::platform::set_pad_lightbar(30u, 110u, 255u);
     (void)p5psp::platform::init_audio();
     (void)p5psp::platform::probe_jit_support();
     const std::uint32_t pool_lanes = p5psp::platform::init_worker_pool(5u);
@@ -2022,6 +2396,9 @@ int main() {
 
     for (;;) {
         const auto pad = p5psp::platform::poll_pad();
+        if (pad.connected) {
+            p5psp::platform::set_pad_lightbar(30u, 110u, 255u);
+        }
         const std::uint32_t newly_pressed = pad.buttons & ~prev_pad.buttons;
 
         if ((newly_pressed & p5psp::platform::kPadUp) != 0u && game_count > 0u) {

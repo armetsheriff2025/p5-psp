@@ -139,27 +139,92 @@ const char* strip_disc_prefix(const char* path) noexcept {
     return n > 0 && static_cast<size_t>(n) < out_cap;
 }
 
+[[nodiscard]] uint8_t apply_stick_deadzone(uint8_t raw, uint8_t deadzone) noexcept {
+    if (deadzone == 0u || deadzone >= 120u) {
+        return raw;
+    }
+    const int32_t delta = static_cast<int32_t>(raw) - 128;
+    const int32_t abs_d = (delta < 0) ? -delta : delta;
+    if (abs_d <= static_cast<int32_t>(deadzone)) {
+        return 128u;
+    }
+    const int32_t max_mag = (delta < 0) ? 128 : 127;
+    const int32_t span = max_mag - static_cast<int32_t>(deadzone);
+    const int32_t scaled = ((abs_d - static_cast<int32_t>(deadzone)) * max_mag) / span;
+    const int32_t clamped = std::clamp<int32_t>(scaled, 0, max_mag);
+    const int32_t out = (delta < 0) ? (128 - clamped) : (128 + clamped);
+    return static_cast<uint8_t>(std::clamp<int32_t>(out, 0, 255));
+}
+
 }  // namespace
 
-CtrlSnapshot map_pad_to_psp_ctrl(const platform::PadState& pad) noexcept {
+CtrlSnapshot map_pad_to_psp_ctrl(const platform::PadState& pad, const CtrlRemapConfig& cfg) noexcept {
     CtrlSnapshot out{};
     uint32_t b = 0u;
-    if ((pad.buttons & (platform::kPadTouchPad | platform::kPadL3)) != 0u) b |= kPspCtrlSelect;
-    if ((pad.buttons & platform::kPadOptions) != 0u) b |= kPspCtrlStart;
+    const bool l2_held = (pad.buttons & platform::kPadL2) != 0u || pad.l2 > 64u;
+    const bool r2_held = (pad.buttons & platform::kPadR2) != 0u || pad.r2 > 64u;
+    const bool opt_held = (pad.buttons & platform::kPadOptions) != 0u;
+
+    if (cfg.reserve_touchpad_for_overlay) {
+        if (l2_held && opt_held) {
+            b |= kPspCtrlSelect;
+        } else {
+            if (opt_held) b |= kPspCtrlStart;
+            if ((pad.buttons & platform::kPadL1) != 0u || l2_held) b |= kPspCtrlLTrigger;
+        }
+    } else {
+        if ((pad.buttons & (platform::kPadTouchPad | platform::kPadL3)) != 0u) b |= kPspCtrlSelect;
+        if (opt_held) b |= kPspCtrlStart;
+        if ((pad.buttons & platform::kPadL1) != 0u || l2_held) b |= kPspCtrlLTrigger;
+    }
+    if ((pad.buttons & platform::kPadR1) != 0u || r2_held) b |= kPspCtrlRTrigger;
     if ((pad.buttons & platform::kPadUp) != 0u) b |= kPspCtrlUp;
     if ((pad.buttons & platform::kPadRight) != 0u) b |= kPspCtrlRight;
     if ((pad.buttons & platform::kPadDown) != 0u) b |= kPspCtrlDown;
     if ((pad.buttons & platform::kPadLeft) != 0u) b |= kPspCtrlLeft;
-    if ((pad.buttons & (platform::kPadL1 | platform::kPadL2)) != 0u || pad.l2 > 64u) b |= kPspCtrlLTrigger;
-    if ((pad.buttons & (platform::kPadR1 | platform::kPadR2)) != 0u || pad.r2 > 64u) b |= kPspCtrlRTrigger;
     if ((pad.buttons & platform::kPadTriangle) != 0u) b |= kPspCtrlTriangle;
     if ((pad.buttons & platform::kPadCircle) != 0u) b |= kPspCtrlCircle;
     if ((pad.buttons & platform::kPadCross) != 0u) b |= kPspCtrlCross;
     if ((pad.buttons & platform::kPadSquare) != 0u) b |= kPspCtrlSquare;
+
+    const int32_t rx_d = static_cast<int32_t>(pad.rx) - 128;
+    const int32_t ry_d = static_cast<int32_t>(pad.ry) - 128;
+    const int32_t thresh = static_cast<int32_t>(cfg.right_threshold);
+
+    if (cfg.right_stick_mode == RightStickMode::DPadCamera) {
+        if (rx_d <= -thresh) b |= kPspCtrlLeft;
+        if (rx_d >= thresh)  b |= kPspCtrlRight;
+        if (ry_d <= -thresh) b |= kPspCtrlUp;
+        if (ry_d >= thresh)  b |= kPspCtrlDown;
+        out.lx = apply_stick_deadzone(pad.lx, cfg.left_deadzone);
+        out.ly = apply_stick_deadzone(pad.ly, cfg.left_deadzone);
+    } else if (cfg.right_stick_mode == RightStickMode::FaceCamera) {
+        if (rx_d <= -thresh) b |= kPspCtrlSquare;
+        if (rx_d >= thresh)  b |= kPspCtrlCircle;
+        if (ry_d <= -thresh) b |= kPspCtrlTriangle;
+        if (ry_d >= thresh)  b |= kPspCtrlCross;
+        out.lx = apply_stick_deadzone(pad.lx, cfg.left_deadzone);
+        out.ly = apply_stick_deadzone(pad.ly, cfg.left_deadzone);
+    } else if (cfg.right_stick_mode == RightStickMode::SwapSticks) {
+        const int32_t lx_d = static_cast<int32_t>(pad.lx) - 128;
+        const int32_t ly_d = static_cast<int32_t>(pad.ly) - 128;
+        if (lx_d <= -thresh) b |= kPspCtrlLeft;
+        if (lx_d >= thresh)  b |= kPspCtrlRight;
+        if (ly_d <= -thresh) b |= kPspCtrlUp;
+        if (ly_d >= thresh)  b |= kPspCtrlDown;
+        out.lx = apply_stick_deadzone(pad.rx, cfg.left_deadzone);
+        out.ly = apply_stick_deadzone(pad.ry, cfg.left_deadzone);
+    } else {
+        out.lx = apply_stick_deadzone(pad.lx, cfg.left_deadzone);
+        out.ly = apply_stick_deadzone(pad.ly, cfg.left_deadzone);
+    }
+
     out.buttons = b;
-    out.lx = pad.lx;
-    out.ly = pad.ly;
     return out;
+}
+
+CtrlSnapshot map_pad_to_psp_ctrl(const platform::PadState& pad) noexcept {
+    return map_pad_to_psp_ctrl(pad, CtrlRemapConfig{});
 }
 
 void PspHleKernel::reset(core::PspMemory& mem) noexcept {

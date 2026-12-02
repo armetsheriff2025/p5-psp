@@ -94,10 +94,25 @@ int32_t sceUserServiceInitialize(void* params);
 int32_t sceUserServiceGetInitialUser(int32_t* user_id);
 int32_t sceUserServiceGetLoginUserIdList(int32_t user_ids[4]);
 
+struct Ps5PadVibrationParam {
+    uint8_t largeMotor;
+    uint8_t smallMotor;
+};
+
+struct Ps5PadLightBarParam {
+    uint8_t r;
+    uint8_t g;
+    uint8_t b;
+    uint8_t reserved;
+};
+
 int32_t scePadInit(void);
 int32_t scePadOpen(int32_t user_id, int32_t type, int32_t index, void* param);
 int32_t scePadGetHandle(int32_t user_id, int32_t type, int32_t index);
 int32_t scePadReadState(int32_t handle, Ps5PadData* data);
+int32_t scePadSetVibration(int32_t handle, const Ps5PadVibrationParam* param);
+int32_t scePadSetLightBar(int32_t handle, const Ps5PadLightBarParam* param);
+int32_t scePadResetLightBar(int32_t handle);
 int32_t scePadClose(int32_t handle);
 
 int32_t sceAudioOutInit(void);
@@ -257,6 +272,13 @@ alignas(16) char g_getdents_buf[65536];
 bool g_pad_subsystem_ready = false;
 int32_t g_pad_user_id = -1;
 int32_t g_pad_handle = -1;
+bool g_pad_vib_valid = false;
+uint8_t g_pad_vib_small = 0u;
+uint8_t g_pad_vib_large = 0u;
+bool g_pad_light_valid = false;
+uint8_t g_pad_light_r = 0u;
+uint8_t g_pad_light_g = 0u;
+uint8_t g_pad_light_b = 0u;
 
 [[nodiscard]] constexpr size_t round_up_align(size_t value, size_t align) noexcept {
     return ((value + align - 1u) / align) * align;
@@ -503,6 +525,8 @@ PadState poll_pad() noexcept {
     const int32_t rc = scePadReadState(g_pad_handle, &raw);
     if (rc != 0) {
         g_pad_handle = -1;
+        g_pad_vib_valid = false;
+        g_pad_light_valid = false;
         return state;
     }
 
@@ -522,10 +546,67 @@ PadState poll_pad() noexcept {
 void shutdown_pad() noexcept {
 #ifdef P5PSP_PLATFORM_PS5
     if (g_pad_handle >= 0) {
+        const Ps5PadVibrationParam stop_vib{0u, 0u};
+        (void)scePadSetVibration(g_pad_handle, &stop_vib);
+        (void)scePadResetLightBar(g_pad_handle);
         (void)scePadClose(g_pad_handle);
         g_pad_handle = -1;
     }
     g_pad_user_id = -1;
+    g_pad_vib_valid = false;
+    g_pad_light_valid = false;
+#endif
+}
+
+void set_pad_vibration(uint8_t small_motor, uint8_t large_motor) noexcept {
+#ifdef P5PSP_PLATFORM_PS5
+    if (g_pad_handle < 0) {
+        return;
+    }
+    if (g_pad_vib_valid && g_pad_vib_small == small_motor && g_pad_vib_large == large_motor) {
+        return;
+    }
+    const Ps5PadVibrationParam param{large_motor, small_motor};
+    if (scePadSetVibration(g_pad_handle, &param) == 0) {
+        g_pad_vib_small = small_motor;
+        g_pad_vib_large = large_motor;
+        g_pad_vib_valid = true;
+    }
+#else
+    (void)small_motor;
+    (void)large_motor;
+#endif
+}
+
+void set_pad_lightbar(uint8_t r, uint8_t g, uint8_t b) noexcept {
+#ifdef P5PSP_PLATFORM_PS5
+    if (g_pad_handle < 0) {
+        return;
+    }
+    if (g_pad_light_valid && g_pad_light_r == r && g_pad_light_g == g && g_pad_light_b == b) {
+        return;
+    }
+    const Ps5PadLightBarParam param{r, g, b, 0u};
+    if (scePadSetLightBar(g_pad_handle, &param) == 0) {
+        g_pad_light_r = r;
+        g_pad_light_g = g;
+        g_pad_light_b = b;
+        g_pad_light_valid = true;
+    }
+#else
+    (void)r;
+    (void)g;
+    (void)b;
+#endif
+}
+
+void reset_pad_lightbar() noexcept {
+#ifdef P5PSP_PLATFORM_PS5
+    if (g_pad_handle < 0) {
+        return;
+    }
+    (void)scePadResetLightBar(g_pad_handle);
+    g_pad_light_valid = false;
 #endif
 }
 
