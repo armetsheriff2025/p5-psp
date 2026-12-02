@@ -4,7 +4,7 @@
 
 It targets two platforms from a single core codebase:
 1. **PlayStation 5 (Firmware 13.60 jailbreak)** — standalone home-screen title (`PPSA99201`), deployable via FTP to `/data/homebrew/PPSA99201/` (`kstuff-ng` / `etaHEN` / `ShadowMountPlus`) and packageable as `.ffpfsc`.
-2. **macOS / Linux Host** — fast local unit testing (`33/33` tests), retail game headless benchmarking, and visual frame-dump verification.
+2. **macOS / Linux Host** — fast local unit testing (`34/34` tests), retail game headless benchmarking, and visual frame-dump verification.
 
 ---
 
@@ -16,7 +16,7 @@ It targets two platforms from a single core codebase:
 - **Allegrex MIPS32r2 CPU + COP1 FPU + VFPU:** Full interpreter + **4-way set-associative threaded block cache** (`8,192 × 4 = 32,768` slots) with fastmem page tables, block chaining, inline COP1 FPU/BC1*/`LV.S`/`SV.S`/`VfpuOp`, and D-cache non-flushing.
 - **Retail Loaders & Crypto:** ISO9660 + CSO (clean-room DEFLATE), PBP + `PARAM.SFO`, relocatable PSP PRX/ELF loader, clean-room **KIRK Engine** (AES-CBC/CMAC/SHA-1), `~PSP` encrypted PRX decryptor (`sce`/`sce_lbn`), and transparent `PGD` (`PSP_O_ENCRYPT`) streaming decryption.
 - **PSP HLE Kernel:** Cooperative thread scheduler, semaphores, event flags, mutexes/lwmutexes, callbacks, alarms, VBlank/GE finish callbacks, `$k0` TLS, `umd0:` raw sector I/O, `disc0:`/`ms0:` file I/O, `sceCtrl` DualSense mapping, and 232+ NID bindings.
-- **Graphics Engine (GE) & 2× HD Renderer:** Full 2D + 3D transform/lighting/skinning/clipping/Z-buffer/CLUT/DXT1-3-5/alpha-test/alpha-blend/TRXKICK pipeline + **16-strip parallel 2× HD (`960×544` RGBA8888)** deferred rasterizer with SWAR 4-tap bilinear texture filtering (`TFLT 0xC6`), exact convex scanline clipping, 8-pixel perspective-subdivided 3D spans, fast direct-format (`RGBA5551`) fullscreen bloom/post-processing, and lossless 2× HD `TRXKICK` save/restore.
+- **Graphics Engine (GE) & Multi-Scale Parallel HD Renderer:** Full 2D + 3D transform/lighting/skinning/clipping/Z-buffer/CLUT/DXT1-3-5/alpha-test/alpha-blend/TRXKICK pipeline + **16-strip parallel deferred rasterizer** supporting runtime **`1.5×` (`720×408`, PS5 default)**, **`2×` (`960×544`)**, and **`1×` (`480×272`)** scales with SWAR 4-tap bilinear texture filtering (`TFLT 0xC6`), exact convex scanline clipping, 8-pixel perspective-subdivided 3D spans, fast direct-format (`RGBA5551`) fullscreen bloom/post-processing, and lossless HD `TRXKICK` save/restore.
 - **Audio Pipeline (48 kHz S16 Stereo via `libSceAudioOut`):** Clean-room **`sceSasCore`** (32-voice VAG ADPCM + PCM + ADSR) AND clean-room **`sceAtrac3plus`** (Sony ATRAC3+ stereo/mono BGM & voice decoder, verified `+1.000000` Pearson correlation vs FFmpeg reference WAVs), mixed + resampled (`44.1 kHz → 48 kHz`) into a lock-free ring drained by a dedicated `P5PSP_Audio` thread.
 - **PS5 Multi-Core Runtime:** 6 Zen 2 worker lanes (`1` main + `5` workers via `scePthreadCreate` + `scePthreadMutex*`/`scePthreadCond*`) driving both GE rasterization and parallel RDNA2 tiled blitting (`960×544 → 1920×1080` and `960×544 → 1440×816`) + parallel `clflush`.
 
@@ -43,7 +43,7 @@ Pick up directly from here to eliminate the remaining Mission 1 choppiness and e
 1. **P0 — Drop ODD 3D GE Frame Below `16.67 ms` on PS5 (Locked 30/60 fps)**
    - **Fastest software win A — Async/Overlapped GE or 1-frame Pipeline:** Because Naruto alternates a `~1.5 ms` EVEN CPU frame with a `~25.5 ms` ODD GE frame, total work per 2-VBlank (`33.33 ms`) game frame is only `~27 ms` (`< 33.33 ms`!). Decoupling `sceVideoOutWaitVblank` pacing or executing GE asynchronously across the 2-VBlank window immediately removes the artificial `16.67 ms` single-VBlank stall.
    - **Fastest software win B — AVX2/FMA3 SIMD 4-Pixel-Wide Rasterizer (`-march=znver2`):** Vectorize `hd_strip_worker` (`kind == 0` 3D triangles and `kind == 1` sprites in `src/core/gpu/psp_ge.cpp`) using x86-64 AVX2 (`<immintrin.h>`) to shade 4–8 pixels per iteration (target: cut `~25.5 ms → ~9–12 ms` on Zen 2).
-   - **Quick software win C — Parallelize 1× Native GE & Add `1.5×` (`720×408`) Mode:** Currently toggling `L3` to `1X PIXEL` falls back to the single-threaded 1× rasterizer (which is actually *slower* than 6-lane 2× HD on heavy 3D frames!). Routing `1×` (or a `1.5×` mode) through the same 16-strip parallel deferred queue gives instant `< 10 ms` 3D frames on PS5 right away.
+   - **Done — Parallel `1.5×` (`720×408`) & Parallel `1×` (`480×272`) Deferred Modes:** Implemented via `PspGe::set_hd_scale(num, den)` + parallel 16-strip RDNA2 tiled blitters (`HD 1.5X` is now the PS5 default; cycle `HD 1.5X -> HD 2X -> 1X PARALLEL` with `Circle` in launcher or `L3` in-game). Ready to deploy & measure on PS5 hardware.
    - **Ultimate architectural win — PS5 RDNA2 GPU Hardware GE Backend:** Offload PSP GE command lists to PS5's GPU (`Agc` / `PS5_Vulkan` RADV) so 3D rendering drops from `~25 ms` to **`< 1 ms`** even at full native `1080p`/`4K`.
 2. **P1 — Save Data Persistence (`sceUtilitySavedata`)**
    - **Current state:** `sceUtilitySavedata*` is only a dialog state-machine stub in `src/core/hle/psp_hle.cpp` — every load/list query reports `NO_DATA` (`0x80110307`) and save requests are acknowledged without writing anything, so progress is lost on exit.
@@ -63,7 +63,7 @@ cmake --build build
 ./build/p5psp_tests
 ctest --test-dir build --output-on-failure
 ```
-Current suite: **33/33 tests passing** (`p5psp_unit_tests` + `p5psp_ps5_param_validation`).
+Current suite: **34/34 tests passing** (`p5psp_unit_tests` + `p5psp_ps5_param_validation`).
 
 ### 2. PS5 Cross-Build & Packaging (requires OrbStack Ubuntu VM + `.deps/ps5-payload-sdk`)
 ```bash
@@ -110,13 +110,13 @@ See [docs/PS5_NETWORK_SETUP.md](docs/PS5_NETWORK_SETUP.md) for the full PS5 FW 1
 - **D-Pad Up / Down:** Select PSP title (scans `/app0/memstick/PSP/GAME`, `/app0/memstick/ISO`, `/download0/PSP/GAME`, `/mnt/usb0/PSP/GAME`, `/mnt/usb0/ISO`, `/data/psp`).
 - **Cross (`X`):** Launch selected game.
 - **Square:** Toggle default display zoom (`4X Fullscreen 1920×1080` vs `3X Centered 1440×816 + HUD`).
-- **Circle:** Toggle `HD 2X (960×544 Bilinear)` vs `1X PIXEL (480×272)`.
+- **Circle:** Cycle render mode (`HD 1.5X 720×408` → `HD 2X 960×544` → `1X PARALLEL 480×272`).
 - **Triangle:** Rescan game directories.
 
 ### In-Game Controls
 - **DualSense → PSP:** Standard mapping (D-Pad, Left Stick, Cross/Circle/Square/Triangle, L1/R1, Options → Start, Create/Touchpad → Select).
 - **R3:** Toggle `4X Fullscreen (1920×1080)` ↔ `3X Centered + Performance HUD`.
-- **L3:** Toggle `HD 2X (960×544 Bilinear)` ↔ `1X PIXEL (480×272)`.
+- **L3:** Cycle render mode (`HD 1.5X 720×408` → `HD 2X 960×544` → `1X PARALLEL 480×272`).
 - **L3 + R3** or **L1 + R1 + Options:** Return to P5PSP launcher menu.
 
 ---

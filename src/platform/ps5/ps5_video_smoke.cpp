@@ -757,9 +757,69 @@ void blit_psp_3x_centered(std::uint32_t* ps5_fb,
     }
 }
 
+enum class RenderMode : std::uint8_t {
+    Hd15x = 0u,     // 720x408 parallel 16-strip HD (56% of 2x pixels — locked 30 fps target)
+    Hd2x = 1u,      // 960x544 parallel 16-strip HD (maximum sharpness)
+    Native1x = 2u,  // 480x272 parallel 16-strip 1x (fastest software GE)
+};
+
+RenderMode next_render_mode(RenderMode mode) noexcept {
+    switch (mode) {
+        case RenderMode::Hd15x: return RenderMode::Hd2x;
+        case RenderMode::Hd2x: return RenderMode::Native1x;
+        case RenderMode::Native1x: return RenderMode::Hd15x;
+    }
+    return RenderMode::Hd15x;
+}
+
+void apply_render_mode(p5psp::gpu::PspGe& ge, RenderMode mode) noexcept {
+    ge.set_hd_enabled(true);
+    switch (mode) {
+        case RenderMode::Hd15x: (void)ge.set_hd_scale(3u, 2u); break;
+        case RenderMode::Hd2x: (void)ge.set_hd_scale(2u, 1u); break;
+        case RenderMode::Native1x: (void)ge.set_hd_scale(1u, 1u); break;
+    }
+}
+
+const char* render_mode_hud_short(RenderMode mode) noexcept {
+    switch (mode) {
+        case RenderMode::Hd15x: return "HD1.5X";
+        case RenderMode::Hd2x: return "HD2X  ";
+        case RenderMode::Native1x: return "1XPAR ";
+    }
+    return "HD1.5X";
+}
+
+const char* render_mode_tag(RenderMode mode) noexcept {
+    switch (mode) {
+        case RenderMode::Hd15x: return "HD1.5X";
+        case RenderMode::Hd2x: return "HD2X";
+        case RenderMode::Native1x: return "1XPAR";
+    }
+    return "HD1.5X";
+}
+
+const char* render_mode_menu_label(RenderMode mode) noexcept {
+    switch (mode) {
+        case RenderMode::Hd15x: return "HD 1.5X (720X408 BILINEAR)";
+        case RenderMode::Hd2x: return "HD 2X (960X544 BILINEAR)";
+        case RenderMode::Native1x: return "1X PARALLEL (480X272)";
+    }
+    return "HD 1.5X (720X408 BILINEAR)";
+}
+
+const char* render_mode_toast(RenderMode mode) noexcept {
+    switch (mode) {
+        case RenderMode::Hd15x: return "P5PSP Mode: HD 1.5X (720x408 Bilinear)";
+        case RenderMode::Hd2x: return "P5PSP Mode: HD 2X (960x544 Bilinear)";
+        case RenderMode::Native1x: return "P5PSP Mode: 1X PARALLEL (480x272)";
+    }
+    return "P5PSP Mode: HD 1.5X (720x408 Bilinear)";
+}
+
 struct HdBlitJob {
     std::uint8_t* ps5_bytes = nullptr;
-    const std::uint32_t* hd_960x544 = nullptr;
+    const std::uint32_t* hd_pixels = nullptr;
 };
 
 // Parallel 16-strip 2x HD (960x544) -> 1080p (1920x1080) tiled blitter via 64-byte WC 4x4 cache-line bursts.
@@ -767,7 +827,7 @@ struct HdBlitJob {
 void blit_hd_2x_1080p_worker(std::uint32_t strip, void* ctx_ptr) noexcept {
     const auto* job = static_cast<const HdBlitJob*>(ctx_ptr);
     std::uint8_t* const bytes = job->ps5_bytes;
-    const std::uint32_t* const hd = job->hd_960x544;
+    const std::uint32_t* const hd = job->hd_pixels;
     const std::uint32_t ty0 = strip * 17u;
     const std::uint32_t ty1 = (ty0 + 17u < 270u) ? (ty0 + 17u) : 270u;
 
@@ -796,16 +856,155 @@ void blit_hd_2x_1080p_worker(std::uint32_t strip, void* ctx_ptr) noexcept {
     }
 }
 
-void blit_hd_2x_to_1080p_parallel(std::uint32_t* ps5_fb, const std::uint32_t* hd_960x544) noexcept {
-    HdBlitJob job{reinterpret_cast<std::uint8_t*>(ps5_fb), hd_960x544};
-    p5psp::platform::parallel_for(16u, &blit_hd_2x_1080p_worker, &job);
+// Parallel 16-strip 1.5x HD (720x408) -> 1080p (1920x1080) tiled blitter via 3->8 symmetric SWAR interpolation
+// in aligned 4x4 RDNA2 cache-line bursts. Maps centered 720x405 rows (hy = 1..405) exactly 8/3x -> 1920x1080.
+void blit_hd_15x_1080p_worker(std::uint32_t strip, void* ctx_ptr) noexcept {
+    const auto* job = static_cast<const HdBlitJob*>(ctx_ptr);
+    std::uint8_t* const bytes = job->ps5_bytes;
+    const std::uint32_t* const hd = job->hd_pixels;
+    const std::uint32_t g0 = (strip * 135u) / 16u;
+    const std::uint32_t g1 = ((strip + 1u) * 135u) / 16u;
+
+    auto expand3to8 = [](std::uint32_t a, std::uint32_t b, std::uint32_t c, std::uint32_t out[8]) noexcept {
+        out[0] = a;
+        out[1] = a;
+        out[2] = (a == b) ? a : mix50(a, b);
+        out[3] = (a == b) ? b : mix75_25(b, a);
+        out[4] = (b == c) ? b : mix75_25(b, c);
+        out[5] = (b == c) ? c : mix50(b, c);
+        out[6] = c;
+        out[7] = c;
+    };
+
+    for (std::uint32_t g = g0; g < g1; ++g) {
+        const std::uint32_t hy = 1u + g * 3u;
+        const std::uint32_t* const r0 = hd + hy * p5psp::gpu::PspGe::kHdWidth;
+        const std::uint32_t* const r1 = r0 + p5psp::gpu::PspGe::kHdWidth;
+        const std::uint32_t* const r2 = r1 + p5psp::gpu::PspGe::kHdWidth;
+
+        const unsigned dst_y0 = g * 8u;
+        const unsigned dst_y1 = dst_y0 + 4u;
+        const std::uint32_t yb0 = y_tile_blk(dst_y0);
+        const std::uint32_t yx0 = y_tile_xor(dst_y0);
+        const std::uint32_t yb1 = y_tile_blk(dst_y1);
+        const std::uint32_t yx1 = y_tile_xor(dst_y1);
+
+        for (std::uint32_t gx = 0u; gx < 240u; ++gx) {
+            const std::uint32_t sx = gx * 3u;
+            const std::uint32_t a0 = r0[sx + 0u] | 0xFF000000u;
+            const std::uint32_t b0 = r0[sx + 1u] | 0xFF000000u;
+            const std::uint32_t c0 = r0[sx + 2u] | 0xFF000000u;
+            const std::uint32_t a1 = r1[sx + 0u] | 0xFF000000u;
+            const std::uint32_t b1 = r1[sx + 1u] | 0xFF000000u;
+            const std::uint32_t c1 = r1[sx + 2u] | 0xFF000000u;
+            const std::uint32_t a2 = r2[sx + 0u] | 0xFF000000u;
+            const std::uint32_t b2 = r2[sx + 1u] | 0xFF000000u;
+            const std::uint32_t c2 = r2[sx + 2u] | 0xFF000000u;
+
+            const unsigned dst_x0 = gx * 8u;
+            const unsigned dst_x1 = dst_x0 + 4u;
+            auto* top0 = reinterpret_cast<std::uint32_t*>(
+                bytes + static_cast<std::size_t>(yb0 + g_x_blk[dst_x0] + (yx0 ^ g_x_xor[dst_x0])));
+            auto* top1 = reinterpret_cast<std::uint32_t*>(
+                bytes + static_cast<std::size_t>(yb0 + g_x_blk[dst_x1] + (yx0 ^ g_x_xor[dst_x1])));
+            auto* bot0 = reinterpret_cast<std::uint32_t*>(
+                bytes + static_cast<std::size_t>(yb1 + g_x_blk[dst_x0] + (yx1 ^ g_x_xor[dst_x0])));
+            auto* bot1 = reinterpret_cast<std::uint32_t*>(
+                bytes + static_cast<std::size_t>(yb1 + g_x_blk[dst_x1] + (yx1 ^ g_x_xor[dst_x1])));
+
+            if (a0 == b0 && a0 == c0 && a0 == a1 && a0 == b1 && a0 == c1 && a0 == a2 && a0 == b2 && a0 == c2) {
+                for (unsigned k = 0u; k < 16u; ++k) top0[k] = a0;
+                for (unsigned k = 0u; k < 16u; ++k) top1[k] = a0;
+                for (unsigned k = 0u; k < 16u; ++k) bot0[k] = a0;
+                for (unsigned k = 0u; k < 16u; ++k) bot1[k] = a0;
+                continue;
+            }
+
+            std::uint32_t h0[8];
+            std::uint32_t h1[8];
+            std::uint32_t h2[8];
+            expand3to8(a0, b0, c0, h0);
+            expand3to8(a1, b1, c1, h1);
+            expand3to8(a2, b2, c2, h2);
+
+            for (unsigned dx = 0u; dx < 4u; ++dx) {
+                const std::uint32_t u0 = h0[dx];
+                const std::uint32_t u1 = h1[dx];
+                top0[0u + dx] = u0;
+                top0[4u + dx] = u0;
+                top0[8u + dx] = (u0 == u1) ? u0 : mix50(u0, u1);
+                top0[12u + dx] = (u0 == u1) ? u1 : mix75_25(u1, u0);
+            }
+            for (unsigned dx = 0u; dx < 4u; ++dx) {
+                const std::uint32_t u0 = h0[4u + dx];
+                const std::uint32_t u1 = h1[4u + dx];
+                top1[0u + dx] = u0;
+                top1[4u + dx] = u0;
+                top1[8u + dx] = (u0 == u1) ? u0 : mix50(u0, u1);
+                top1[12u + dx] = (u0 == u1) ? u1 : mix75_25(u1, u0);
+            }
+            for (unsigned dx = 0u; dx < 4u; ++dx) {
+                const std::uint32_t u1 = h1[dx];
+                const std::uint32_t u2 = h2[dx];
+                bot0[0u + dx] = (u1 == u2) ? u1 : mix75_25(u1, u2);
+                bot0[4u + dx] = (u1 == u2) ? u2 : mix50(u1, u2);
+                bot0[8u + dx] = u2;
+                bot0[12u + dx] = u2;
+            }
+            for (unsigned dx = 0u; dx < 4u; ++dx) {
+                const std::uint32_t u1 = h1[4u + dx];
+                const std::uint32_t u2 = h2[4u + dx];
+                bot1[0u + dx] = (u1 == u2) ? u1 : mix75_25(u1, u2);
+                bot1[4u + dx] = (u1 == u2) ? u2 : mix50(u1, u2);
+                bot1[8u + dx] = u2;
+                bot1[12u + dx] = u2;
+            }
+        }
+    }
+}
+
+// Parallel 16-strip 1x (480x272 parallel HD buffer) -> 1080p (1920x1080) tiled blitter via 4x4 WC bursts.
+void blit_hd_1x_1080p_worker(std::uint32_t strip, void* ctx_ptr) noexcept {
+    const auto* job = static_cast<const HdBlitJob*>(ctx_ptr);
+    std::uint8_t* const bytes = job->ps5_bytes;
+    const std::uint32_t* const hd = job->hd_pixels;
+    const std::uint32_t sy0 = (strip * 270u) / 16u;
+    const std::uint32_t sy1 = ((strip + 1u) * 270u) / 16u;
+
+    for (std::uint32_t sy = sy0; sy < sy1; ++sy) {
+        const std::uint32_t* const r0 = hd + (sy + 1u) * p5psp::gpu::PspGe::kHdWidth;
+        const unsigned dst_y = sy * 4u;
+        const std::uint32_t yb = y_tile_blk(dst_y);
+        const std::uint32_t yx = y_tile_xor(dst_y);
+
+        for (std::uint32_t sx = 0u; sx < 480u; ++sx) {
+            const unsigned dst_x = sx * 4u;
+            const std::size_t off = static_cast<std::size_t>(yb + g_x_blk[dst_x] + (yx ^ g_x_xor[dst_x]));
+            auto* block = reinterpret_cast<std::uint32_t*>(bytes + off);
+            const std::uint32_t c = r0[sx] | 0xFF000000u;
+            for (unsigned k = 0u; k < 16u; ++k) {
+                block[k] = c;
+            }
+        }
+    }
+}
+
+void blit_hd_to_1080p_parallel(std::uint32_t* ps5_fb, const std::uint32_t* hd_pixels, std::uint32_t hd_w) noexcept {
+    HdBlitJob job{reinterpret_cast<std::uint8_t*>(ps5_fb), hd_pixels};
+    if (hd_w == 960u) {
+        p5psp::platform::parallel_for(16u, &blit_hd_2x_1080p_worker, &job);
+    } else if (hd_w == 720u) {
+        p5psp::platform::parallel_for(16u, &blit_hd_15x_1080p_worker, &job);
+    } else {
+        p5psp::platform::parallel_for(16u, &blit_hd_1x_1080p_worker, &job);
+    }
 }
 
 // Parallel 16-strip 2x HD (960x544) -> 3X centered (1440x816 at 240,132) via exact 2->3 (1.5x) SWAR interpolation.
 void blit_hd_3x_centered_worker(std::uint32_t strip, void* ctx_ptr) noexcept {
     const auto* job = static_cast<const HdBlitJob*>(ctx_ptr);
     std::uint8_t* const bytes = job->ps5_bytes;
-    const std::uint32_t* const hd = job->hd_960x544;
+    const std::uint32_t* const hd = job->hd_pixels;
     const std::uint32_t p0 = strip * 17u;
     const std::uint32_t p1 = (p0 + 17u < 272u) ? (p0 + 17u) : 272u;
     std::uint32_t h0[kViewport3xW];
@@ -863,9 +1062,77 @@ void blit_hd_3x_centered_worker(std::uint32_t strip, void* ctx_ptr) noexcept {
     }
 }
 
-void blit_hd_to_3x_centered_parallel(std::uint32_t* ps5_fb, const std::uint32_t* hd_960x544) noexcept {
-    HdBlitJob job{reinterpret_cast<std::uint8_t*>(ps5_fb), hd_960x544};
-    p5psp::platform::parallel_for(16u, &blit_hd_3x_centered_worker, &job);
+// Parallel 16-strip 1.5x HD (720x408) -> 3X centered (1440x816 at 240,132): exact 2x integer scale in 4x4 WC bursts.
+void blit_hd_15x_3x_centered_worker(std::uint32_t strip, void* ctx_ptr) noexcept {
+    const auto* job = static_cast<const HdBlitJob*>(ctx_ptr);
+    std::uint8_t* const bytes = job->ps5_bytes;
+    const std::uint32_t* const hd = job->hd_pixels;
+    const std::uint32_t ty0 = (strip * 204u) / 16u;
+    const std::uint32_t ty1 = ((strip + 1u) * 204u) / 16u;
+
+    for (std::uint32_t ty = ty0; ty < ty1; ++ty) {
+        const std::uint32_t hy = ty * 2u;
+        const std::uint32_t* const r0 = hd + hy * p5psp::gpu::PspGe::kHdWidth;
+        const std::uint32_t* const r1 = r0 + p5psp::gpu::PspGe::kHdWidth;
+        const unsigned dst_y = kViewport3xY + ty * 4u;
+        const std::uint32_t yb = y_tile_blk(dst_y);
+        const std::uint32_t yx = y_tile_xor(dst_y);
+
+        for (std::uint32_t tx = 0u; tx < 360u; ++tx) {
+            const unsigned dst_x = kViewport3xX + tx * 4u;
+            const std::size_t off = static_cast<std::size_t>(yb + g_x_blk[dst_x] + (yx ^ g_x_xor[dst_x]));
+            auto* block = reinterpret_cast<std::uint32_t*>(bytes + off);
+            const std::uint32_t hx = tx * 2u;
+            const std::uint32_t c00 = r0[hx] | 0xFF000000u;
+            const std::uint32_t c10 = r0[hx + 1u] | 0xFF000000u;
+            const std::uint32_t c01 = r1[hx] | 0xFF000000u;
+            const std::uint32_t c11 = r1[hx + 1u] | 0xFF000000u;
+            block[0] = c00; block[1] = c00; block[2] = c10; block[3] = c10;
+            block[4] = c00; block[5] = c00; block[6] = c10; block[7] = c10;
+            block[8] = c01; block[9] = c01; block[10] = c11; block[11] = c11;
+            block[12] = c01; block[13] = c01; block[14] = c11; block[15] = c11;
+        }
+    }
+}
+
+// Parallel 16-strip 1x (480x272 parallel HD buffer) -> 3X centered (1440x816 at 240,132): exact 3x integer scale.
+void blit_hd_1x_3x_centered_worker(std::uint32_t strip, void* ctx_ptr) noexcept {
+    const auto* job = static_cast<const HdBlitJob*>(ctx_ptr);
+    std::uint8_t* const bytes = job->ps5_bytes;
+    const std::uint32_t* const hd = job->hd_pixels;
+    const std::uint32_t sy0 = strip * 17u;
+    const std::uint32_t sy1 = (sy0 + 17u < 272u) ? (sy0 + 17u) : 272u;
+
+    for (std::uint32_t sy = sy0; sy < sy1; ++sy) {
+        const std::uint32_t* const r0 = hd + sy * p5psp::gpu::PspGe::kHdWidth;
+        const unsigned base_y = kViewport3xY + sy * 3u;
+        for (unsigned dy = 0u; dy < 3u; ++dy) {
+            const unsigned dst_y = base_y + dy;
+            const std::uint32_t yb = y_tile_blk(dst_y);
+            const std::uint32_t yx = y_tile_xor(dst_y);
+            for (std::uint32_t sx = 0u; sx < 480u; ++sx) {
+                const std::uint32_t color = r0[sx] | 0xFF000000u;
+                const unsigned x0 = kViewport3xX + sx * 3u;
+                *reinterpret_cast<std::uint32_t*>(
+                    bytes + static_cast<std::size_t>(yb + g_x_blk[x0] + (yx ^ g_x_xor[x0]))) = color;
+                *reinterpret_cast<std::uint32_t*>(
+                    bytes + static_cast<std::size_t>(yb + g_x_blk[x0 + 1u] + (yx ^ g_x_xor[x0 + 1u]))) = color;
+                *reinterpret_cast<std::uint32_t*>(
+                    bytes + static_cast<std::size_t>(yb + g_x_blk[x0 + 2u] + (yx ^ g_x_xor[x0 + 2u]))) = color;
+            }
+        }
+    }
+}
+
+void blit_hd_to_3x_centered_parallel(std::uint32_t* ps5_fb, const std::uint32_t* hd_pixels, std::uint32_t hd_w) noexcept {
+    HdBlitJob job{reinterpret_cast<std::uint8_t*>(ps5_fb), hd_pixels};
+    if (hd_w == 960u) {
+        p5psp::platform::parallel_for(16u, &blit_hd_3x_centered_worker, &job);
+    } else if (hd_w == 720u) {
+        p5psp::platform::parallel_for(16u, &blit_hd_15x_3x_centered_worker, &job);
+    } else {
+        p5psp::platform::parallel_for(16u, &blit_hd_1x_3x_centered_worker, &job);
+    }
 }
 
 void draw_game_hud_frame(std::uint32_t* ps5_fb, const char* title) noexcept {
@@ -884,11 +1151,11 @@ void draw_game_hud_frame(std::uint32_t* ps5_fb, const char* title) noexcept {
     char header[112];
     std::snprintf(header, sizeof(header), "P5PSP // %s", title);
     draw_text(ps5_fb, 240u, 36u, header, 5u, white);
-    draw_text(ps5_fb, 240u, 86u, "R3: 4X ZOOM   L3: HD2X/1X PIXEL   L3+R3 OR L1+R1+OPT: MENU", 3u, accent);
+    draw_text(ps5_fb, 240u, 86u, "R3: 4X ZOOM   L3: 1.5X/2X/1X   L3+R3 OR L1+R1+OPT: MENU", 3u, accent);
 }
 
 void draw_game_hud_footer(std::uint32_t* ps5_fb,
-                          bool smooth_filter,
+                          RenderMode render_mode,
                           bool hd_active,
                           std::uint64_t vblanks,
                           std::uint32_t emu_us,
@@ -898,11 +1165,13 @@ void draw_game_hud_footer(std::uint32_t* ps5_fb,
     const std::uint32_t bg = rgba(9, 14, 26);
     const std::uint32_t dim = rgba(154, 174, 204);
     fill_rect(ps5_fb, 240u, 974u, 1440u, 40u, bg);
+    const char* mode_str = hd_active ? render_mode_hud_short(render_mode)
+                                     : ((render_mode != RenderMode::Native1x) ? "SMOOTH" : "PIXEL ");
     char status[128];
     std::snprintf(status,
                   sizeof(status),
                   "3X %s  VB:%llu  EMU:%u.%uMS  BLIT:%u.%uMS  BLK:%llu  FLT:%llu",
-                  hd_active ? "HD2X  " : (smooth_filter ? "SMOOTH" : "PIXEL "),
+                  mode_str,
                   static_cast<unsigned long long>(vblanks),
                   emu_us / 1000u,
                   (emu_us % 1000u) / 100u,
@@ -922,13 +1191,13 @@ void run_live_hle_loop(int video,
                        p5psp::core::AllegrexCpu& cpu,
                        const char* title,
                        bool& fullscreen_4x,
-                       bool& smooth_filter,
+                       RenderMode& render_mode,
                        char* out_status,
                        std::size_t out_cap) noexcept {
     p5psp::platform::clear_audio_queue();
-    g_hle.ge_mut().set_hd_enabled(smooth_filter);
+    apply_render_mode(g_hle.ge_mut(), render_mode);
     char toast[160];
-    std::snprintf(toast, sizeof(toast), "P5PSP: %s (R3: Zoom, L3: HD2X/1X, L1+R1+OPT: Menu)", title);
+    std::snprintf(toast, sizeof(toast), "P5PSP: %s (R3: Zoom, L3: 1.5X/2X/1X, L1+R1+OPT: Menu)", title);
     notify(toast);
 
     std::uint8_t chrome_dirty = 0x03u;
@@ -965,10 +1234,10 @@ void run_live_hle_loop(int video,
             footer_dirty = 0x03u;
         }
         if (l3_now && !prev_l3 && !r3_now) {
-            smooth_filter = !smooth_filter;
-            g_hle.ge_mut().set_hd_enabled(smooth_filter);
+            render_mode = next_render_mode(render_mode);
+            apply_render_mode(g_hle.ge_mut(), render_mode);
             footer_dirty = 0x03u;
-            notify(smooth_filter ? "P5PSP Mode: HD 2X (960x544 Bilinear)" : "P5PSP Mode: 1X PIXEL (480x272)");
+            notify(render_mode_toast(render_mode));
         }
         prev_r3 = r3_now;
         prev_l3 = l3_now;
@@ -994,6 +1263,8 @@ void run_live_hle_loop(int video,
         std::uint32_t* back_ptr = (back_buf == 0u) ? frame0 : frame1;
         const std::uint8_t buf_bit = static_cast<std::uint8_t>(1u << back_buf);
         const std::uint32_t* const hd_fb = g_hle.ge().hd_frame_for(g_hle.display().framebuf_addr);
+        const std::uint32_t hd_w = g_hle.ge().hd_width();
+        const bool smooth_fallback = (render_mode != RenderMode::Native1x);
         bool full_flush = false;
 
         if ((chrome_dirty & buf_bit) != 0u) {
@@ -1002,7 +1273,7 @@ void run_live_hle_loop(int video,
             } else {
                 draw_game_hud_frame(back_ptr, title);
                 draw_game_hud_footer(back_ptr,
-                                     smooth_filter,
+                                     render_mode,
                                      hd_fb != nullptr,
                                      g_hle.display().vblank_count,
                                      avg_emu_us,
@@ -1017,8 +1288,8 @@ void run_live_hle_loop(int video,
 
         if (fullscreen_4x) {
             if (hd_fb) {
-                blit_hd_2x_to_1080p_parallel(back_ptr, hd_fb);
-            } else if (smooth_filter) {
+                blit_hd_to_1080p_parallel(back_ptr, hd_fb, hd_w);
+            } else if (smooth_fallback) {
                 blit_psp_4x_fullscreen_smooth(back_ptr, mem, g_hle.display());
             } else {
                 blit_psp_4x_fullscreen(back_ptr, mem, g_hle.display());
@@ -1026,15 +1297,15 @@ void run_live_hle_loop(int video,
             flush_range_parallel(back_ptr, kActiveFrameBytes);
         } else {
             if (hd_fb) {
-                blit_hd_to_3x_centered_parallel(back_ptr, hd_fb);
-            } else if (smooth_filter) {
+                blit_hd_to_3x_centered_parallel(back_ptr, hd_fb, hd_w);
+            } else if (smooth_fallback) {
                 blit_psp_3x_centered_smooth(back_ptr, mem, g_hle.display());
             } else {
                 blit_psp_3x_centered(back_ptr, mem, g_hle.display());
             }
             if ((footer_dirty & buf_bit) != 0u) {
                 draw_game_hud_footer(back_ptr,
-                                     smooth_filter,
+                                     render_mode,
                                      hd_fb != nullptr,
                                      g_hle.display().vblank_count,
                                      avg_emu_us,
@@ -1063,7 +1334,7 @@ void run_live_hle_loop(int video,
                           "Perf @%lluF (%s/%s): emu=%uus blit=%uus cyc/f=%u aud=%llu sas=%llu blocks=%llu",
                           static_cast<unsigned long long>(played_frames),
                           fullscreen_4x ? "4X" : "3X",
-                          hd_fb ? "HD2X" : (smooth_filter ? "SMOOTH" : "PIXEL"),
+                          hd_fb ? render_mode_tag(render_mode) : (smooth_fallback ? "SMOOTH" : "PIXEL"),
                           avg_emu_us,
                           avg_blit_us,
                           g_hle.last_frame_cycles(),
@@ -1128,7 +1399,7 @@ bool launch_selected_game(int video,
                           std::int64_t& flip_arg,
                           const p5psp::platform::GameEntry& game,
                           bool& fullscreen_4x,
-                          bool& smooth_filter,
+                          RenderMode& render_mode,
                           char* out_status,
                           std::size_t out_cap) noexcept {
     if (std::strcmp(game.path, "__BUILTIN__") == 0) {
@@ -1325,7 +1596,7 @@ bool launch_selected_game(int video,
                       cpu,
                       display_title,
                       fullscreen_4x,
-                      smooth_filter,
+                      render_mode,
                       out_status,
                       out_cap);
 
@@ -1354,7 +1625,7 @@ void draw_dynamic_dashboard(std::uint32_t* pixels,
                             std::size_t game_count,
                             std::size_t selected,
                             bool fullscreen_4x,
-                            bool smooth_filter,
+                            RenderMode render_mode,
                             const char* action_line,
                             std::uint64_t frame_counter) noexcept {
     const std::uint32_t card = rgba(21, 34, 61);
@@ -1383,12 +1654,12 @@ void draw_dynamic_dashboard(std::uint32_t* pixels,
     char pad_line[160];
     std::snprintf(pad_line,
                   sizeof(pad_line),
-                  "PAD:%s  AUD:%s  BTN=0X%06X  ZOOM:%s  FLT:%s",
+                  "PAD:%s  AUD:%s  BTN=0X%06X  ZOOM:%s  RES:%s",
                   pad.connected ? "OK " : "WAIT",
                   p5psp::platform::is_audio_ready() ? "48KHZ" : "OFF  ",
                   pad.buttons,
                   fullscreen_4x ? "4X" : "3X",
-                  smooth_filter ? "SMOOTH" : "PIXEL ");
+                  render_mode_hud_short(render_mode));
     draw_text(pixels, 115, 315, pad_line, 4, pad.connected ? pass_col : accent);
 
     draw_text(pixels, 115, 390, "PSP HOMEBREW & DISC LIBRARY (/APP0/MEMSTICK + USB0):", 4, white);
@@ -1411,7 +1682,7 @@ void draw_dynamic_dashboard(std::uint32_t* pixels,
     char footer[128];
     std::snprintf(footer,
                   sizeof(footer),
-                  "UP/DN:SEL  X:LAUNCH  SQ:ZOOM  O:FILTER  TRI:RESCAN  BEAT:%llu",
+                  "UP/DN:SEL  X:LAUNCH  SQ:ZOOM  O:RES  TRI:RESCAN  BEAT:%llu",
                   static_cast<unsigned long long>(frame_counter / 60u));
     draw_text(pixels, 115, 920, footer, 4, accent);
 }
@@ -1634,7 +1905,7 @@ int main() {
     populate_game_list(games.data(), games.size(), game_count);
     std::size_t selected = 0u;
     bool fullscreen_4x = false;
-    bool smooth_filter = true;
+    RenderMode render_mode = RenderMode::Hd15x;
 
     char action_line[160]{};
     std::snprintf(action_line, sizeof(action_line), "READY: PRESS X TO LAUNCH SELECTED PSP TITLE");
@@ -1646,7 +1917,7 @@ int main() {
     std::uint64_t frame_counter = 0u;
 
     draw_dynamic_dashboard(
-        frame0, report, prev_pad, games.data(), game_count, selected, fullscreen_4x, smooth_filter, action_line, 0u);
+        frame0, report, prev_pad, games.data(), game_count, selected, fullscreen_4x, render_mode, action_line, 0u);
     flush_range(frame0, kActiveFrameBytes);
     (void)sceVideoOutSubmitFlip(video, 0, 1, flip_arg++);
     (void)sceVideoOutWaitVblank(video);
@@ -1677,11 +1948,11 @@ int main() {
             dirty_mask = 0x03u;
         }
         if ((newly_pressed & p5psp::platform::kPadCircle) != 0u) {
-            smooth_filter = !smooth_filter;
+            render_mode = next_render_mode(render_mode);
             std::snprintf(action_line,
                           sizeof(action_line),
-                          "UPSCALE FILTER SET TO: %s",
-                          smooth_filter ? "SMOOTH (BILINEAR)" : "PIXEL (NEAREST)");
+                          "RENDER MODE SET TO: %s",
+                          render_mode_menu_label(render_mode));
             dirty_mask = 0x03u;
         }
         if ((newly_pressed & p5psp::platform::kPadTriangle) != 0u) {
@@ -1700,7 +1971,7 @@ int main() {
                                                        flip_arg,
                                                        games[selected],
                                                        fullscreen_4x,
-                                                       smooth_filter,
+                                                       render_mode,
                                                        action_line,
                                                        sizeof(action_line));
             if (ran_game) {
@@ -1733,7 +2004,7 @@ int main() {
                                    game_count,
                                    selected,
                                    fullscreen_4x,
-                                   smooth_filter,
+                                   render_mode,
                                    action_line,
                                    frame_counter);
             // Card rows y=225..1000 live in macro-tile bands 1..7 (bytes 0x0F0000..0x780000).

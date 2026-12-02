@@ -1444,3 +1444,164 @@ P5_TEST(ge_hd_2x_bilinear_triangle_sprite_and_trx_save_restore) {
 
     p5psp::platform::shutdown_worker_pool();
 }
+
+P5_TEST(ge_hd_15x_and_1x_parallel_scales_and_trx_save_restore) {
+    (void)p5psp::platform::init_worker_pool(4u);
+    PspMemory mem;
+    PspGe ge;
+    auto hd_ctx = std::make_unique<PspGe::HdRenderContext>();
+    ge.attach_hd_context(hd_ctx.get());
+    ge.set_hd_enabled(true);
+
+    // Unsupported ratio is rejected without changing current 2x scale.
+    P5_EXPECT_TRUE(!ge.set_hd_scale(4u, 1u));
+    P5_EXPECT_EQ(ge.hd_width(), 960u);
+    P5_EXPECT_EQ(ge.hd_height(), 544u);
+
+    auto ge_cmd = [](uint8_t cmd, uint32_t arg) -> uint32_t {
+        return (static_cast<uint32_t>(cmd) << 24) | (arg & 0x00FFFFFFu);
+    };
+
+    constexpr uint32_t kClutAddr = 0x08930000u;
+    constexpr uint32_t kTexAddr  = 0x08931000u;
+    constexpr uint32_t kVertAddr = 0x08932000u;
+    constexpr uint32_t kSaveAddr = 0x08933000u;
+    constexpr uint32_t kListAddr = 0x08934000u;
+
+    mem.write32(kClutAddr + 0u, 0xFF0000FFu);  // idx 0: Red
+    mem.write32(kClutAddr + 4u, 0xFFFF0000u);  // idx 1: Blue
+    for (uint32_t y = 0u; y < 8u; ++y) {
+        for (uint32_t x = 0u; x < 16u; ++x) {
+            mem.write8(kTexAddr + y * 16u + x, (x < 8u) ? 0u : 1u);
+        }
+    }
+
+    constexpr uint32_t kVtype = (1u << 23) | (2u << 7) | (7u << 2) | 2u;
+    auto write_v = [&](uint32_t idx, uint16_t u, uint16_t v, uint32_t col, int16_t x, int16_t y) {
+        const uint32_t a = kVertAddr + idx * 16u;
+        mem.write16(a + 0u, u);
+        mem.write16(a + 2u, v);
+        mem.write32(a + 4u, col);
+        mem.write16(a + 8u, static_cast<uint16_t>(x));
+        mem.write16(a + 10u, static_cast<uint16_t>(y));
+        mem.write16(a + 12u, 0u);
+        mem.write16(a + 14u, 0u);
+    };
+    write_v(0u, 0u, 0u, 0xFF00FF00u, 0, 0);
+    write_v(1u, 0u, 0u, 0xFF00FF00u, 480, 272);
+    write_v(2u, 0u, 0u, 0xFFFFFFFFu, 0, 0);
+    write_v(3u, 16u, 8u, 0xFFFFFFFFu, 32, 32);
+    write_v(4u, 0u, 0u, 0xFF000000u, 0, 0);
+    write_v(5u, 0u, 0u, 0xFF000000u, 32, 32);
+    // 2D Triangle covering (100,100)-(200,100)-(100,200) solid yellow
+    write_v(6u, 0u, 0u, 0xFF00FFFFu, 100, 100);
+    write_v(7u, 0u, 0u, 0xFF00FFFFu, 200, 100);
+    write_v(8u, 0u, 0u, 0xFF00FFFFu, 100, 200);
+
+    std::vector<uint32_t> dl;
+    dl.push_back(ge_cmd(0x9Cu, 0x000000u));
+    dl.push_back(ge_cmd(0x9Du, (0x04u << 16) | 512u));
+    dl.push_back(ge_cmd(0xD2u, 3u));
+    dl.push_back(ge_cmd(0x15u, 0u));
+    dl.push_back(ge_cmd(0x16u, (271u << 10) | 479u));
+    dl.push_back(ge_cmd(0xD4u, 0u));
+    dl.push_back(ge_cmd(0xD5u, (271u << 10) | 479u));
+    dl.push_back(ge_cmd(0x10u, (kVertAddr >> 24) << 16));
+    dl.push_back(ge_cmd(0x12u, kVtype));
+    // Clear FB green
+    dl.push_back(ge_cmd(0xD3u, 0x000701u));
+    dl.push_back(ge_cmd(0x01u, kVertAddr & 0xFFFFFFu));
+    dl.push_back(ge_cmd(0x04u, (6u << 16) | 2u));
+    dl.push_back(ge_cmd(0xD3u, 0u));
+    // Draw solid yellow triangle
+    dl.push_back(ge_cmd(0x1Eu, 0u));
+    dl.push_back(ge_cmd(0x01u, (kVertAddr + 6u * 16u) & 0xFFFFFFu));
+    dl.push_back(ge_cmd(0x04u, (3u << 16) | 3u));
+    // Draw bilinear textured sprite at (0,0)-(32,32)
+    dl.push_back(ge_cmd(0xB0u, kClutAddr & 0xFFFFFFu));
+    dl.push_back(ge_cmd(0xB1u, (kClutAddr >> 24) << 16));
+    dl.push_back(ge_cmd(0xC5u, 3u | (0xFFu << 8)));
+    dl.push_back(ge_cmd(0xC4u, 1u));
+    dl.push_back(ge_cmd(0x1Eu, 1u));
+    dl.push_back(ge_cmd(0xC2u, 0u));
+    dl.push_back(ge_cmd(0xC3u, 5u));
+    dl.push_back(ge_cmd(0xC6u, 0x101u));
+    dl.push_back(ge_cmd(0xC7u, 0x101u));
+    dl.push_back(ge_cmd(0xC9u, 0x103u));
+    dl.push_back(ge_cmd(0xA0u, kTexAddr & 0xFFFFFFu));
+    dl.push_back(ge_cmd(0xA8u, ((kTexAddr >> 24) << 16) | 16u));
+    dl.push_back(ge_cmd(0xB8u, (3u << 8) | 4u));
+    dl.push_back(ge_cmd(0x01u, (kVertAddr + 32u) & 0xFFFFFFu));
+    dl.push_back(ge_cmd(0x04u, (6u << 16) | 2u));
+    // TRXKICK save -> black overwrite -> restore
+    dl.push_back(ge_cmd(0xB2u, 0x000000u));
+    dl.push_back(ge_cmd(0xB3u, (0x04u << 16) | 512u));
+    dl.push_back(ge_cmd(0xB4u, kSaveAddr & 0xFFFFFFu));
+    dl.push_back(ge_cmd(0xB5u, ((kSaveAddr >> 24) << 16) | 32u));
+    dl.push_back(ge_cmd(0xEBu, 0u));
+    dl.push_back(ge_cmd(0xECu, 0u));
+    dl.push_back(ge_cmd(0xEEu, (31u << 10) | 31u));
+    dl.push_back(ge_cmd(0xEAu, 1u));
+    dl.push_back(ge_cmd(0x1Eu, 0u));
+    dl.push_back(ge_cmd(0x01u, (kVertAddr + 64u) & 0xFFFFFFu));
+    dl.push_back(ge_cmd(0x04u, (6u << 16) | 2u));
+    dl.push_back(ge_cmd(0xB2u, kSaveAddr & 0xFFFFFFu));
+    dl.push_back(ge_cmd(0xB3u, ((kSaveAddr >> 24) << 16) | 32u));
+    dl.push_back(ge_cmd(0xB4u, 0x000000u));
+    dl.push_back(ge_cmd(0xB5u, (0x04u << 16) | 512u));
+    dl.push_back(ge_cmd(0xEBu, 0u));
+    dl.push_back(ge_cmd(0xECu, 0u));
+    dl.push_back(ge_cmd(0xEEu, (31u << 10) | 31u));
+    dl.push_back(ge_cmd(0xEAu, 1u));
+    dl.push_back(ge_cmd(0x0Fu, 0u));
+    dl.push_back(ge_cmd(0x0Cu, 0u));
+
+    for (size_t i = 0u; i < dl.size(); ++i) {
+        mem.write32(kListAddr + static_cast<uint32_t>(i * 4u), dl[i]);
+    }
+
+    // 1) Test 1.5x (720x408) parallel deferred mode
+    P5_EXPECT_TRUE(ge.set_hd_scale(3u, 2u));
+    P5_EXPECT_EQ(ge.hd_width(), 720u);
+    P5_EXPECT_EQ(ge.hd_height(), 408u);
+    (void)ge.execute_list(mem, kListAddr);
+    const uint32_t* hd15 = ge.hd_frame_for(0x04000000u);
+    P5_EXPECT_TRUE(hd15 != nullptr);
+    if (hd15) {
+        // Every strip boundary and bottom-right corner inside 720x408 is cleared green; outside is untouched (0).
+        P5_EXPECT_EQ(hd15[0u * PspGe::kHdWidth + 719u], 0xFF00FF00u);
+        P5_EXPECT_EQ(hd15[24u * PspGe::kHdWidth + 700u], 0xFF00FF00u);
+        P5_EXPECT_EQ(hd15[25u * PspGe::kHdWidth + 700u], 0xFF00FF00u);
+        P5_EXPECT_EQ(hd15[407u * PspGe::kHdWidth + 719u], 0xFF00FF00u);
+        P5_EXPECT_EQ(hd15[0u * PspGe::kHdWidth + 720u], 0u);
+        P5_EXPECT_EQ(hd15[408u * PspGe::kHdWidth + 0u], 0u);
+        // Yellow triangle interior: PSP (120,120) -> 1.5x (180,180)
+        P5_EXPECT_EQ(hd15[180u * PspGe::kHdWidth + 180u], 0xFF00FFFFu);
+        // Restored 32x32 PSP sprite = 48x48 at 1.5x: left=red, right=blue, midpoint x=23/24 bilinear purple
+        P5_EXPECT_EQ(hd15[8u * PspGe::kHdWidth + 4u], 0xFF0000FFu);
+        P5_EXPECT_EQ(hd15[8u * PspGe::kHdWidth + 42u], 0xFFFF0000u);
+        const uint32_t seam = hd15[8u * PspGe::kHdWidth + 23u];
+        P5_EXPECT_TRUE((seam & 0xFFu) > 32u && ((seam >> 16) & 0xFFu) > 32u);
+    }
+    P5_EXPECT_EQ(mem.read32(kSaveAddr + (4u * 32u + 2u) * 4u), 0xFF0000FFu);
+    P5_EXPECT_EQ(mem.read32(kSaveAddr + (4u * 32u + 28u) * 4u), 0xFFFF0000u);
+
+    // 2) Test 1x (480x272) parallel deferred mode
+    P5_EXPECT_TRUE(ge.set_hd_scale(1u, 1u));
+    P5_EXPECT_EQ(ge.hd_width(), 480u);
+    P5_EXPECT_EQ(ge.hd_height(), 272u);
+    (void)ge.execute_list(mem, kListAddr);
+    const uint32_t* hd1 = ge.hd_frame_for(0x04000000u);
+    P5_EXPECT_TRUE(hd1 != nullptr);
+    if (hd1) {
+        P5_EXPECT_EQ(hd1[0u * PspGe::kHdWidth + 479u], 0xFF00FF00u);
+        P5_EXPECT_EQ(hd1[271u * PspGe::kHdWidth + 479u], 0xFF00FF00u);
+        P5_EXPECT_EQ(hd1[0u * PspGe::kHdWidth + 480u], 0u);
+        P5_EXPECT_EQ(hd1[272u * PspGe::kHdWidth + 0u], 0u);
+        P5_EXPECT_EQ(hd1[120u * PspGe::kHdWidth + 120u], 0xFF00FFFFu);
+        P5_EXPECT_EQ(hd1[4u * PspGe::kHdWidth + 2u], 0xFF0000FFu);
+        P5_EXPECT_EQ(hd1[4u * PspGe::kHdWidth + 28u], 0xFFFF0000u);
+    }
+
+    p5psp::platform::shutdown_worker_pool();
+}

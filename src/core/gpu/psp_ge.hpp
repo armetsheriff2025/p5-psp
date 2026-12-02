@@ -12,9 +12,13 @@ class PspGe {
 public:
     static constexpr uint32_t kScreenWidth = 480u;
     static constexpr uint32_t kScreenHeight = 272u;
+    /// Maximum HD scale (backing-store geometry). The active scale is runtime-selectable
+    /// (2x = 960x544, 1.5x = 720x408, 1x = 480x272) via set_hd_scale(); HD buffers always use
+    /// a fixed row stride of kHdWidth pixels regardless of the active scale.
     static constexpr uint32_t kHdScale = 2u;
-    static constexpr uint32_t kHdWidth = kScreenWidth * kHdScale;    // 960
-    static constexpr uint32_t kHdHeight = kScreenHeight * kHdScale;  // 544
+    static constexpr uint32_t kHdWidth = kScreenWidth * kHdScale;    // 960 (row stride)
+    static constexpr uint32_t kHdHeight = kScreenHeight * kHdScale;  // 544 (max rows)
+    static constexpr uint32_t kHdStrips = 16u;                       // parallel strip count
 
     /// Compact queued primitive for parallel 16-strip 2x HD (960x544 RGBA8888) rasterization.
     struct HdQueuedPrim {
@@ -87,7 +91,18 @@ public:
     void set_hd_enabled(bool enabled) noexcept { hd_enabled_ = enabled; }
     [[nodiscard]] bool hd_enabled() const noexcept { return hd_ctx_ != nullptr && hd_enabled_; }
 
-    /// Return pointer to 960x544 RGBA8888 HD framebuffer if GE rendered to fb_addr in HD mode, else nullptr.
+    /// Select the active HD render scale as a ratio num/den. Supported: 2/1 (960x544), 3/2 (720x408),
+    /// 1/1 (480x272, parallel deferred). Returns false (and leaves the scale unchanged) otherwise.
+    /// Changing the scale discards any queued HD primitives and invalidates both HD slots.
+    bool set_hd_scale(uint32_t num, uint32_t den) noexcept;
+    [[nodiscard]] uint32_t hd_scale_num() const noexcept { return hd_num_; }
+    [[nodiscard]] uint32_t hd_scale_den() const noexcept { return hd_den_; }
+    /// Active HD frame dimensions (row stride is always kHdWidth).
+    [[nodiscard]] uint32_t hd_width() const noexcept { return hd_w_; }
+    [[nodiscard]] uint32_t hd_height() const noexcept { return hd_h_; }
+
+    /// Return pointer to the active-scale RGBA8888 HD framebuffer (hd_width() x hd_height(), stride kHdWidth)
+    /// if GE rendered to fb_addr in HD mode, else nullptr.
     [[nodiscard]] const uint32_t* hd_frame_for(uint32_t fb_addr) const noexcept;
 
     /// Execute a PSP GE display list in PspMemory (handling BASE, OFFSET, JUMP, CALL, RET,
@@ -399,8 +414,26 @@ private:
                                               const ScreenVertex& v2,
                                               const ScreenVertex& v3) noexcept;
 
+    /// First HD pixel covered by PSP pixel v along X/Y (v in [0, 480] / [0, 272]); PSP pixel v
+    /// covers HD [edge(v), edge(v+1)). Uses HD pixel-center sampling: edge(v) = ceil((2*v*num - den) / (2*den)).
+    [[nodiscard]] int32_t hd_x_edge(int32_t v) const noexcept {
+        return hd_x_edge_[v < 0 ? 0 : (v > static_cast<int32_t>(kScreenWidth) ? static_cast<int32_t>(kScreenWidth) : v)];
+    }
+    [[nodiscard]] int32_t hd_y_edge(int32_t v) const noexcept {
+        return hd_y_edge_[v < 0 ? 0 : (v > static_cast<int32_t>(kScreenHeight) ? static_cast<int32_t>(kScreenHeight) : v)];
+    }
+    void rebuild_hd_edges() noexcept;
+    void invalidate_hd_slots() noexcept;
+
     HdRenderContext* hd_ctx_ = nullptr;
     bool hd_enabled_ = true;
+    uint32_t hd_num_ = 2u;
+    uint32_t hd_den_ = 1u;
+    uint32_t hd_w_ = kHdWidth;
+    uint32_t hd_h_ = kHdHeight;
+    float hd_scale_f_ = 2.0f;
+    uint16_t hd_x_edge_[kScreenWidth + 1u]{};
+    uint16_t hd_y_edge_[kScreenHeight + 1u]{};
     uint32_t hd_slot_fb_off_[2]{0xFFFFFFFFu, 0xFFFFFFFFu};
     bool hd_slot_valid_[2]{false, false};
     uint32_t hd_slot_age_[2]{0u, 0u};
@@ -413,6 +446,8 @@ private:
     uint32_t hd_trx_save_addr_[2]{0u, 0u};
     uint16_t hd_trx_save_w_[2]{0u, 0u};
     uint16_t hd_trx_save_h_[2]{0u, 0u};
+    uint16_t hd_trx_save_hw_[2]{0u, 0u};  // saved block extent in HD pixels
+    uint16_t hd_trx_save_hh_[2]{0u, 0u};
     uint32_t hd_trx_save_next_ = 0u;
 };
 

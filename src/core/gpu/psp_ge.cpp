@@ -637,15 +637,34 @@ void PspGe::reset() noexcept {
     hd_trx_save_w_[1] = 0u;
     hd_trx_save_h_[0] = 0u;
     hd_trx_save_h_[1] = 0u;
+    hd_trx_save_hw_[0] = 0u;
+    hd_trx_save_hw_[1] = 0u;
+    hd_trx_save_hh_[0] = 0u;
+    hd_trx_save_hh_[1] = 0u;
     hd_trx_save_next_ = 0u;
+    rebuild_hd_edges();
     if (hd_ctx_) {
         std::memset(hd_ctx_->color, 0, sizeof(hd_ctx_->color));
         std::memset(hd_ctx_->zbuf, 0, sizeof(hd_ctx_->zbuf));
     }
 }
 
-void PspGe::attach_hd_context(HdRenderContext* ctx) noexcept {
-    hd_ctx_ = ctx;
+void PspGe::rebuild_hd_edges() noexcept {
+    // PSP pixel v covers HD pixels [edge(v), edge(v+1)) where an HD pixel h belongs to the PSP pixel
+    // containing its center: floor((h + 0.5) * den / num). edge(v) = ceil((2*v*num - den) / (2*den)).
+    const uint32_t two_den = 2u * hd_den_;
+    for (uint32_t v = 0u; v <= kScreenWidth; ++v) {
+        hd_x_edge_[v] = static_cast<uint16_t>((2u * v * hd_num_ + hd_den_ - 1u) / two_den);
+    }
+    for (uint32_t v = 0u; v <= kScreenHeight; ++v) {
+        hd_y_edge_[v] = static_cast<uint16_t>((2u * v * hd_num_ + hd_den_ - 1u) / two_den);
+    }
+    hd_w_ = hd_x_edge_[kScreenWidth];
+    hd_h_ = hd_y_edge_[kScreenHeight];
+    hd_scale_f_ = static_cast<float>(hd_num_) / static_cast<float>(hd_den_);
+}
+
+void PspGe::invalidate_hd_slots() noexcept {
     hd_slot_fb_off_[0] = 0xFFFFFFFFu;
     hd_slot_fb_off_[1] = 0xFFFFFFFFu;
     hd_slot_valid_[0] = false;
@@ -653,10 +672,32 @@ void PspGe::attach_hd_context(HdRenderContext* ctx) noexcept {
     hd_prim_count_ = 0u;
     hd_clut_count_ = 0u;
     hd_clut_snap_dirty_ = true;
+    hd_trx_save_addr_[0] = 0u;
+    hd_trx_save_addr_[1] = 0u;
     if (hd_ctx_) {
         std::memset(hd_ctx_->color, 0, sizeof(hd_ctx_->color));
         std::memset(hd_ctx_->zbuf, 0, sizeof(hd_ctx_->zbuf));
     }
+}
+
+bool PspGe::set_hd_scale(uint32_t num, uint32_t den) noexcept {
+    const bool supported = (num == 2u && den == 1u) || (num == 3u && den == 2u) || (num == 1u && den == 1u);
+    if (!supported) {
+        return false;
+    }
+    if (num == hd_num_ && den == hd_den_) {
+        return true;
+    }
+    hd_num_ = num;
+    hd_den_ = den;
+    rebuild_hd_edges();
+    invalidate_hd_slots();
+    return true;
+}
+
+void PspGe::attach_hd_context(HdRenderContext* ctx) noexcept {
+    hd_ctx_ = ctx;
+    invalidate_hd_slots();
 }
 
 const uint32_t* PspGe::hd_frame_for(uint32_t fb_addr) const noexcept {
@@ -769,15 +810,21 @@ void PspGe::execute_trx_kick(core::PspMemory& mem, uint32_t arg) noexcept {
     }
 
     if (src_hd_slot >= 0) {
-        // Source is an active 2x HD framebuffer: downsample 2x2 HD pixels into guest destination memory
-        // (so games doing FB-to-RAM bloom/save copies read the real rendered scene instead of black VRAM!).
+        // Source is an active HD framebuffer: box-downsample the HD pixels covering each PSP pixel into guest
+        // destination memory (so games doing FB-to-RAM bloom/save copies read the real rendered scene instead of
+        // black VRAM!). Exact 2x2 average at 2x; 1x1/1x2/2x2 footprints at 1.5x; passthrough at 1x.
         const uint32_t* const hd_src = hd_ctx_->color[src_hd_slot];
         const uint32_t fmt = (bpp == 4u) ? 3u : (pixel_mode_ & 3u);
         const uint32_t copy_w = std::min(trx_w_, (trx_src_x_ < kScreenWidth) ? (kScreenWidth - trx_src_x_) : 0u);
         const uint32_t copy_h = std::min(trx_h_, (trx_src_y_ < kScreenHeight) ? (kScreenHeight - trx_src_y_) : 0u);
+        const int32_t sx0 = static_cast<int32_t>(std::min(trx_src_x_, kScreenWidth));
+        const int32_t sy0 = static_cast<int32_t>(std::min(trx_src_y_, kScreenHeight));
+        const uint32_t hsx0 = static_cast<uint32_t>(hd_x_edge(sx0));
+        const uint32_t hsy0 = static_cast<uint32_t>(hd_y_edge(sy0));
+        const uint32_t hsw = static_cast<uint32_t>(hd_x_edge(sx0 + static_cast<int32_t>(copy_w))) - hsx0;
+        const uint32_t hsh = static_cast<uint32_t>(hd_y_edge(sy0 + static_cast<int32_t>(copy_h))) - hsy0;
 
-        // Lossless 2x HD save cache for small FB-to-RAM save/restore blocks (e.g., 64x64 bloom scratch save).
-        uint32_t* save_dst = nullptr;
+        // Lossless HD save cache for small FB-to-RAM save/restore blocks (e.g., 64x64 bloom scratch save).
         if (dst_hd_slot < 0 && trx_dst_x_ == 0u && trx_dst_y_ == 0u &&
             copy_w > 0u && copy_h > 0u &&
             copy_w <= HdRenderContext::kMaxTrxSaveDim && copy_h <= HdRenderContext::kMaxTrxSaveDim) {
@@ -788,49 +835,66 @@ void PspGe::execute_trx_kick(core::PspMemory& mem, uint32_t arg) noexcept {
             hd_trx_save_addr_[slot] = trx_dst_;
             hd_trx_save_w_[slot] = static_cast<uint16_t>(copy_w);
             hd_trx_save_h_[slot] = static_cast<uint16_t>(copy_h);
-            save_dst = hd_ctx_->trx_save[slot];
+            hd_trx_save_hw_[slot] = static_cast<uint16_t>(hsw);
+            hd_trx_save_hh_[slot] = static_cast<uint16_t>(hsh);
+            uint32_t* const save_dst = hd_ctx_->trx_save[slot];
+            for (uint32_t r = 0u; r < hsh; ++r) {
+                std::memcpy(save_dst + r * hsw, hd_src + (hsy0 + r) * kHdWidth + hsx0, hsw * sizeof(uint32_t));
+            }
         }
 
         for (uint32_t y = 0u; y < copy_h; ++y) {
-            const uint32_t sy = trx_src_y_ + y;
-            const uint32_t* const r0 = hd_src + (sy * 2u) * kHdWidth + trx_src_x_ * 2u;
-            const uint32_t* const r1 = r0 + kHdWidth;
-            if (save_dst) {
-                const uint32_t save_stride = copy_w * 2u;
-                std::memcpy(save_dst + (y * 2u) * save_stride, r0, save_stride * sizeof(uint32_t));
-                std::memcpy(save_dst + (y * 2u + 1u) * save_stride, r1, save_stride * sizeof(uint32_t));
-            }
+            const int32_t sy = sy0 + static_cast<int32_t>(y);
+            const uint32_t* const r0 = hd_src + static_cast<uint32_t>(hd_y_edge(sy)) * kHdWidth;
+            const uint32_t* const r1 = hd_src + static_cast<uint32_t>(hd_y_edge(sy + 1) - 1) * kHdWidth;
+            auto box = [&](uint32_t x) noexcept -> uint32_t {
+                const int32_t sx = sx0 + static_cast<int32_t>(x);
+                const uint32_t a = static_cast<uint32_t>(hd_x_edge(sx));
+                const uint32_t b = static_cast<uint32_t>(hd_x_edge(sx + 1) - 1);
+                const uint32_t c0 = lerp_abgr8(r0[a], r0[b], 128u);
+                const uint32_t c1 = lerp_abgr8(r1[a], r1[b], 128u);
+                return lerp_abgr8(c0, c1, 128u);
+            };
             const uint32_t d_addr = trx_dst_ + ((trx_dst_y_ + y) * dw + trx_dst_x_) * bpp;
             uint8_t* dp = mem.translate(d_addr, copy_w * bpp);
             if (dp && fmt == 3u) {
                 auto* dp32 = reinterpret_cast<uint32_t*>(dp);
                 for (uint32_t x = 0u; x < copy_w; ++x) {
-                    const uint32_t c0 = lerp_abgr8(r0[x * 2u], r0[x * 2u + 1u], 128u);
-                    const uint32_t c1 = lerp_abgr8(r1[x * 2u], r1[x * 2u + 1u], 128u);
-                    dp32[x] = lerp_abgr8(c0, c1, 128u);
+                    dp32[x] = box(x);
                 }
             } else if (dp && fmt != 3u) {
                 auto* dp16 = reinterpret_cast<uint16_t*>(dp);
                 for (uint32_t x = 0u; x < copy_w; ++x) {
-                    const uint32_t c0 = lerp_abgr8(r0[x * 2u], r0[x * 2u + 1u], 128u);
-                    const uint32_t c1 = lerp_abgr8(r1[x * 2u], r1[x * 2u + 1u], 128u);
-                    dp16[x] = static_cast<uint16_t>(abgr8_to_psp_pixel(lerp_abgr8(c0, c1, 128u), fmt));
+                    dp16[x] = static_cast<uint16_t>(abgr8_to_psp_pixel(box(x), fmt));
                 }
             } else {
                 for (uint32_t x = 0u; x < copy_w; ++x) {
-                    const uint32_t c0 = lerp_abgr8(r0[x * 2u], r0[x * 2u + 1u], 128u);
-                    const uint32_t c1 = lerp_abgr8(r1[x * 2u], r1[x * 2u + 1u], 128u);
-                    const uint32_t avg = lerp_abgr8(c0, c1, 128u);
+                    const uint32_t avg = box(x);
                     if (bpp == 4u) mem.write32(d_addr + x * 4u, avg);
                     else mem.write16(d_addr + x * 2u, static_cast<uint16_t>(abgr8_to_psp_pixel(avg, fmt)));
                 }
             }
-            if (dst_hd_slot >= 0 && trx_dst_y_ + y < kScreenHeight) {
-                const uint32_t dx_end = std::min(copy_w, (trx_dst_x_ < kScreenWidth) ? (kScreenWidth - trx_dst_x_) : 0u);
-                uint32_t* const d0 = hd_ctx_->color[dst_hd_slot] + ((trx_dst_y_ + y) * 2u) * kHdWidth + trx_dst_x_ * 2u;
-                uint32_t* const d1 = d0 + kHdWidth;
-                std::memmove(d0, r0, dx_end * 2u * sizeof(uint32_t));
-                std::memmove(d1, r1, dx_end * 2u * sizeof(uint32_t));
+        }
+
+        // HD -> HD framebuffer copy: move the full-resolution pixels directly.
+        if (dst_hd_slot >= 0 && trx_dst_x_ < kScreenWidth && trx_dst_y_ < kScreenHeight) {
+            const uint32_t dx_end = std::min(copy_w, kScreenWidth - trx_dst_x_);
+            const uint32_t dy_end = std::min(copy_h, kScreenHeight - trx_dst_y_);
+            const int32_t dx0 = static_cast<int32_t>(trx_dst_x_);
+            const int32_t dy0 = static_cast<int32_t>(trx_dst_y_);
+            const uint32_t hdx0 = static_cast<uint32_t>(hd_x_edge(dx0));
+            const uint32_t hdy0 = static_cast<uint32_t>(hd_y_edge(dy0));
+            const uint32_t hdw = static_cast<uint32_t>(hd_x_edge(dx0 + static_cast<int32_t>(dx_end))) - hdx0;
+            const uint32_t hdh = static_cast<uint32_t>(hd_y_edge(dy0 + static_cast<int32_t>(dy_end))) - hdy0;
+            const uint32_t src_w = static_cast<uint32_t>(hd_x_edge(sx0 + static_cast<int32_t>(dx_end))) - hsx0;
+            const uint32_t src_h = static_cast<uint32_t>(hd_y_edge(sy0 + static_cast<int32_t>(dy_end))) - hsy0;
+            const uint32_t cw = std::min(hdw, src_w);
+            uint32_t* const hd_dst = hd_ctx_->color[dst_hd_slot];
+            for (uint32_t r = 0u; r < hdh && src_h > 0u && cw > 0u; ++r) {
+                const uint32_t sr = std::min(r, src_h - 1u);
+                uint32_t* const d = hd_dst + (hdy0 + r) * kHdWidth + hdx0;
+                std::memmove(d, hd_src + (hsy0 + sr) * kHdWidth + hsx0, cw * sizeof(uint32_t));
+                for (uint32_t x = cw; x < hdw; ++x) d[x] = d[cw - 1u];
             }
         }
         return;
@@ -849,8 +913,8 @@ void PspGe::execute_trx_kick(core::PspMemory& mem, uint32_t arg) noexcept {
             }
         }
     }
-    // Mirror 2D VRAM TRXKICK uploads into any matching 2x HD display slot (using lossless HD cache on restore!).
-    if (dst_hd_slot >= 0) {
+    // Mirror 2D VRAM TRXKICK uploads into any matching HD display slot (using lossless HD cache on restore!).
+    if (dst_hd_slot >= 0 && trx_dst_x_ < kScreenWidth && trx_dst_y_ < kScreenHeight) {
         uint32_t* const hd_col = hd_ctx_->color[dst_hd_slot];
         const uint32_t y_end = std::min(kScreenHeight, trx_dst_y_ + trx_h_);
         const uint32_t x_end = std::min(kScreenWidth, trx_dst_x_ + trx_w_);
@@ -861,26 +925,34 @@ void PspGe::execute_trx_kick(core::PspMemory& mem, uint32_t arg) noexcept {
         }
         if (save_hit >= 0) {
             const uint32_t* const saved = hd_ctx_->trx_save[save_hit];
-            const uint32_t save_stride = trx_w_ * 2u;
-            const uint32_t copy_w2 = (x_end > trx_dst_x_) ? ((x_end - trx_dst_x_) * 2u) : 0u;
-            for (uint32_t dy = trx_dst_y_; dy < y_end; ++dy) {
-                const uint32_t sy = dy - trx_dst_y_;
-                uint32_t* const r0 = hd_col + (dy * 2u) * kHdWidth + trx_dst_x_ * 2u;
-                uint32_t* const r1 = r0 + kHdWidth;
-                std::memcpy(r0, saved + (sy * 2u) * save_stride, copy_w2 * sizeof(uint32_t));
-                std::memcpy(r1, saved + (sy * 2u + 1u) * save_stride, copy_w2 * sizeof(uint32_t));
+            const uint32_t save_stride = hd_trx_save_hw_[save_hit];
+            const uint32_t save_h = hd_trx_save_hh_[save_hit];
+            const uint32_t hdx0 = static_cast<uint32_t>(hd_x_edge(static_cast<int32_t>(trx_dst_x_)));
+            const uint32_t hdy0 = static_cast<uint32_t>(hd_y_edge(static_cast<int32_t>(trx_dst_y_)));
+            const uint32_t hdw = static_cast<uint32_t>(hd_x_edge(static_cast<int32_t>(x_end))) - hdx0;
+            const uint32_t hdh = static_cast<uint32_t>(hd_y_edge(static_cast<int32_t>(y_end))) - hdy0;
+            const uint32_t cw = std::min(hdw, save_stride);
+            for (uint32_t r = 0u; r < hdh && save_h > 0u && cw > 0u; ++r) {
+                const uint32_t sr = std::min(r, save_h - 1u);
+                uint32_t* const dst_row = hd_col + (hdy0 + r) * kHdWidth + hdx0;
+                std::memcpy(dst_row, saved + sr * save_stride, cw * sizeof(uint32_t));
+                for (uint32_t x = cw; x < hdw; ++x) dst_row[x] = dst_row[cw - 1u];
             }
         } else {
             const uint32_t fmt = (bpp == 4u) ? 3u : (pixel_mode_ & 3u);
             for (uint32_t dy = trx_dst_y_; dy < y_end; ++dy) {
-                uint32_t* const r0 = hd_col + (dy * 2u) * kHdWidth;
-                uint32_t* const r1 = r0 + kHdWidth;
+                const uint32_t hy0 = static_cast<uint32_t>(hd_y_edge(static_cast<int32_t>(dy)));
+                const uint32_t hy1 = static_cast<uint32_t>(hd_y_edge(static_cast<int32_t>(dy + 1u)));
                 for (uint32_t dx = trx_dst_x_; dx < x_end; ++dx) {
                     const uint32_t px = read_psp_pixel_rgba(mem, trx_dst_, dw, fmt, dx, dy);
-                    r0[dx * 2u + 0u] = px;
-                    r0[dx * 2u + 1u] = px;
-                    r1[dx * 2u + 0u] = px;
-                    r1[dx * 2u + 1u] = px;
+                    const uint32_t hx0 = static_cast<uint32_t>(hd_x_edge(static_cast<int32_t>(dx)));
+                    const uint32_t hx1 = static_cast<uint32_t>(hd_x_edge(static_cast<int32_t>(dx + 1u)));
+                    for (uint32_t hy = hy0; hy < hy1; ++hy) {
+                        uint32_t* const r = hd_col + hy * kHdWidth;
+                        for (uint32_t hx = hx0; hx < hx1; ++hx) {
+                            r[hx] = px;
+                        }
+                    }
                 }
             }
         }
@@ -3291,18 +3363,21 @@ struct HdStripJob {
     PspGe::HdRenderContext* ctx = nullptr;
     uint32_t slot = 0u;
     uint32_t prim_count = 0u;
+    uint32_t hd_height = PspGe::kHdHeight;
 };
 
 void hd_strip_worker(uint32_t strip_idx, void* ctx_ptr) noexcept {
-    constexpr int32_t kStripHeight = static_cast<int32_t>(PspGe::kHdHeight / 16u);  // 34 rows
     const auto* job = static_cast<const HdStripJob*>(ctx_ptr);
     const core::PspMemory& mem = *job->mem;
     PspGe::HdRenderContext* const ctx = job->ctx;
     uint32_t* const fb_base = ctx->color[job->slot];
     uint16_t* const zb_base = ctx->zbuf;
 
-    const int32_t strip_y0 = static_cast<int32_t>(strip_idx) * kStripHeight;
-    const int32_t strip_y1 = strip_y0 + kStripHeight - 1;
+    const int32_t strip_y0 = static_cast<int32_t>((strip_idx * job->hd_height) / PspGe::kHdStrips);
+    const int32_t strip_y1 = static_cast<int32_t>(((strip_idx + 1u) * job->hd_height) / PspGe::kHdStrips) - 1;
+    if (strip_y0 > strip_y1) {
+        return;
+    }
 
     for (uint32_t pi = 0u; pi < job->prim_count; ++pi) {
         const PspGe::HdQueuedPrim& p = ctx->prims[pi];
@@ -3868,11 +3943,12 @@ void PspGe::flush_hd_queue(core::PspMemory& mem) noexcept {
     job.ctx = hd_ctx_;
     job.slot = hd_active_slot_;
     job.prim_count = hd_prim_count_;
+    job.hd_height = hd_h_;
 
     // Run very tiny batches inline on the main thread to avoid unnecessary worker wakeups.
     if (hd_prim_count_ <= 2u) {
         uint64_t total_area = 0u;
-        int32_t min_y = static_cast<int32_t>(kHdHeight) - 1;
+        int32_t min_y = static_cast<int32_t>(hd_h_) - 1;
         int32_t max_y = 0;
         for (uint32_t i = 0u; i < hd_prim_count_; ++i) {
             const HdQueuedPrim& pr = hd_ctx_->prims[i];
@@ -3883,9 +3959,12 @@ void PspGe::flush_hd_queue(core::PspMemory& mem) noexcept {
             max_y = std::max<int32_t>(max_y, pr.max_y);
         }
         if (total_area < 24576u) {
-            constexpr int32_t kStripHeight = static_cast<int32_t>(kHdHeight / 16u);
-            const uint32_t s0 = static_cast<uint32_t>(std::max(0, min_y / kStripHeight));
-            const uint32_t s1 = static_cast<uint32_t>(std::min(15, max_y / kStripHeight));
+            const int32_t clamped_min = std::max<int32_t>(0, min_y);
+            const int32_t clamped_max = std::min<int32_t>(static_cast<int32_t>(hd_h_) - 1, max_y);
+            const uint32_t s0 = std::min<uint32_t>(
+                kHdStrips - 1u, (static_cast<uint32_t>(clamped_min + 1) * kHdStrips - 1u) / hd_h_);
+            const uint32_t s1 = std::min<uint32_t>(
+                kHdStrips - 1u, (static_cast<uint32_t>(clamped_max + 1) * kHdStrips - 1u) / hd_h_);
             for (uint32_t s = s0; s <= s1; ++s) {
                 hd_strip_worker(s, &job);
             }
@@ -3896,7 +3975,7 @@ void PspGe::flush_hd_queue(core::PspMemory& mem) noexcept {
         }
     }
 
-    platform::parallel_for(16u, &hd_strip_worker, &job);
+    platform::parallel_for(kHdStrips, &hd_strip_worker, &job);
     hd_prim_count_ = 0u;
     hd_clut_count_ = 0u;
     hd_clut_snap_dirty_ = true;
@@ -3911,12 +3990,13 @@ bool PspGe::enqueue_hd_triangle(core::PspMemory& mem,
                                 bool perspective,
                                 bool is_2d) noexcept {
     if (!hd_ctx_) return false;
+    const float scale = hd_scale_f_;
     ScreenVertex v0 = in0;
     ScreenVertex v1 = in1;
     ScreenVertex v2 = in2;
-    v0.x *= 2.0f; v0.y *= 2.0f;
-    v1.x *= 2.0f; v1.y *= 2.0f;
-    v2.x *= 2.0f; v2.y *= 2.0f;
+    v0.x *= scale; v0.y *= scale;
+    v1.x *= scale; v1.y *= scale;
+    v2.x *= scale; v2.y *= scale;
 
     float area = (v1.x - v0.x) * (v2.y - v0.y) - (v1.y - v0.y) * (v2.x - v0.x);
     if (core::fmath::fabs_f(area) < 1e-4f) {
@@ -3932,10 +4012,17 @@ bool PspGe::enqueue_hd_triangle(core::PspMemory& mem,
         area = -area;
     }
 
-    const int32_t clip_x1 = std::max(0, std::max(scissor_x1_, region_x1_) * 2);
-    const int32_t clip_y1 = std::max(0, std::max(scissor_y1_, region_y1_) * 2);
-    const int32_t clip_x2 = std::min<int32_t>(static_cast<int32_t>(kHdWidth) - 1, std::min(scissor_x2_, region_x2_) * 2 + 1);
-    const int32_t clip_y2 = std::min<int32_t>(static_cast<int32_t>(kHdHeight) - 1, std::min(scissor_y2_, region_y2_) * 2 + 1);
+    const int32_t psp_x1 = std::max(0, std::max(scissor_x1_, region_x1_));
+    const int32_t psp_y1 = std::max(0, std::max(scissor_y1_, region_y1_));
+    const int32_t psp_x2 = std::min<int32_t>(static_cast<int32_t>(kScreenWidth) - 1, std::min(scissor_x2_, region_x2_));
+    const int32_t psp_y2 = std::min<int32_t>(static_cast<int32_t>(kScreenHeight) - 1, std::min(scissor_y2_, region_y2_));
+    if (psp_x1 > psp_x2 || psp_y1 > psp_y2) {
+        return true;
+    }
+    const int32_t clip_x1 = hd_x_edge(psp_x1);
+    const int32_t clip_y1 = hd_y_edge(psp_y1);
+    const int32_t clip_x2 = hd_x_edge(psp_x2 + 1) - 1;
+    const int32_t clip_y2 = hd_y_edge(psp_y2 + 1) - 1;
     if (clip_x1 > clip_x2 || clip_y1 > clip_y2) {
         return true;
     }
@@ -4088,15 +4175,23 @@ bool PspGe::enqueue_hd_sprite(core::PspMemory& mem,
                               const ScreenVertex& v0,
                               const ScreenVertex& v1) noexcept {
     if (!hd_ctx_) return false;
-    const float fx0 = std::min(v0.x, v1.x) * 2.0f;
-    const float fx1 = std::max(v0.x, v1.x) * 2.0f;
-    const float fy0 = std::min(v0.y, v1.y) * 2.0f;
-    const float fy1 = std::max(v0.y, v1.y) * 2.0f;
+    const float scale = hd_scale_f_;
+    const float fx0 = std::min(v0.x, v1.x) * scale;
+    const float fx1 = std::max(v0.x, v1.x) * scale;
+    const float fy0 = std::min(v0.y, v1.y) * scale;
+    const float fy1 = std::max(v0.y, v1.y) * scale;
 
-    const int32_t clip_x1 = std::max(0, std::max(scissor_x1_, region_x1_) * 2);
-    const int32_t clip_y1 = std::max(0, std::max(scissor_y1_, region_y1_) * 2);
-    const int32_t clip_x2 = std::min<int32_t>(static_cast<int32_t>(kHdWidth) - 1, std::min(scissor_x2_, region_x2_) * 2 + 1);
-    const int32_t clip_y2 = std::min<int32_t>(static_cast<int32_t>(kHdHeight) - 1, std::min(scissor_y2_, region_y2_) * 2 + 1);
+    const int32_t psp_x1 = std::max(0, std::max(scissor_x1_, region_x1_));
+    const int32_t psp_y1 = std::max(0, std::max(scissor_y1_, region_y1_));
+    const int32_t psp_x2 = std::min<int32_t>(static_cast<int32_t>(kScreenWidth) - 1, std::min(scissor_x2_, region_x2_));
+    const int32_t psp_y2 = std::min<int32_t>(static_cast<int32_t>(kScreenHeight) - 1, std::min(scissor_y2_, region_y2_));
+    if (psp_x1 > psp_x2 || psp_y1 > psp_y2) {
+        return true;
+    }
+    const int32_t clip_x1 = hd_x_edge(psp_x1);
+    const int32_t clip_y1 = hd_y_edge(psp_y1);
+    const int32_t clip_x2 = hd_x_edge(psp_x2 + 1) - 1;
+    const int32_t clip_y2 = hd_y_edge(psp_y2 + 1) - 1;
 
     const int32_t x0 = std::max(clip_x1, static_cast<int32_t>(core::fmath::floor_f(fx0)));
     const int32_t y0 = std::max(clip_y1, static_cast<int32_t>(core::fmath::floor_f(fy0)));
@@ -4249,10 +4344,11 @@ bool PspGe::try_enqueue_hd_2d_quad(core::PspMemory& mem,
         std::swap(v_start, v_end);
     }
 
-    const float fx0 = x_start * 2.0f;
-    const float fx1 = x_end * 2.0f;
-    const float fy0 = y_start * 2.0f;
-    const float fy1 = y_end * 2.0f;
+    const float scale = hd_scale_f_;
+    const float fx0 = x_start * scale;
+    const float fx1 = x_end * scale;
+    const float fy0 = y_start * scale;
+    const float fy1 = y_end * scale;
     const float dx = fx1 - fx0;
     const float dy = fy1 - fy0;
     if (dx < 1e-5f || dy < 1e-5f) {
@@ -4260,10 +4356,18 @@ bool PspGe::try_enqueue_hd_2d_quad(core::PspMemory& mem,
         return true;
     }
 
-    const int32_t clip_x1 = std::max(0, std::max(scissor_x1_, region_x1_) * 2);
-    const int32_t clip_y1 = std::max(0, std::max(scissor_y1_, region_y1_) * 2);
-    const int32_t clip_x2 = std::min<int32_t>(static_cast<int32_t>(kHdWidth) - 1, std::min(scissor_x2_, region_x2_) * 2 + 1);
-    const int32_t clip_y2 = std::min<int32_t>(static_cast<int32_t>(kHdHeight) - 1, std::min(scissor_y2_, region_y2_) * 2 + 1);
+    const int32_t psp_x1 = std::max(0, std::max(scissor_x1_, region_x1_));
+    const int32_t psp_y1 = std::max(0, std::max(scissor_y1_, region_y1_));
+    const int32_t psp_x2 = std::min<int32_t>(static_cast<int32_t>(kScreenWidth) - 1, std::min(scissor_x2_, region_x2_));
+    const int32_t psp_y2 = std::min<int32_t>(static_cast<int32_t>(kScreenHeight) - 1, std::min(scissor_y2_, region_y2_));
+    if (psp_x1 > psp_x2 || psp_y1 > psp_y2) {
+        primitives_drawn_ += 2u;
+        return true;
+    }
+    const int32_t clip_x1 = hd_x_edge(psp_x1);
+    const int32_t clip_y1 = hd_y_edge(psp_y1);
+    const int32_t clip_x2 = hd_x_edge(psp_x2 + 1) - 1;
+    const int32_t clip_y2 = hd_y_edge(psp_y2 + 1) - 1;
     const int32_t x0 = std::max(clip_x1, static_cast<int32_t>(core::fmath::ceil_f(fx0 - 0.5f)));
     const int32_t x1 = std::min(clip_x2 + 1, static_cast<int32_t>(core::fmath::ceil_f(fx1 - 0.5f)));
     const int32_t y0 = std::max(clip_y1, static_cast<int32_t>(core::fmath::ceil_f(fy0 - 0.5f)));
