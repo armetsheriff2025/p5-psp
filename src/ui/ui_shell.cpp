@@ -939,13 +939,19 @@ void UiShell::draw_system_hub(UiCanvas& canvas, const UiFontAtlas& font) const n
                       diag_.pad_rx,
                       diag_.pad_ry);
 
-        canvas.fill_rounded_rect(632, 260, 1148, 340, 16, rgba(10, 16, 32, 185));
-        canvas.stroke_rounded_rect(632, 260, 1148, 340, 16, 1, theme::kGlassBorder);
+        canvas.fill_rounded_rect(632, 260, 1148, 410, 16, rgba(10, 16, 32, 185));
+        canvas.stroke_rounded_rect(632, 260, 1148, 410, 16, 1, theme::kGlassBorder);
         font.draw_text(canvas, 664, 296, line1, FontSize::Body, diag_.self_test_passed() ? theme::kAccentEmerald : theme::kAccentRose);
-        font.draw_text(canvas, 664, 356, line2, FontSize::Body, theme::kTextPrimary);
-        font.draw_text(canvas, 664, 416, line3, FontSize::Body, theme::kTextSecondary);
-        font.draw_text(canvas, 664, 476, line4, FontSize::Body, theme::kAccentPsBlue);
-        font.draw_text(canvas, 664, 540, "Persistent Storage: /download0  (Atomic Fsync + CRC32 Configs)", FontSize::Caption, theme::kTextMuted);
+        font.draw_text(canvas, 664, 354, line2, FontSize::Body, theme::kTextPrimary);
+        font.draw_text(canvas, 664, 412, line3, FontSize::Body, theme::kTextSecondary);
+        font.draw_text(canvas, 664, 470, line4, FontSize::Body, theme::kAccentPsBlue);
+        char gpu_line[224];
+        std::snprintf(gpu_line,
+                      sizeof(gpu_line),
+                      "GPU Probe (M5.1):  %s",
+                      diag_.gpu_probe_summary[0] ? diag_.gpu_probe_summary : "Not Run");
+        font.draw_text_ellipsis(canvas, 664, 532, 1084, gpu_line, FontSize::Body, theme::kAccentViolet, false);
+        font.draw_text(canvas, 664, 604, "Persistent Storage: /download0  (Atomic Fsync + CRC32 Configs)", FontSize::Caption, theme::kTextMuted);
     }
 
     font.draw_text_shadow(canvas,

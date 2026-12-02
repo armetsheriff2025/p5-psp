@@ -206,6 +206,7 @@ build_inside_linux() {
     "$clangxx_bin" "${target_flags[@]}" -c "$ROOT_DIR/src/ui/ui_sfx.cpp" -o "$obj_dir/ui_sfx.o"
     "$clangxx_bin" "${target_flags[@]}" -c "$ROOT_DIR/src/ui/ui_shell.cpp" -o "$obj_dir/ui_shell.o"
     "$clangxx_bin" "${target_flags[@]}" -c "$ROOT_DIR/src/platform/pal.cpp" -o "$obj_dir/pal.o"
+    "$clangxx_bin" "${target_flags[@]}" -c "$ROOT_DIR/src/platform/ps5/ps5_gpu_probe.cpp" -o "$obj_dir/ps5_gpu_probe.o"
     "$clangxx_bin" "${target_flags[@]}" -c "$ROOT_DIR/src/platform/ps5/ps5_video_smoke.cpp" -o "$obj_dir/ps5_video_smoke.o"
 
     echo "==> [link] Linking PIE ELF and building eboot.bin FSELF..."
@@ -238,6 +239,7 @@ build_inside_linux() {
         "$obj_dir/ui_sfx.o" \
         "$obj_dir/ui_shell.o" \
         "$obj_dir/pal.o" \
+        "$obj_dir/ps5_gpu_probe.o" \
         "$obj_dir/ps5_video_smoke.o" \
         --as-needed "$SDK_DIR"/target/lib/*.so \
         --hash-style=gnu

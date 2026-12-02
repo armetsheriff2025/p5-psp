@@ -58,6 +58,7 @@ struct ShellDiagnostics {
     uint8_t pad_ly = 128u;
     uint8_t pad_rx = 128u;
     uint8_t pad_ry = 128u;
+    char gpu_probe_summary[192]{};
 
     [[nodiscard]] bool self_test_passed() const noexcept {
         return memory_ready && mirror_ok && cpu_ok && fpu_vfpu_ok && loader_ok && hle_ge_ok && bus_faults == 0u;

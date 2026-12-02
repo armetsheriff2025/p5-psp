@@ -18,6 +18,7 @@
 #include "core/loader/png_decoder.hpp"
 #include "core/memory/psp_memory.hpp"
 #include "platform/pal.hpp"
+#include "platform/ps5/ps5_gpu_probe.hpp"
 #include "ui/ui_canvas.hpp"
 #include "ui/ui_font.hpp"
 #include "ui/ui_sfx.hpp"
@@ -146,6 +147,8 @@ struct ConsoleOsRuntime {
     std::uint32_t prev_pic1_h = 0u;
     std::uint32_t prev_pic1_rgba[LauncherArtCache::kPicMaxW * LauncherArtCache::kPicMaxH]{};
     std::uint8_t snd0_buf[p5psp::ui::UiSoundscape::kMaxSnd0Bytes]{};
+    // CPU-cached WB_ONION 1080p shadow surface: eliminates uncached WC_GARLIC reads during UI alpha-blending!
+    alignas(64) std::uint32_t ui_shadow_fb[kFrameWidth * kFrameHeight]{};
 };
 
 p5psp::platform::GuestMemoryBlock g_art_mem{};
@@ -2386,6 +2389,45 @@ void sync_shell_library_and_saves(const p5psp::platform::GameEntry* games, std::
     g_os->shell.set_saves(save_items.data(), out_sc);
 }
 
+// Parallel 16-strip write-only 1080p linear (WB_ONION) -> RDNA2 tiled (WC_GARLIC) 4x4 cache-line burst blitter.
+struct LinearToTiledJob {
+    std::uint8_t* ps5_bytes = nullptr;
+    const std::uint32_t* linear_src = nullptr;
+};
+
+void blit_linear_1080p_to_tiled_worker(std::uint32_t strip, void* ctx_ptr) noexcept {
+    const auto* job = static_cast<const LinearToTiledJob*>(ctx_ptr);
+    std::uint8_t* const bytes = job->ps5_bytes;
+    const std::uint32_t* const src = job->linear_src;
+    const std::uint32_t ty0 = (strip * 270u) / 16u;
+    const std::uint32_t ty1 = ((strip + 1u) * 270u) / 16u;
+
+    for (std::uint32_t ty = ty0; ty < ty1; ++ty) {
+        const unsigned dst_y = ty * 4u;
+        const std::uint32_t yb = y_tile_blk(dst_y);
+        const std::uint32_t yx = y_tile_xor(dst_y);
+        const std::uint32_t* const r0 = src + static_cast<std::size_t>(dst_y + 0u) * kFrameWidth;
+        const std::uint32_t* const r1 = src + static_cast<std::size_t>(dst_y + 1u) * kFrameWidth;
+        const std::uint32_t* const r2 = src + static_cast<std::size_t>(dst_y + 2u) * kFrameWidth;
+        const std::uint32_t* const r3 = src + static_cast<std::size_t>(dst_y + 3u) * kFrameWidth;
+
+        for (std::uint32_t tx = 0u; tx < 480u; ++tx) {
+            const unsigned dst_x = tx * 4u;
+            const std::size_t off = static_cast<std::size_t>(yb + g_x_blk[dst_x] + (yx ^ g_x_xor[dst_x]));
+            auto* block = reinterpret_cast<std::uint32_t*>(bytes + off);
+            block[0]  = r0[dst_x + 0u]; block[1]  = r0[dst_x + 1u]; block[2]  = r0[dst_x + 2u]; block[3]  = r0[dst_x + 3u];
+            block[4]  = r1[dst_x + 0u]; block[5]  = r1[dst_x + 1u]; block[6]  = r1[dst_x + 2u]; block[7]  = r1[dst_x + 3u];
+            block[8]  = r2[dst_x + 0u]; block[9]  = r2[dst_x + 1u]; block[10] = r2[dst_x + 2u]; block[11] = r2[dst_x + 3u];
+            block[12] = r3[dst_x + 0u]; block[13] = r3[dst_x + 1u]; block[14] = r3[dst_x + 2u]; block[15] = r3[dst_x + 3u];
+        }
+    }
+}
+
+void blit_linear_1080p_to_ps5_tiled_parallel(std::uint32_t* ps5_fb, const std::uint32_t* linear_src) noexcept {
+    LinearToTiledJob job{reinterpret_cast<std::uint8_t*>(ps5_fb), linear_src};
+    p5psp::platform::parallel_for(16u, &blit_linear_1080p_to_tiled_worker, &job);
+}
+
 void refresh_shell_pic1_crossfade(const p5psp::platform::GameEntry* games,
                                   std::size_t game_count,
                                   std::size_t selected,
@@ -2646,6 +2688,8 @@ int main() {
     (void)sceSystemServiceHideSplashScreen();
 
     const SelfTestReport report = run_emulator_self_test();
+    p5psp::platform::Ps5GpuProbeReport gpu_probe{};
+    p5psp::platform::run_ps5_gpu_probe(gpu_probe);
     (void)p5psp::platform::init_pad();
     p5psp::platform::set_pad_vibration(0u, 0u);
     p5psp::platform::set_pad_lightbar(30u, 110u, 255u);
@@ -2737,8 +2781,10 @@ int main() {
 
     std::uint32_t active_buf = 0u;
     std::int64_t flip_arg = 1;
+    std::uint64_t ui_frame_counter = 0u;
     char action_line[160]{};
     p5psp::ui::UiCanvas canvas{};
+    canvas.attach(g_os->ui_shadow_fb, kFrameWidth, kFrameHeight, p5psp::ui::SurfaceLayout::LinearRgba8);
 
     notify(report.passed() ? "P5PSP Pro Console OS Ready" : "P5PSP Self-Test Issue");
 
@@ -2761,6 +2807,7 @@ int main() {
         diag.pad_ly = pad.ly;
         diag.pad_rx = pad.rx;
         diag.pad_ry = pad.ry;
+        std::snprintf(diag.gpu_probe_summary, sizeof(diag.gpu_probe_summary), "%s", gpu_probe.summary);
         g_os->shell.set_diagnostics(diag);
 
         const auto step = g_os->shell.update_60hz(pad, &g_os->sfx);
@@ -2821,11 +2868,27 @@ int main() {
             g_os->shell.show_toast("RETURNED TO HOME", action_line, p5psp::ui::theme::kAccentPsBlue);
         }
 
+        const std::uint64_t t_ui0 = p5psp::platform::monotonic_time_us();
+        g_os->shell.render(canvas, g_os->font, &g_os->sfx);
+        const std::uint64_t t_ui1 = p5psp::platform::monotonic_time_us();
+
         const std::uint32_t back_buf = 1u - active_buf;
         std::uint32_t* back_ptr = (back_buf == 0u) ? frame0 : frame1;
-        canvas.attach(back_ptr, kFrameWidth, kFrameHeight, p5psp::ui::SurfaceLayout::Ps5TiledRgba8);
-        g_os->shell.render(canvas, g_os->font, &g_os->sfx);
+        blit_linear_1080p_to_ps5_tiled_parallel(back_ptr, g_os->ui_shadow_fb);
         flush_range_parallel(back_ptr, kActiveFrameBytes);
+        const std::uint64_t t_ui2 = p5psp::platform::monotonic_time_us();
+        if (ui_frame_counter == 60u || (ui_frame_counter % 300u) == 0u) {
+            char ui_perf[128];
+            std::snprintf(ui_perf,
+                          sizeof(ui_perf),
+                          "UI Perf @%lluF: render=%uus blit=%uus",
+                          static_cast<unsigned long long>(ui_frame_counter),
+                          static_cast<unsigned>(t_ui1 - t_ui0),
+                          static_cast<unsigned>(t_ui2 - t_ui1));
+            p5psp::platform::log_info(ui_perf);
+        }
+        ++ui_frame_counter;
+
         if (sceVideoOutSubmitFlip(video, static_cast<std::int32_t>(back_buf), 1, flip_arg++) == 0) {
             active_buf = back_buf;
         }
