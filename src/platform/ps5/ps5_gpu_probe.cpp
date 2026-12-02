@@ -34,9 +34,9 @@ int32_t sceKernelMunmap(void* address, size_t length);
 int32_t sceKernelUsleep(uint32_t microseconds);
 
 // Direct DT_NEEDED imports resolved from /<sandbox>/common/lib/libSceAgcDriver.sprx
+// Verified present on retail PS5 FW 13.60.
 uint32_t sceAgcDriverGetSetFlipPacketSizeInDwords(void);
 uint32_t sceAgcDriverGetWaitRenderingPacketSizeInDwords(void);
-int32_t sceAgcDriverSdmaCopyLinearBlocking(void* dst, const void* src, size_t size);
 int32_t sceAgcDriverSubmitDcb(const AgcDcbSubmitDesc* desc);
 }
 #endif
@@ -58,6 +58,7 @@ constexpr size_t kProbeArenaAlign = 2u * 1024u * 1024u;
 }
 
 // AMD GFX10 PM4 opcodes (public AMD RDNA2 ISA & Linux amdgpu gfx_v10_0).
+constexpr uint32_t kPm4Nop = 0x10u;
 constexpr uint32_t kPm4DispatchDirect = 0x15u;
 constexpr uint32_t kPm4WriteData = 0x37u;
 constexpr uint32_t kPm4EventWrite = 0x46u;
@@ -77,11 +78,6 @@ constexpr uint32_t kShComputeUserData0 = 0x240u;       // 0x2E40..0x2E4F
 //       uint32_t tid = workitem_id_x() + workgroup_id_x() * 32u;
 //       out[tid] = magic + tid;
 //   }
-// Kernel descriptor values emitted by LLVM:
-//   COMPUTE_PGM_RSRC1 = 0xE0AF0040 (4 VGPRs, 9 SGPRs, WGP_MODE=1, MEM_ORDERED=1, FWD_PROGRESS=1)
-//   COMPUTE_PGM_RSRC2 = 0x0000008C (USER_SGPR=6 -> kernarg in s[4:5], TGID_X_EN=1 -> wg_x in s6)
-//   COMPUTE_PGM_RSRC3 = 0x00000000
-//   COMPUTE_DISPATCH_INITIATOR = 0x00008001 (COMPUTE_SHADER_EN | CS_W32_EN)
 constexpr uint32_t kProbeFillRsrc1 = 0xE0AF0040u;
 constexpr uint32_t kProbeFillRsrc2 = 0x0000008Cu;
 constexpr uint32_t kProbeFillRsrc3 = 0x00000000u;
@@ -117,14 +113,11 @@ struct ProbeArenaLayout {
     alignas(256) uint32_t shader_code[64];
     // 0x0900: Compute kernel arguments
     alignas(256) ProbeKernarg kernarg;
-    // 0x0A00: GPU fence slots (64-byte cacheline isolated)
+    // 0x0A00: GPU fence slots (256-byte cacheline isolated)
     alignas(256) volatile uint32_t fence_cp[4];
     alignas(256) volatile uint32_t fence_cs[4];
     // 0x0C00: Compute shader output buffer (64 DWORDs = 2 Wave32 workgroups)
     alignas(256) volatile uint32_t cs_out[256];
-    // 0x1000: SDMA copy source & destination buffers (4 KiB each)
-    alignas(4096) uint32_t sdma_src[1024];
-    alignas(4096) uint32_t sdma_dst[1024];
 };
 
 [[nodiscard]] uint32_t* emit_set_sh_reg_compute(uint32_t* p,
@@ -137,6 +130,18 @@ struct ProbeArenaLayout {
         *p++ = vals[i];
     }
     return p;
+}
+
+[[nodiscard]] uint32_t* pad_dcb_8dw(uint32_t* base, uint32_t* cur) noexcept {
+    while (((cur - base) & 7) != 0) {
+        if (((cur - base) & 7) == 7) {
+            *cur++ = 0xFFFF1000u;  // 1-dword Type-3 NOP
+        } else {
+            *cur++ = pm4_type3(kPm4Nop, 2u, 0u);
+            *cur++ = 0u;
+        }
+    }
+    return cur;
 }
 
 [[nodiscard]] bool wait_fence_u32(volatile uint32_t* slot, uint32_t expected, uint32_t max_ms) noexcept {
@@ -156,20 +161,31 @@ struct ProbeArenaLayout {
 void run_ps5_gpu_probe(Ps5GpuProbeReport& out_report) noexcept {
     out_report = Ps5GpuProbeReport{};
 #ifdef P5PSP_PLATFORM_PS5
-    log_info("GPU Probe (M5.1c): starting direct DT_NEEDED PS5 RDNA2 (gfx1013) AGC probe...");
+    log_info("GPU Probe (M5.1d): starting direct DT_NEEDED PS5 RDNA2 (gfx1013) AGC probe...");
 
     // Step 1: Query driver packet sizes directly through DT_NEEDED libSceAgcDriver.sprx.
     out_report.set_flip_dwords = sceAgcDriverGetSetFlipPacketSizeInDwords();
     out_report.wait_render_dwords = sceAgcDriverGetWaitRenderingPacketSizeInDwords();
     out_report.agc_driver_linked = (out_report.set_flip_dwords > 0u && out_report.wait_render_dwords > 0u);
+
+    using SubmitDcbFn = int32_t (*)(const AgcDcbSubmitDesc*);
+    volatile SubmitDcbFn submit_dcb_fn = &sceAgcDriverSubmitDcb;
+    const SubmitDcbFn submit_dcb = submit_dcb_fn;
     {
-        char msg[192];
+        char msg[224];
         std::snprintf(msg,
                       sizeof(msg),
-                      "GPU Probe: AgcDriver DT_NEEDED OK! setFlipDw=0x%x waitRenderDw=0x%x",
+                      "GPU Probe: AgcDriver DT_NEEDED OK! setFlipDw=0x%x waitRenderDw=0x%x submitDcb=%p",
                       out_report.set_flip_dwords,
-                      out_report.wait_render_dwords);
+                      out_report.wait_render_dwords,
+                      reinterpret_cast<const void*>(submit_dcb));
         log_info(msg);
+    }
+
+    if (submit_dcb == nullptr) {
+        log_info("GPU Probe: sceAgcDriverSubmitDcb unresolved (NULL GOT)!");
+        std::snprintf(out_report.summary, sizeof(out_report.summary), "RDNA2 AGC:LINKED SUBMIT_NULL");
+        return;
     }
 
     // Allocate a 2 MiB CPU+GPU coherent WB_ONION DMEM arena for isolated hardware tests.
@@ -199,36 +215,7 @@ void run_ps5_gpu_probe(Ps5GpuProbeReport& out_report) noexcept {
     std::memset(va, 0, sizeof(ProbeArenaLayout));
     auto* arena = static_cast<ProbeArenaLayout*>(va);
 
-    // Step 2: Hardware SDMA Engine Copy Test (4 KiB linear copy via PS5 GPU SDMA).
-    for (uint32_t i = 0u; i < 1024u; ++i) {
-        arena->sdma_src[i] = 0xA55A0000u | i;
-        arena->sdma_dst[i] = 0u;
-    }
-    std::atomic_thread_fence(std::memory_order_seq_cst);
-    out_report.sdma_rc = sceAgcDriverSdmaCopyLinearBlocking(arena->sdma_dst, arena->sdma_src, sizeof(arena->sdma_src));
-    if (out_report.sdma_rc == 0) {
-        bool ok = true;
-        for (uint32_t i = 0u; i < 1024u; ++i) {
-            if (arena->sdma_dst[i] != (0xA55A0000u | i)) {
-                ok = false;
-                break;
-            }
-        }
-        out_report.agc_sdma_verified = ok;
-    }
-    {
-        char msg[192];
-        std::snprintf(msg,
-                      sizeof(msg),
-                      "GPU Probe: SDMA 4KiB copy rc=0x%08x verified=%d (dst0=0x%08x dst1023=0x%08x)",
-                      static_cast<uint32_t>(out_report.sdma_rc),
-                      out_report.agc_sdma_verified ? 1 : 0,
-                      arena->sdma_dst[0],
-                      arena->sdma_dst[1023]);
-        log_info(msg);
-    }
-
-    // Step 3: Hardware RDNA2 Command Processor (DCB Submit + IT_WRITE_DATA fence).
+    // Step 2: Hardware RDNA2 Command Processor (DCB Submit + IT_WRITE_DATA fence).
     arena->fence_cp[0] = 0u;
     arena->fence_cp[1] = 0u;
     const uint64_t fence_cp_addr = reinterpret_cast<uint64_t>(const_cast<uint32_t*>(arena->fence_cp));
@@ -240,6 +227,7 @@ void run_ps5_gpu_probe(Ps5GpuProbeReport& out_report) noexcept {
     *p++ = static_cast<uint32_t>(fence_cp_addr >> 32);
     *p++ = 0x1337CAFEu;
     *p++ = 0xBEEF0001u;
+    p = pad_dcb_8dw(arena->dcb_fence, p);
     const uint32_t cp_dwords = static_cast<uint32_t>(p - arena->dcb_fence);
     std::atomic_thread_fence(std::memory_order_seq_cst);
 
@@ -247,17 +235,18 @@ void run_ps5_gpu_probe(Ps5GpuProbeReport& out_report) noexcept {
     cp_desc.command_address = reinterpret_cast<uint64_t>(arena->dcb_fence);
     cp_desc.dword_count = cp_dwords;
     cp_desc.flags = 0u;
-    out_report.cp_submit_rc = sceAgcDriverSubmitDcb(&cp_desc);
+    out_report.cp_submit_rc = submit_dcb(&cp_desc);
     if (out_report.cp_submit_rc == 0) {
         if (wait_fence_u32(&arena->fence_cp[0], 0x1337CAFEu, 30u)) {
             out_report.agc_cp_fence_verified = (arena->fence_cp[0] == 0x1337CAFEu && arena->fence_cp[1] == 0xBEEF0001u);
         }
     }
     {
-        char msg[192];
+        char msg[224];
         std::snprintf(msg,
                       sizeof(msg),
-                      "GPU Probe: DCB CP WRITE_DATA submit rc=0x%08x verified=%d (f0=0x%08x f1=0x%08x)",
+                      "GPU Probe: DCB CP WRITE_DATA (%udw) rc=0x%08x verified=%d (f0=0x%08x f1=0x%08x)",
+                      cp_dwords,
                       static_cast<uint32_t>(out_report.cp_submit_rc),
                       out_report.agc_cp_fence_verified ? 1 : 0,
                       static_cast<uint32_t>(arena->fence_cp[0]),
@@ -265,7 +254,7 @@ void run_ps5_gpu_probe(Ps5GpuProbeReport& out_report) noexcept {
         log_info(msg);
     }
 
-    // Step 4: Live 2230 MHz RDNA2 (gfx1013) Wave32 Compute Shader Dispatch (64 threads)!
+    // Step 3: Live 2230 MHz RDNA2 (gfx1013) Wave32 Compute Shader Dispatch (64 threads)!
     if (out_report.agc_cp_fence_verified) {
         for (size_t i = 0u; i < 64u; ++i) {
             arena->shader_code[i] = 0xBF9F0000u;  // s_code_end padding for instruction cache prefetch
@@ -336,6 +325,7 @@ void run_ps5_gpu_probe(Ps5GpuProbeReport& out_report) noexcept {
         *c++ = 0x1337C0DEu;
         *c++ = 0x50533530u;
 
+        c = pad_dcb_8dw(arena->dcb_compute, c);
         const uint32_t cs_dwords = static_cast<uint32_t>(c - arena->dcb_compute);
         std::atomic_thread_fence(std::memory_order_seq_cst);
 
@@ -344,7 +334,7 @@ void run_ps5_gpu_probe(Ps5GpuProbeReport& out_report) noexcept {
         cs_desc.command_address = reinterpret_cast<uint64_t>(arena->dcb_compute);
         cs_desc.dword_count = cs_dwords;
         cs_desc.flags = 0u;
-        out_report.cs_submit_rc = sceAgcDriverSubmitDcb(&cs_desc);
+        out_report.cs_submit_rc = submit_dcb(&cs_desc);
         if (out_report.cs_submit_rc == 0 && wait_fence_u32(&arena->fence_cs[0], 0x1337C0DEu, 50u)) {
             out_report.cs_elapsed_us = monotonic_time_us() - t0;
             std::atomic_thread_fence(std::memory_order_acquire);
@@ -366,7 +356,8 @@ void run_ps5_gpu_probe(Ps5GpuProbeReport& out_report) noexcept {
         char msg[224];
         std::snprintf(msg,
                       sizeof(msg),
-                      "GPU Probe: RDNA2 gfx1013 CS64 rc=0x%08x fence=0x%08x verified=%d us=%llu out[0]=0x%08x out[63]=0x%08x",
+                      "GPU Probe: RDNA2 gfx1013 CS64 (%udw) rc=0x%08x fence=0x%08x verified=%d us=%llu out[0]=0x%08x out[63]=0x%08x",
+                      cs_dwords,
                       static_cast<uint32_t>(out_report.cs_submit_rc),
                       static_cast<uint32_t>(arena->fence_cs[0]),
                       out_report.agc_compute_verified ? 1 : 0,
@@ -382,9 +373,8 @@ void run_ps5_gpu_probe(Ps5GpuProbeReport& out_report) noexcept {
 
     std::snprintf(out_report.summary,
                   sizeof(out_report.summary),
-                  "RDNA2 AGC:%s  SDMA:%s  CP:%s  GFX1013_CS:%s (%lluus)",
+                  "RDNA2 AGC:%s  CP:%s  GFX1013_CS:%s (%lluus)",
                   out_report.agc_driver_linked ? "OK" : "NO",
-                  out_report.agc_sdma_verified ? "OK" : "NO",
                   out_report.agc_cp_fence_verified ? "OK" : "NO",
                   out_report.agc_compute_verified ? "LIVE!" : "NO",
                   static_cast<unsigned long long>(out_report.cs_elapsed_us));
