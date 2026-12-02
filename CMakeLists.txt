@@ -26,6 +26,8 @@ add_library(p5psp_core STATIC
     src/core/audio/psp_atrac3plus.cpp
     src/core/audio/psp_sas.cpp
     src/core/hle/psp_hle.cpp
+    src/ui/ui_canvas.cpp
+    src/ui/ui_font.cpp
 )
 
 target_include_directories(p5psp_core
@@ -101,6 +103,7 @@ if(P5PSP_BUILD_TESTS AND NOT P5PSP_TARGET_PS5)
         tests/test_vfpu.cpp
         tests/test_loaders.cpp
         tests/test_hle.cpp
+        tests/test_ui.cpp
     )
 
     target_link_libraries(p5psp_tests
