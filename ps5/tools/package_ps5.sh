@@ -194,6 +194,7 @@ build_inside_linux() {
     "$clangxx_bin" "${target_flags[@]}" -c "$ROOT_DIR/src/core/loader/pbp_loader.cpp" -o "$obj_dir/pbp_loader.o"
     "$clangxx_bin" "${target_flags[@]}" -c "$ROOT_DIR/src/core/loader/elf_loader.cpp" -o "$obj_dir/elf_loader.o"
     "$clangxx_bin" "${target_flags[@]}" -c "$ROOT_DIR/src/core/loader/iso_loader.cpp" -o "$obj_dir/iso_loader.o"
+    "$clangxx_bin" "${target_flags[@]}" -c "$ROOT_DIR/src/core/loader/disc_cache.cpp" -o "$obj_dir/disc_cache.o"
     "$clangxx_bin" "${target_flags[@]}" -c "$ROOT_DIR/src/core/gpu/psp_ge.cpp" -o "$obj_dir/psp_ge.o"
     "$clangxx_bin" "${target_flags[@]}" -c "$ROOT_DIR/src/core/audio/psp_atrac3plus.cpp" -o "$obj_dir/psp_atrac3plus.o"
     "$clangxx_bin" "${target_flags[@]}" -c "$ROOT_DIR/src/core/audio/psp_sas.cpp" -o "$obj_dir/psp_sas.o"
@@ -219,6 +220,7 @@ build_inside_linux() {
         "$obj_dir/pbp_loader.o" \
         "$obj_dir/elf_loader.o" \
         "$obj_dir/iso_loader.o" \
+        "$obj_dir/disc_cache.o" \
         "$obj_dir/psp_ge.o" \
         "$obj_dir/psp_atrac3plus.o" \
         "$obj_dir/psp_sas.o" \

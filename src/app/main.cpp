@@ -7,6 +7,7 @@
 #include "core/cpu/allegrex.hpp"
 #include "core/gpu/psp_ge.hpp"
 #include "core/hle/psp_hle.hpp"
+#include "core/loader/disc_cache.hpp"
 #include "core/loader/elf_loader.hpp"
 #include "core/loader/iso_loader.hpp"
 #include "core/loader/pbp_loader.hpp"
@@ -48,6 +49,13 @@ int run_file_headless(const char* path, int frames, const char* dump_ppm) {
     hle.set_log_callback(&cli_hle_log, nullptr);
 
     p5psp::platform::FileStream iso_fs{};
+    p5psp::core::DiscCache disc_cache;
+    struct CliDiscGuard {
+        p5psp::core::DiscCache* cache = nullptr;
+        ~CliDiscGuard() noexcept {
+            if (cache) cache->close();
+        }
+    } disc_guard{&disc_cache};
     p5psp::core::IsoImage iso;
     std::vector<uint8_t> buf;
     const uint8_t* elf_ptr = nullptr;
@@ -60,8 +68,10 @@ int run_file_headless(const char* path, int frames, const char* dump_ppm) {
             std::fprintf(stderr, "Failed to open disc image: %s\n", path);
             return 1;
         }
-        const p5psp::core::DiscStream ds{&p5psp::platform::read_file_stream_at, &iso_fs, iso_fs.size};
-        if (!iso.open(ds)) {
+        const p5psp::core::DiscStream raw_ds{&p5psp::platform::read_file_stream_at, &iso_fs, iso_fs.size};
+        (void)disc_cache.open(raw_ds);
+        if (!iso.open(disc_cache.stream())) {
+            disc_cache.close();
             p5psp::platform::close_file_stream(iso_fs);
             std::fprintf(stderr, "Invalid ISO/CSO: %s\n", path);
             return 1;

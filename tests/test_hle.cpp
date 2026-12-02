@@ -1315,6 +1315,41 @@ P5_TEST(pal_worker_pool_parallel_for_stress) {
     P5_EXPECT_EQ(p5psp::platform::worker_pool_size(), 1u);
 }
 
+P5_TEST(pal_worker_pool_async_dispatch_and_wait_stress) {
+    const uint32_t lanes = p5psp::platform::init_worker_pool(4u);
+    P5_EXPECT_TRUE(lanes >= 2u);
+
+    struct AsyncCtx {
+        uint32_t wave = 0u;
+        uint32_t values[64]{};
+    };
+    AsyncCtx ctx{};
+    auto job = [](uint32_t idx, void* p) noexcept {
+        auto* c = static_cast<AsyncCtx*>(p);
+        c->values[idx] = (idx + 3u) * (c->wave + 1u);
+    };
+
+    for (uint32_t w = 0u; w < 64u; ++w) {
+        ctx.wave = w;
+        std::memset(ctx.values, 0, sizeof(ctx.values));
+        p5psp::platform::parallel_for_async(64u, job, &ctx);
+        // Simulate main-thread work overlapping with workers, then join.
+        uint32_t main_work = 0u;
+        for (uint32_t k = 0u; k < 256u; ++k) {
+            main_work += k ^ w;
+        }
+        P5_EXPECT_TRUE(main_work != 0xFFFFFFFFu);
+        p5psp::platform::parallel_wait();
+        P5_EXPECT_TRUE(!p5psp::platform::parallel_is_busy());
+        for (uint32_t i = 0u; i < 64u; ++i) {
+            P5_EXPECT_EQ(ctx.values[i], (i + 3u) * (w + 1u));
+        }
+    }
+
+    p5psp::platform::shutdown_worker_pool();
+    P5_EXPECT_EQ(p5psp::platform::worker_pool_size(), 1u);
+}
+
 P5_TEST(ge_hd_2x_bilinear_triangle_sprite_and_trx_save_restore) {
     (void)p5psp::platform::init_worker_pool(4u);
     PspMemory mem;

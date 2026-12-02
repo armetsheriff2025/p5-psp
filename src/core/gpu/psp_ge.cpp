@@ -3,6 +3,9 @@
 #include <algorithm>
 #include <bit>
 #include <cstring>
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 #include "core/cpu/float_math.hpp"
 #include "platform/pal.hpp"
@@ -642,10 +645,18 @@ void PspGe::reset() noexcept {
     hd_trx_save_hh_[0] = 0u;
     hd_trx_save_hh_[1] = 0u;
     hd_trx_save_next_ = 0u;
+    wait_hd_idle();
     rebuild_hd_edges();
     if (hd_ctx_) {
         std::memset(hd_ctx_->color, 0, sizeof(hd_ctx_->color));
         std::memset(hd_ctx_->zbuf, 0, sizeof(hd_ctx_->zbuf));
+    }
+}
+
+void PspGe::wait_hd_idle() const noexcept {
+    if (hd_async_pending_) {
+        platform::parallel_wait();
+        hd_async_pending_ = false;
     }
 }
 
@@ -665,6 +676,7 @@ void PspGe::rebuild_hd_edges() noexcept {
 }
 
 void PspGe::invalidate_hd_slots() noexcept {
+    wait_hd_idle();
     hd_slot_fb_off_[0] = 0xFFFFFFFFu;
     hd_slot_fb_off_[1] = 0xFFFFFFFFu;
     hd_slot_valid_[0] = false;
@@ -704,6 +716,7 @@ const uint32_t* PspGe::hd_frame_for(uint32_t fb_addr) const noexcept {
     if (!hd_ctx_ || !hd_enabled_ || fb_addr == 0u) {
         return nullptr;
     }
+    wait_hd_idle();
     const uint32_t off = fb_addr & 0x001FFFFFu;
     if (hd_slot_valid_[0] && hd_slot_fb_off_[0] == off) {
         return hd_ctx_->color[0];
@@ -722,6 +735,7 @@ bool PspGe::is_hd_target() const noexcept {
 }
 
 uint32_t PspGe::select_hd_slot(core::PspMemory& mem) noexcept {
+    wait_hd_idle();
     const uint32_t off = fb_ptr_ & 0x001FFFFFu;
     uint32_t slot = 0u;
     if (hd_slot_valid_[0] && hd_slot_fb_off_[0] == off) {
@@ -785,8 +799,9 @@ void PspGe::decode_clut_cache() noexcept {
 }
 
 void PspGe::execute_trx_kick(core::PspMemory& mem, uint32_t arg) noexcept {
+    wait_hd_idle();
     if (hd_prim_count_ > 0u) {
-        flush_hd_queue(mem);
+        flush_hd_queue(mem, false);
     }
     const uint32_t bpp = ((arg & 1u) != 0u) ? 4u : 2u;
     const uint32_t sw = (trx_src_w_ != 0u) ? trx_src_w_ : trx_w_;
@@ -3001,7 +3016,7 @@ uint32_t PspGe::execute_list(core::PspMemory& mem,
         ++count;
     }
     if (hd_prim_count_ > 0u) {
-        flush_hd_queue(mem);
+        flush_hd_queue(mem, /*allow_async=*/true);
     }
     if (out_next_pc) *out_next_pc = pc;
     if (out_ended) *out_ended = done;
@@ -3358,16 +3373,150 @@ inline void write_hd_pixel(uint32_t* fb_row,
     fb_row[x] = apply_alpha_blend(frag, fb_row[x], alpha_blend, fix_a, fix_b);
 }
 
-struct HdStripJob {
-    const core::PspMemory* mem = nullptr;
-    PspGe::HdRenderContext* ctx = nullptr;
-    uint32_t slot = 0u;
-    uint32_t prim_count = 0u;
-    uint32_t hd_height = PspGe::kHdHeight;
-};
+#if defined(__AVX2__)
+inline void avx2_fill_u32(uint32_t* dst, int32_t count, uint32_t val) noexcept {
+    int32_t i = 0;
+    const __m256i v = _mm256_set1_epi32(static_cast<int>(val));
+    for (; i + 8 <= count; i += 8) {
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), v);
+    }
+    for (; i < count; ++i) {
+        dst[i] = val;
+    }
+}
+
+inline void avx2_masked_fill_u32(uint32_t* dst, int32_t count, uint32_t keep, uint32_t set_val) noexcept {
+    int32_t i = 0;
+    const __m256i vkeep = _mm256_set1_epi32(static_cast<int>(keep));
+    const __m256i vset = _mm256_set1_epi32(static_cast<int>(set_val));
+    for (; i + 8 <= count; i += 8) {
+        const __m256i cur = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + i));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), _mm256_or_si256(_mm256_and_si256(cur, vkeep), vset));
+    }
+    for (; i < count; ++i) {
+        dst[i] = (dst[i] & keep) | set_val;
+    }
+}
+
+inline void avx2_fill_u16(uint16_t* dst, int32_t count, uint16_t val) noexcept {
+    int32_t i = 0;
+    const __m256i v = _mm256_set1_epi16(static_cast<short>(val));
+    for (; i + 16 <= count; i += 16) {
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), v);
+    }
+    for (; i < count; ++i) {
+        dst[i] = val;
+    }
+}
+
+[[nodiscard]] inline __m128i avx2_pack_u16x16_to_u8x16(__m256i v16) noexcept {
+    const __m256i packed = _mm256_packus_epi16(v16, v16);
+    return _mm256_castsi256_si128(_mm256_permute4x64_epi64(packed, 0xD8));
+}
+
+[[nodiscard]] inline __m128i avx2_lerp_4px_const_v0_v1(uint32_t v0,
+                                                       uint32_t v1,
+                                                       uint32_t fx0,
+                                                       uint32_t fx1,
+                                                       uint32_t fx2,
+                                                       uint32_t fx3) noexcept {
+    const __m256i c0 = _mm256_cvtepu8_epi16(_mm_set1_epi32(static_cast<int>(v0)));
+    const __m256i c1 = _mm256_cvtepu8_epi16(_mm_set1_epi32(static_cast<int>(v1)));
+    const __m256i t = _mm256_setr_epi16(
+        static_cast<short>(fx0), static_cast<short>(fx0), static_cast<short>(fx0), static_cast<short>(fx0),
+        static_cast<short>(fx1), static_cast<short>(fx1), static_cast<short>(fx1), static_cast<short>(fx1),
+        static_cast<short>(fx2), static_cast<short>(fx2), static_cast<short>(fx2), static_cast<short>(fx2),
+        static_cast<short>(fx3), static_cast<short>(fx3), static_cast<short>(fx3), static_cast<short>(fx3));
+    const __m256i inv = _mm256_sub_epi16(_mm256_set1_epi16(256), t);
+    const __m256i sum = _mm256_add_epi16(_mm256_mullo_epi16(c0, inv), _mm256_mullo_epi16(c1, t));
+    return avx2_pack_u16x16_to_u8x16(_mm256_srli_epi16(sum, 8));
+}
+
+inline void avx2_blend_4px_std(uint32_t* dst, __m128i src4) noexcept {
+    const __m128i d4 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(dst));
+    const __m256i s16 = _mm256_cvtepu8_epi16(src4);
+    const __m256i d16 = _mm256_cvtepu8_epi16(d4);
+    const __m256i a_lo = _mm256_shufflelo_epi16(s16, 0xFF);
+    const __m256i a16 = _mm256_shufflehi_epi16(a_lo, 0xFF);
+    const __m256i t16 = _mm256_add_epi16(a16, _mm256_srli_epi16(a16, 7));
+    const __m256i inv16 = _mm256_sub_epi16(_mm256_set1_epi16(256), t16);
+    const __m256i sum = _mm256_add_epi16(_mm256_mullo_epi16(d16, inv16), _mm256_mullo_epi16(s16, t16));
+    const __m128i out4 = avx2_pack_u16x16_to_u8x16(_mm256_srli_epi16(sum, 8));
+    const __m128i rgb_mask = _mm_set1_epi32(0x00FFFFFF);
+    const __m128i alpha_mask = _mm_set1_epi32(static_cast<int>(0xFF000000u));
+    const __m128i res = _mm_or_si128(_mm_and_si128(out4, rgb_mask), _mm_and_si128(d4, alpha_mask));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(dst), res);
+}
+
+inline void avx2_blend_4px_add_one(uint32_t* dst, __m128i src4) noexcept {
+    const __m128i d4 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(dst));
+    const __m128i added = _mm_adds_epu8(src4, d4);
+    const __m128i rgb_mask = _mm_set1_epi32(0x00FFFFFF);
+    const __m128i alpha_mask = _mm_set1_epi32(static_cast<int>(0xFF000000u));
+    const __m128i res = _mm_or_si128(_mm_and_si128(added, rgb_mask), _mm_and_si128(src4, alpha_mask));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(dst), res);
+}
+
+inline void avx2_blend_4px_srca_add(uint32_t* dst, __m128i src4) noexcept {
+    const __m128i d4 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(dst));
+    const __m256i s16 = _mm256_cvtepu8_epi16(src4);
+    const __m256i a_lo = _mm256_shufflelo_epi16(s16, 0xFF);
+    const __m256i a16 = _mm256_shufflehi_epi16(a_lo, 0xFF);
+    const __m256i t16 = _mm256_add_epi16(a16, _mm256_srli_epi16(a16, 7));
+    const __m128i scaled = avx2_pack_u16x16_to_u8x16(_mm256_srli_epi16(_mm256_mullo_epi16(s16, t16), 8));
+    const __m128i added = _mm_adds_epu8(scaled, d4);
+    const __m128i rgb_mask = _mm_set1_epi32(0x00FFFFFF);
+    const __m128i alpha_mask = _mm_set1_epi32(static_cast<int>(0xFF000000u));
+    const __m128i res = _mm_or_si128(_mm_and_si128(added, rgb_mask), _mm_and_si128(src4, alpha_mask));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(dst), res);
+}
+
+// Evaluate 8 unsigned 16-bit depth tests simultaneously for zfunc in {4=LESS, 5=LEQUAL, 6=GREATER, 7=GEQUAL}.
+// Returns an 8-bit lane mask (bit k == 1 iff pixel k passed) and updates zb[0..7] for passing lanes when write_z.
+[[nodiscard]] inline uint32_t avx2_ztest_8px(uint16_t* zb,
+                                             float zf,
+                                             float dz_dx,
+                                             uint8_t zfunc,
+                                             bool write_z) noexcept {
+    const __m256 ramp = _mm256_setr_ps(0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f);
+    __m256 zv = _mm256_add_ps(_mm256_set1_ps(zf), _mm256_mul_ps(_mm256_set1_ps(dz_dx), ramp));
+    zv = _mm256_max_ps(_mm256_setzero_ps(), _mm256_min_ps(_mm256_set1_ps(65535.0f), zv));
+    const __m256i zi32 = _mm256_cvttps_epi32(zv);
+    const __m128i zlo = _mm256_castsi256_si128(zi32);
+    const __m128i zhi = _mm256_extracti128_si256(zi32, 1);
+    const __m128i vz = _mm_packus_epi32(zlo, zhi);
+    const __m128i vzb = _mm_loadu_si128(reinterpret_cast<const __m128i*>(zb));
+    const __m128i ones = _mm_set1_epi16(-1);
+    __m128i cmp{};
+    if (zfunc == 7u) {         // GEQUAL: z >= zb
+        cmp = _mm_cmpeq_epi16(_mm_max_epu16(vz, vzb), vz);
+    } else if (zfunc == 5u) {  // LEQUAL: z <= zb
+        cmp = _mm_cmpeq_epi16(_mm_min_epu16(vz, vzb), vz);
+    } else if (zfunc == 6u) {  // GREATER: z > zb
+        cmp = _mm_xor_si128(_mm_cmpeq_epi16(_mm_min_epu16(vz, vzb), vz), ones);
+    } else {                   // LESS (4): z < zb
+        cmp = _mm_xor_si128(_mm_cmpeq_epi16(_mm_max_epu16(vz, vzb), vz), ones);
+    }
+    const int byte_mask = _mm_movemask_epi8(cmp);
+    if (byte_mask == 0) {
+        return 0u;
+    }
+    if (write_z) {
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(zb), _mm_blendv_epi8(vzb, vz, cmp));
+    }
+    // Extract every even bit (0,2,4,6,8,10,12,14) via PEXT (BMI2 on Zen 2) or simple shift loop.
+    uint32_t lane_mask = 0u;
+    for (uint32_t k = 0u; k < 8u; ++k) {
+        if ((byte_mask & (1 << (k * 2u))) != 0) {
+            lane_mask |= (1u << k);
+        }
+    }
+    return lane_mask;
+}
+#endif
 
 void hd_strip_worker(uint32_t strip_idx, void* ctx_ptr) noexcept {
-    const auto* job = static_cast<const HdStripJob*>(ctx_ptr);
+    const auto* job = static_cast<const PspGe::HdStripJob*>(ctx_ptr);
     const core::PspMemory& mem = *job->mem;
     PspGe::HdRenderContext* const ctx = job->ctx;
     uint32_t* const fb_base = ctx->color[job->slot];
@@ -3395,20 +3544,33 @@ void hd_strip_worker(uint32_t strip_idx, void* ctx_ptr) noexcept {
             const bool clr_dep = (p.flags2 & 0x80u) != 0u;
             const uint32_t col = p.const_abgr;
             const uint16_t z16 = p.clear_z16;
+            const int32_t span_w = p.max_x - p.min_x + 1;
             for (int32_t y = y_begin; y <= y_end; ++y) {
                 if (clr_col && clr_alp) {
-                    uint32_t* row = fb_base + static_cast<uint32_t>(y) * PspGe::kHdWidth;
-                    for (int32_t x = p.min_x; x <= p.max_x; ++x) row[x] = col;
+                    uint32_t* row = fb_base + static_cast<uint32_t>(y) * PspGe::kHdWidth + p.min_x;
+#if defined(__AVX2__)
+                    avx2_fill_u32(row, span_w, col);
+#else
+                    for (int32_t i = 0; i < span_w; ++i) row[i] = col;
+#endif
                 } else if (clr_col || clr_alp) {
-                    uint32_t* row = fb_base + static_cast<uint32_t>(y) * PspGe::kHdWidth;
+                    uint32_t* row = fb_base + static_cast<uint32_t>(y) * PspGe::kHdWidth + p.min_x;
                     const uint32_t mask = (clr_col ? 0x00FFFFFFu : 0u) | (clr_alp ? 0xFF000000u : 0u);
                     const uint32_t keep = ~mask;
                     const uint32_t set_val = col & mask;
-                    for (int32_t x = p.min_x; x <= p.max_x; ++x) row[x] = (row[x] & keep) | set_val;
+#if defined(__AVX2__)
+                    avx2_masked_fill_u32(row, span_w, keep, set_val);
+#else
+                    for (int32_t i = 0; i < span_w; ++i) row[i] = (row[i] & keep) | set_val;
+#endif
                 }
                 if (clr_dep) {
-                    uint16_t* zrow = zb_base + static_cast<uint32_t>(y) * PspGe::kHdWidth;
-                    for (int32_t x = p.min_x; x <= p.max_x; ++x) zrow[x] = z16;
+                    uint16_t* zrow = zb_base + static_cast<uint32_t>(y) * PspGe::kHdWidth + p.min_x;
+#if defined(__AVX2__)
+                    avx2_fill_u16(zrow, span_w, z16);
+#else
+                    for (int32_t i = 0; i < span_w; ++i) zrow[i] = z16;
+#endif
                 }
             }
             continue;
@@ -3441,13 +3603,29 @@ void hd_strip_worker(uint32_t strip_idx, void* ctx_ptr) noexcept {
             const bool t4 = (p.tex_fmt == 4u);
 
             if (!use_tex && !ztest && !atest) {
+                const int32_t span_w = p.max_x - p.min_x + 1;
                 for (int32_t y = y_begin; y <= y_end; ++y) {
                     uint32_t* const fb_row = fb_base + static_cast<uint32_t>(y) * PspGe::kHdWidth;
                     if (!ablend) {
-                        for (int32_t x = p.min_x; x <= p.max_x; ++x) fb_row[x] = col;
+#if defined(__AVX2__)
+                        avx2_fill_u32(fb_row + p.min_x, span_w, col);
+#else
+                        for (int32_t i = 0; i < span_w; ++i) fb_row[p.min_x + i] = col;
+#endif
+                    } else if (std_blend) {
+                        int32_t x = p.min_x;
+#if defined(__AVX2__)
+                        const __m128i c4 = _mm_set1_epi32(static_cast<int>(col));
+                        for (; x + 3 <= p.max_x; x += 4) {
+                            avx2_blend_4px_std(fb_row + x, c4);
+                        }
+#endif
+                        for (; x <= p.max_x; ++x) {
+                            write_hd_pixel(fb_row, x, col, true, true, p.alpha_blend, p.blend_fix_a, p.blend_fix_b);
+                        }
                     } else {
                         for (int32_t x = p.min_x; x <= p.max_x; ++x) {
-                            write_hd_pixel(fb_row, x, col, true, std_blend, p.alpha_blend, p.blend_fix_a, p.blend_fix_b);
+                            write_hd_pixel(fb_row, x, col, true, false, p.alpha_blend, p.blend_fix_a, p.blend_fix_b);
                         }
                     }
                 }
@@ -3593,10 +3771,17 @@ void hd_strip_worker(uint32_t strip_idx, void* ctx_ptr) noexcept {
 
                             int32_t last_tx0 = -0x7FFFFFFF;
                             uint32_t v0 = 0u, v1 = 0u;
-                            for (int32_t x = p.min_x; x <= p.max_x; ++x) {
+#if defined(__AVX2__)
+                            const bool add_one_blend = ablend && ((p.alpha_blend & 0x7FFu) == 0x0AAu) &&
+                                                       ((p.blend_fix_a & 0xFFFFFFu) == 0xFFFFFFu) &&
+                                                       ((p.blend_fix_b & 0xFFFFFFu) == 0xFFFFFFu);
+                            const bool srca_add_blend = ablend && ((p.alpha_blend & 0x7FFu) == 0x0A2u) &&
+                                                        ((p.blend_fix_b & 0xFFFFFFu) == 0xFFFFFFu);
+                            const bool avx_bloom_ok = can_pretint && !atest &&
+                                                      (!ablend || std_blend || add_one_blend || srca_add_blend);
+#endif
+                            for (int32_t x = p.min_x; x <= p.max_x; ) {
                                 const int32_t tx0 = u_fp >> 16;
-                                const uint32_t fx = static_cast<uint32_t>((u_fp >> 8) & 0xFF);
-                                u_fp += du_fp;
                                 if (tx0 != last_tx0) {
                                     last_tx0 = tx0;
                                     const uint32_t ux0 = static_cast<uint32_t>(wrap_tex_coord(tx0, tw_max, clamp_u));
@@ -3608,6 +3793,29 @@ void hd_strip_worker(uint32_t strip_idx, void* ctx_ptr) noexcept {
                                     v0 = lerp_abgr8(c00, c01, fy);
                                     v1 = lerp_abgr8(c10, c11, fy);
                                 }
+#if defined(__AVX2__)
+                                if (avx_bloom_ok && x + 3 <= p.max_x && ((u_fp + du_fp * 3) >> 16) == tx0) {
+                                    const uint32_t fx0 = static_cast<uint32_t>((u_fp >> 8) & 0xFF);
+                                    const uint32_t fx1 = static_cast<uint32_t>(((u_fp + du_fp) >> 8) & 0xFF);
+                                    const uint32_t fx2 = static_cast<uint32_t>(((u_fp + du_fp * 2) >> 8) & 0xFF);
+                                    const uint32_t fx3 = static_cast<uint32_t>(((u_fp + du_fp * 3) >> 8) & 0xFF);
+                                    const __m128i f4 = avx2_lerp_4px_const_v0_v1(v0, v1, fx0, fx1, fx2, fx3);
+                                    if (!ablend) {
+                                        _mm_storeu_si128(reinterpret_cast<__m128i*>(fb_row + x), f4);
+                                    } else if (std_blend) {
+                                        avx2_blend_4px_std(fb_row + x, f4);
+                                    } else if (add_one_blend) {
+                                        avx2_blend_4px_add_one(fb_row + x, f4);
+                                    } else {
+                                        avx2_blend_4px_srca_add(fb_row + x, f4);
+                                    }
+                                    u_fp += du_fp * 4;
+                                    x += 4;
+                                    continue;
+                                }
+#endif
+                                const uint32_t fx = static_cast<uint32_t>((u_fp >> 8) & 0xFF);
+                                u_fp += du_fp;
                                 uint32_t frag = lerp_abgr8(v0, v1, fx);
                                 if (!can_pretint) {
                                     frag = combine_tex_func(frag, col, p.tex_func, p.tex_env_color);
@@ -3615,9 +3823,13 @@ void hd_strip_worker(uint32_t strip_idx, void* ctx_ptr) noexcept {
                                 if (atest) {
                                     const uint32_t a = ((frag >> 24) & 0xFFu) & p.alpha_test_mask;
                                     const uint32_t ref = static_cast<uint32_t>(p.alpha_test_ref) & p.alpha_test_mask;
-                                    if (!compare_func(p.alpha_test_func, a, ref)) continue;
+                                    if (!compare_func(p.alpha_test_func, a, ref)) {
+                                        ++x;
+                                        continue;
+                                    }
                                 }
                                 write_hd_pixel(fb_row, x, frag, ablend, std_blend, p.alpha_blend, p.blend_fix_a, p.blend_fix_b);
+                                ++x;
                             }
                         } else {
                             int32_t ty = static_cast<int32_t>(v_tex);
@@ -3791,6 +4003,34 @@ void hd_strip_worker(uint32_t strip_idx, void* ctx_ptr) noexcept {
                                 }
                             }
                             if (fast_opaque_3d) {
+#if defined(__AVX2__)
+                                if (ztest && chunk_n == 7 && p.ztest_func >= 4u && p.ztest_func <= 7u) {
+                                    const uint32_t zmask8 = avx2_ztest_8px(zb_row + x, zf, p.dz_dx, p.ztest_func, true);
+                                    if (zmask8 != 0u) {
+                                        for (int32_t k = 0; k < 8; ++k) {
+                                            if ((zmask8 & (1u << static_cast<uint32_t>(k))) != 0u) {
+                                                const uint32_t tex_abgr = sampler(u_cur, v_cur);
+                                                uint32_t vert_abgr = p.const_abgr;
+                                                if (!flat_col) {
+                                                    vert_abgr = (clamp_u8(static_cast<int32_t>(ca + 0.5f)) << 24) |
+                                                                (clamp_u8(static_cast<int32_t>(cb + 0.5f)) << 16) |
+                                                                (clamp_u8(static_cast<int32_t>(cg + 0.5f)) << 8) |
+                                                                clamp_u8(static_cast<int32_t>(cr + 0.5f));
+                                                }
+                                                fb_row[x + k] = combine_tex_func(tex_abgr, vert_abgr, p.tex_func, p.tex_env_color);
+                                            }
+                                            u_cur += du;
+                                            v_cur += dv;
+                                            if (!flat_col) {
+                                                cr += p.dr_dx; cg += p.dg_dx; cb += p.db_dx; ca += p.dal_dx;
+                                            }
+                                        }
+                                    } else if (!flat_col) {
+                                        cr += p.dr_dx * 8.0f; cg += p.dg_dx * 8.0f; cb += p.db_dx * 8.0f; ca += p.dal_dx * 8.0f;
+                                    }
+                                    zf += p.dz_dx * 8.0f;
+                                } else
+#endif
                                 for (int32_t px = x; px <= chunk_end; ++px) {
                                     const uint16_t z16 = static_cast<uint16_t>(std::clamp(zf, 0.0f, 65535.0f));
                                     if (!ztest || compare_func(p.ztest_func, z16, zb_row[px])) {
@@ -3934,16 +4174,16 @@ void hd_strip_worker(uint32_t strip_idx, void* ctx_ptr) noexcept {
 
 }  // namespace
 
-void PspGe::flush_hd_queue(core::PspMemory& mem) noexcept {
+void PspGe::flush_hd_queue(core::PspMemory& mem, bool allow_async) noexcept {
+    wait_hd_idle();
     if (!hd_ctx_ || hd_prim_count_ == 0u) {
         return;
     }
-    HdStripJob job{};
-    job.mem = &mem;
-    job.ctx = hd_ctx_;
-    job.slot = hd_active_slot_;
-    job.prim_count = hd_prim_count_;
-    job.hd_height = hd_h_;
+    hd_async_job_.mem = &mem;
+    hd_async_job_.ctx = hd_ctx_;
+    hd_async_job_.slot = hd_active_slot_;
+    hd_async_job_.prim_count = hd_prim_count_;
+    hd_async_job_.hd_height = hd_h_;
 
     // Run very tiny batches inline on the main thread to avoid unnecessary worker wakeups.
     if (hd_prim_count_ <= 2u) {
@@ -3966,7 +4206,7 @@ void PspGe::flush_hd_queue(core::PspMemory& mem) noexcept {
             const uint32_t s1 = std::min<uint32_t>(
                 kHdStrips - 1u, (static_cast<uint32_t>(clamped_max + 1) * kHdStrips - 1u) / hd_h_);
             for (uint32_t s = s0; s <= s1; ++s) {
-                hd_strip_worker(s, &job);
+                hd_strip_worker(s, &hd_async_job_);
             }
             hd_prim_count_ = 0u;
             hd_clut_count_ = 0u;
@@ -3975,10 +4215,16 @@ void PspGe::flush_hd_queue(core::PspMemory& mem) noexcept {
         }
     }
 
-    platform::parallel_for(kHdStrips, &hd_strip_worker, &job);
     hd_prim_count_ = 0u;
     hd_clut_count_ = 0u;
     hd_clut_snap_dirty_ = true;
+
+    if (allow_async && platform::worker_pool_size() > 1u) {
+        hd_async_pending_ = true;
+        platform::parallel_for_async(kHdStrips, &hd_strip_worker, &hd_async_job_);
+    } else {
+        platform::parallel_for(kHdStrips, &hd_strip_worker, &hd_async_job_);
+    }
 }
 
 bool PspGe::enqueue_hd_triangle(core::PspMemory& mem,

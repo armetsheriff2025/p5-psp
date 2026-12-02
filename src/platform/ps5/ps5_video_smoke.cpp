@@ -10,6 +10,7 @@
 #include "core/cpu/allegrex.hpp"
 #include "core/gpu/psp_ge.hpp"
 #include "core/hle/psp_hle.hpp"
+#include "core/loader/disc_cache.hpp"
 #include "core/loader/elf_loader.hpp"
 #include "core/loader/iso_loader.hpp"
 #include "core/loader/pbp_loader.hpp"
@@ -95,6 +96,7 @@ constexpr unsigned kViewport3xH = 272u * 3u;
 
 // Keep large emulator/blitter state in BSS instead of the PS5 main thread stack.
 p5psp::hle::PspHleKernel g_hle{};
+p5psp::core::DiscCache g_disc_cache{};
 p5psp::platform::GuestMemoryBlock g_hd_mem{};
 p5psp::gpu::PspGe::HdRenderContext* g_hd_ctx = nullptr;
 std::array<std::uint32_t, kFrameWidth> g_x_blk{};
@@ -1209,6 +1211,10 @@ void run_live_hle_loop(int video,
     std::uint64_t played_frames = 0u;
     std::uint32_t avg_emu_us = 0u;
     std::uint32_t avg_blit_us = 0u;
+    constexpr std::uint64_t kFramePeriodUs = 16667u;
+    std::uint64_t next_deadline_us = p5psp::platform::monotonic_time_us() + kFramePeriodUs;
+    bool flip_pending_this_vblank = false;
+    std::uint32_t consecutive_catchups = 0u;
 
     for (;;) {
         const auto pad = p5psp::platform::poll_pad();
@@ -1262,70 +1268,81 @@ void run_live_hle_loop(int video,
         const std::uint32_t back_buf = 1u - active_buf;
         std::uint32_t* back_ptr = (back_buf == 0u) ? frame0 : frame1;
         const std::uint8_t buf_bit = static_cast<std::uint8_t>(1u << back_buf);
-        const std::uint32_t* const hd_fb = g_hle.ge().hd_frame_for(g_hle.display().framebuf_addr);
-        const std::uint32_t hd_w = g_hle.ge().hd_width();
         const bool smooth_fallback = (render_mode != RenderMode::Native1x);
-        bool full_flush = false;
+        const std::uint32_t* hd_fb = nullptr;
 
-        if ((chrome_dirty & buf_bit) != 0u) {
-            if (fullscreen_4x) {
-                fill_rect(back_ptr, 0u, 0u, kFrameWidth, kFrameHeight, rgba(0, 0, 0));
-            } else {
-                draw_game_hud_frame(back_ptr, title);
-                draw_game_hud_footer(back_ptr,
-                                     render_mode,
-                                     hd_fb != nullptr,
-                                     g_hle.display().vblank_count,
-                                     avg_emu_us,
-                                     avg_blit_us,
-                                     cpu.compiled_block_count(),
-                                     mem.bus_fault_count());
-                footer_dirty &= static_cast<std::uint8_t>(~buf_bit);
-            }
-            chrome_dirty &= static_cast<std::uint8_t>(~buf_bit);
-            full_flush = true;
-        }
+        // If the previous frame overran 16.67 ms and already queued a flip for the upcoming VBlank,
+        // skip overwriting the scanning-out front buffer while catching up the fast EVEN frame.
+        if (!flip_pending_this_vblank) {
+            hd_fb = g_hle.ge().hd_frame_for(g_hle.display().framebuf_addr);
+            const std::uint32_t hd_w = g_hle.ge().hd_width();
+            bool full_flush = false;
 
-        if (fullscreen_4x) {
-            if (hd_fb) {
-                blit_hd_to_1080p_parallel(back_ptr, hd_fb, hd_w);
-            } else if (smooth_fallback) {
-                blit_psp_4x_fullscreen_smooth(back_ptr, mem, g_hle.display());
-            } else {
-                blit_psp_4x_fullscreen(back_ptr, mem, g_hle.display());
-            }
-            flush_range_parallel(back_ptr, kActiveFrameBytes);
-        } else {
-            if (hd_fb) {
-                blit_hd_to_3x_centered_parallel(back_ptr, hd_fb, hd_w);
-            } else if (smooth_fallback) {
-                blit_psp_3x_centered_smooth(back_ptr, mem, g_hle.display());
-            } else {
-                blit_psp_3x_centered(back_ptr, mem, g_hle.display());
-            }
-            if ((footer_dirty & buf_bit) != 0u) {
-                draw_game_hud_footer(back_ptr,
-                                     render_mode,
-                                     hd_fb != nullptr,
-                                     g_hle.display().vblank_count,
-                                     avg_emu_us,
-                                     avg_blit_us,
-                                     cpu.compiled_block_count(),
-                                     mem.bus_fault_count());
-                footer_dirty &= static_cast<std::uint8_t>(~buf_bit);
+            if ((chrome_dirty & buf_bit) != 0u) {
+                if (fullscreen_4x) {
+                    fill_rect(back_ptr, 0u, 0u, kFrameWidth, kFrameHeight, rgba(0, 0, 0));
+                } else {
+                    draw_game_hud_frame(back_ptr, title);
+                    draw_game_hud_footer(back_ptr,
+                                         render_mode,
+                                         hd_fb != nullptr,
+                                         g_hle.display().vblank_count,
+                                         avg_emu_us,
+                                         avg_blit_us,
+                                         cpu.compiled_block_count(),
+                                         mem.bus_fault_count());
+                    footer_dirty &= static_cast<std::uint8_t>(~buf_bit);
+                }
+                chrome_dirty &= static_cast<std::uint8_t>(~buf_bit);
                 full_flush = true;
             }
-            if (full_flush) {
+
+            if (fullscreen_4x) {
+                if (hd_fb) {
+                    blit_hd_to_1080p_parallel(back_ptr, hd_fb, hd_w);
+                } else if (smooth_fallback) {
+                    blit_psp_4x_fullscreen_smooth(back_ptr, mem, g_hle.display());
+                } else {
+                    blit_psp_4x_fullscreen(back_ptr, mem, g_hle.display());
+                }
                 flush_range_parallel(back_ptr, kActiveFrameBytes);
             } else {
-                // 3x viewport y=132..947 lives strictly inside macro-tile bands 1..7 ([0x0F0000, 0x780000)).
-                flush_range_parallel(reinterpret_cast<std::uint8_t*>(back_ptr) + 0x0F0000u, 0x690000u);
+                if (hd_fb) {
+                    blit_hd_to_3x_centered_parallel(back_ptr, hd_fb, hd_w);
+                } else if (smooth_fallback) {
+                    blit_psp_3x_centered_smooth(back_ptr, mem, g_hle.display());
+                } else {
+                    blit_psp_3x_centered(back_ptr, mem, g_hle.display());
+                }
+                if ((footer_dirty & buf_bit) != 0u) {
+                    draw_game_hud_footer(back_ptr,
+                                         render_mode,
+                                         hd_fb != nullptr,
+                                         g_hle.display().vblank_count,
+                                         avg_emu_us,
+                                         avg_blit_us,
+                                         cpu.compiled_block_count(),
+                                         mem.bus_fault_count());
+                    footer_dirty &= static_cast<std::uint8_t>(~buf_bit);
+                    full_flush = true;
+                }
+                if (full_flush) {
+                    flush_range_parallel(back_ptr, kActiveFrameBytes);
+                } else {
+                    // 3x viewport y=132..947 lives strictly inside macro-tile bands 1..7 ([0x0F0000, 0x780000)).
+                    flush_range_parallel(reinterpret_cast<std::uint8_t*>(back_ptr) + 0x0F0000u, 0x690000u);
+                }
+            }
+
+            const std::uint64_t t2 = p5psp::platform::monotonic_time_us();
+            const std::uint32_t blit_us = static_cast<std::uint32_t>(t2 - t1);
+            avg_blit_us = (played_frames == 1u) ? blit_us : ((avg_blit_us * 7u + blit_us) >> 3);
+
+            if (sceVideoOutSubmitFlip(video, static_cast<std::int32_t>(back_buf), 1, flip_arg++) == 0) {
+                active_buf = back_buf;
+                flip_pending_this_vblank = true;
             }
         }
-
-        const std::uint64_t t2 = p5psp::platform::monotonic_time_us();
-        const std::uint32_t blit_us = static_cast<std::uint32_t>(t2 - t1);
-        avg_blit_us = (played_frames == 1u) ? blit_us : ((avg_blit_us * 7u + blit_us) >> 3);
 
         if (played_frames == 60u || (played_frames % 300u) == 0u) {
             char perf_msg[192];
@@ -1334,7 +1351,8 @@ void run_live_hle_loop(int video,
                           "Perf @%lluF (%s/%s): emu=%uus blit=%uus cyc/f=%u aud=%llu sas=%llu blocks=%llu",
                           static_cast<unsigned long long>(played_frames),
                           fullscreen_4x ? "4X" : "3X",
-                          hd_fb ? render_mode_tag(render_mode) : (smooth_fallback ? "SMOOTH" : "PIXEL"),
+                          (hd_fb != nullptr || g_hle.ge().hd_enabled()) ? render_mode_tag(render_mode)
+                                                                        : (smooth_fallback ? "SMOOTH" : "PIXEL"),
                           avg_emu_us,
                           avg_blit_us,
                           g_hle.last_frame_cycles(),
@@ -1344,10 +1362,19 @@ void run_live_hle_loop(int video,
             p5psp::platform::log_info(perf_msg);
         }
 
-        if (sceVideoOutSubmitFlip(video, static_cast<std::int32_t>(back_buf), 1, flip_arg++) == 0) {
-            active_buf = back_buf;
+        // Adaptive 2-VBlank catch-up: if an ODD 3D frame exceeded 16.67 ms, immediately run the
+        // lightweight EVEN frame (1.5 ms) before awaiting VBlank so 30 fps games lock to 2 VBlanks (33.33 ms)
+        // instead of dropping to 3 VBlanks (20 fps). Cap at 1 catch-up so display never starves.
+        const std::uint64_t now_us = p5psp::platform::monotonic_time_us();
+        if (now_us >= next_deadline_us && consecutive_catchups < 1u) {
+            next_deadline_us += kFramePeriodUs;
+            ++consecutive_catchups;
+        } else {
+            (void)sceVideoOutWaitVblank(video);
+            flip_pending_this_vblank = false;
+            consecutive_catchups = 0u;
+            next_deadline_us = p5psp::platform::monotonic_time_us() + kFramePeriodUs;
         }
-        (void)sceVideoOutWaitVblank(video);
 
         if (!running) {
             break;
@@ -1417,6 +1444,15 @@ bool launch_selected_game(int video,
 
     constexpr std::size_t kMaxElfLoad = 16u * 1024u * 1024u;
     p5psp::platform::FileStream iso_fs{};
+    struct DiscCleanupGuard {
+        p5psp::platform::FileStream* fs = nullptr;
+        ~DiscCleanupGuard() noexcept {
+            g_disc_cache.close();
+            if (fs && fs->handle >= 0) {
+                p5psp::platform::close_file_stream(*fs);
+            }
+        }
+    } disc_guard{&iso_fs};
     p5psp::core::IsoImage iso;
     p5psp::core::LoadedElfInfo loaded{};
     char display_title[64]{};
@@ -1432,13 +1468,21 @@ bool launch_selected_game(int video,
             p5psp::platform::log_info(out_status);
             return false;
         }
-        const p5psp::core::DiscStream ds{
+        const p5psp::core::DiscStream raw_ds{
             .read = &p5psp::platform::read_file_stream_at,
             .user_data = &iso_fs,
             .size = iso_fs.size,
         };
-        if (!iso.open(ds)) {
-            p5psp::platform::close_file_stream(iso_fs);
+        (void)g_disc_cache.open(raw_ds);
+        char cache_log[128];
+        std::snprintf(cache_log,
+                      sizeof(cache_log),
+                      "DiscCache: mode=%s cache=%zu MiB iso=%llu MiB",
+                      g_disc_cache.mode_name(),
+                      g_disc_cache.cache_bytes() / (1024u * 1024u),
+                      static_cast<unsigned long long>(iso_fs.size / (1024u * 1024u)));
+        p5psp::platform::log_info(cache_log);
+        if (!iso.open(g_disc_cache.stream())) {
             std::snprintf(out_status, out_cap, "INVALID ISO/CSO: %s", game.title);
             p5psp::platform::log_info(out_status);
             return false;
@@ -1602,7 +1646,14 @@ bool launch_selected_game(int video,
 
     g_hle.set_disc_image(nullptr);
     if (has_iso) {
-        p5psp::platform::close_file_stream(iso_fs);
+        char stats_log[128];
+        std::snprintf(stats_log,
+                      sizeof(stats_log),
+                      "DiscCache stats: mode=%s hits=%llu misses=%llu",
+                      g_disc_cache.mode_name(),
+                      static_cast<unsigned long long>(g_disc_cache.hit_count()),
+                      static_cast<unsigned long long>(g_disc_cache.miss_count()));
+        p5psp::platform::log_info(stats_log);
     }
     return true;
 }

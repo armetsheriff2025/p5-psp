@@ -4,7 +4,7 @@
 
 It targets two platforms from a single core codebase:
 1. **PlayStation 5 (Firmware 13.60 jailbreak)** — standalone home-screen title (`PPSA99201`), deployable via FTP to `/data/homebrew/PPSA99201/` (`kstuff-ng` / `etaHEN` / `ShadowMountPlus`) and packageable as `.ffpfsc`.
-2. **macOS / Linux Host** — fast local unit testing (`34/34` tests), retail game headless benchmarking, and visual frame-dump verification.
+2. **macOS / Linux Host** — fast local unit testing (`36/36` tests), retail game headless benchmarking, and visual frame-dump verification.
 
 ---
 
@@ -41,10 +41,11 @@ From real PS5 FW 13.60 klog (`PPSA99201`, `-O3 -march=znver2`):
 Pick up directly from here to eliminate the remaining Mission 1 choppiness and expand compatibility:
 
 1. **P0 — Drop ODD 3D GE Frame Below `16.67 ms` on PS5 (Locked 30/60 fps)**
-   - **Fastest software win A — Async/Overlapped GE or 1-frame Pipeline:** Because Naruto alternates a `~1.5 ms` EVEN CPU frame with a `~25.5 ms` ODD GE frame, total work per 2-VBlank (`33.33 ms`) game frame is only `~27 ms` (`< 33.33 ms`!). Decoupling `sceVideoOutWaitVblank` pacing or executing GE asynchronously across the 2-VBlank window immediately removes the artificial `16.67 ms` single-VBlank stall.
-   - **Fastest software win B — AVX2/FMA3 SIMD 4-Pixel-Wide Rasterizer (`-march=znver2`):** Vectorize `hd_strip_worker` (`kind == 0` 3D triangles and `kind == 1` sprites in `src/core/gpu/psp_ge.cpp`) using x86-64 AVX2 (`<immintrin.h>`) to shade 4–8 pixels per iteration (target: cut `~25.5 ms → ~9–12 ms` on Zen 2).
-   - **Done — Parallel `1.5×` (`720×408`) & Parallel `1×` (`480×272`) Deferred Modes:** Implemented via `PspGe::set_hd_scale(num, den)` + parallel 16-strip RDNA2 tiled blitters (`HD 1.5X` is now the PS5 default; cycle `HD 1.5X -> HD 2X -> 1X PARALLEL` with `Circle` in launcher or `L3` in-game). Ready to deploy & measure on PS5 hardware.
-   - **Ultimate architectural win — PS5 RDNA2 GPU Hardware GE Backend:** Offload PSP GE command lists to PS5's GPU (`Agc` / `PS5_Vulkan` RADV) so 3D rendering drops from `~25 ms` to **`< 1 ms`** even at full native `1080p`/`4K`.
+   - **Done (`M1`) — Zero-Wait UMD (`DiscCache`):** Demand-paged full-ISO PS5 Direct Memory cache (up to 1.5 GiB, 64 KiB chunks) with automatic 64 MiB 4-way LRU fallback (`src/core/loader/disc_cache.{hpp,cpp}`).
+   - **Done (`M1`) — Async GE Worker Pool + Adaptive 2-VBlank Frame Pacing:** `parallel_for_async`/`parallel_wait` overlap GE rasterization with guest CPU work, and adaptive 2-VBlank catch-up locks 30 fps games (`ODD + EVEN <= 33.33 ms`) to exact 2-VBlank cadence without tearing.
+   - **Done (`M1`) — Zen 2 AVX2 SIMD Rasterizer Kernels:** `#if defined(__AVX2__)` 8-pixel clear rects, 4-pixel standard/additive bloom sprites, and 8-pixel early-Z rejection for 3D spans in `src/core/gpu/psp_ge.cpp`.
+   - **Done (`M1`) — Parallel `1.5×` (`720×408`) & Parallel `1×` (`480×272`) Deferred Modes:** Implemented via `PspGe::set_hd_scale(num, den)` + parallel 16-strip RDNA2 tiled blitters (`HD 1.5X` is now the PS5 default; cycle `HD 1.5X -> HD 2X -> 1X PARALLEL` with `Circle` in launcher or `L3` in-game). Ready to measure on PS5 hardware.
+   - **Next (`M5`) — PS5 RDNA2 GPU Hardware GE Backend:** Probe `libSceGLSlimVSH.so` / `libSceAgc.so` on FW 13.60 to unlock native `1080p`/`4K` (`< 1 ms` frames).
 2. **P1 — Save Data Persistence (`sceUtilitySavedata`)**
    - **Current state:** `sceUtilitySavedata*` is only a dialog state-machine stub in `src/core/hle/psp_hle.cpp` — every load/list query reports `NO_DATA` (`0x80110307`) and save requests are acknowledged without writing anything, so progress is lost on exit.
    - Persist `ms0:/PSP/SAVEDATA/` to writable PS5 storage (`/download0/PSP/SAVEDATA/` or `/data/homebrew/PPSA99201/memstick/PSP/SAVEDATA/`) so games can save progress across launches.
@@ -63,7 +64,7 @@ cmake --build build
 ./build/p5psp_tests
 ctest --test-dir build --output-on-failure
 ```
-Current suite: **34/34 tests passing** (`p5psp_unit_tests` + `p5psp_ps5_param_validation`).
+Current suite: **36/36 tests passing** (`p5psp_unit_tests` + `p5psp_ps5_param_validation`).
 
 ### 2. PS5 Cross-Build & Packaging (requires OrbStack Ubuntu VM + `.deps/ps5-payload-sdk`)
 ```bash
@@ -128,7 +129,8 @@ See [docs/PS5_NETWORK_SETUP.md](docs/PS5_NETWORK_SETUP.md) for the full PS5 FW 1
 3. **Zero dynamic heap in core / PS5 hot paths:** Allocate large structures in BSS or via `p5psp::platform::allocate_guest_memory()` (which maps CPU-cached WB_ONION direct memory on PS5).
 4. **PS5 JIT is sandbox-blocked:** `sceKernelJitCreateSharedMemory` returns `0x80020001` under the native BigApp sandbox on FW 13.60. Do not rely on RWX JIT code generation; optimize the threaded block cache and SIMD/GPU pipelines instead.
 5. **PS5 `libkernel` pthread ABI:** `pthread_t`, `pthread_mutex_t`, and `pthread_cond_t` are opaque `void*` handles on Prospero (`scePthreadMutexInit(&ptr, nullptr, name)` etc.).
-6. **Clean-room & IP hygiene:** Never commit or copy Sony proprietary files, BIOS dumps, or retail ISOs into this repository or `dist/PPSA99201/`.
+6. **Trivially destructible global BSS objects on PS5:** Clean-room `libc.prx` does not export `__cxa_atexit`. Keep global/file-scope BSS types (`PspHleKernel`, `PspGe`, `DiscCache`, etc.) trivially destructible and clean up via explicit `close()` or local RAII scope guards.
+7. **Clean-room & IP hygiene:** Never commit or copy Sony proprietary files, BIOS dumps, or retail ISOs into this repository or `dist/PPSA99201/`.
 
 ---
 

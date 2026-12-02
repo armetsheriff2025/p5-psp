@@ -133,6 +133,16 @@ uint32_t init_worker_pool(uint32_t max_workers = 4u) noexcept;
 /// Execute fn(0..count-1, ctx) across the calling thread and active worker threads (dynamic work-stealing).
 void parallel_for(uint32_t count, ParallelJobFn fn, void* ctx) noexcept;
 
+/// Kick fn(0..count-1, ctx) asynchronously across the background worker threads and return immediately.
+/// Any previous async job is awaited first. Call parallel_wait() before reading/reusing ctx or outputs.
+void parallel_for_async(uint32_t count, ParallelJobFn fn, void* ctx) noexcept;
+
+/// Help drain any remaining items of an in-flight parallel_for_async() job and wait until all workers finish.
+void parallel_wait() noexcept;
+
+/// Return whether a parallel_for_async() job has been kicked and not yet awaited via parallel_wait().
+[[nodiscard]] bool parallel_is_busy() noexcept;
+
 /// Stop persistent worker threads cleanly.
 void shutdown_worker_pool() noexcept;
 

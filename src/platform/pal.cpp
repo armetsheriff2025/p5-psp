@@ -1053,6 +1053,7 @@ struct alignas(64) WorkerPoolState {
     uint32_t count = 0u;
     uint32_t worker_count = 0u;
     uint32_t host_epoch = 0u;
+    bool async_in_flight = false;
     WorkerSlot slots[kMaxPoolWorkers]{};
 #ifdef P5PSP_PLATFORM_PS5
     void* threads[kMaxPoolWorkers]{};
@@ -1193,16 +1194,9 @@ uint32_t worker_pool_size() noexcept {
     return g_pool.worker_count + 1u;
 }
 
-void parallel_for(uint32_t count, ParallelJobFn fn, void* ctx) noexcept {
-    if (!fn || count == 0u) {
-        return;
-    }
-    if (g_pool.worker_count == 0u || count == 1u) {
-        for (uint32_t i = 0u; i < count; ++i) {
-            fn(i, ctx);
-        }
-        return;
-    }
+namespace {
+
+void dispatch_pool_wave(uint32_t count, ParallelJobFn fn, void* ctx) noexcept {
     g_pool.fn = fn;
     g_pool.ctx = ctx;
     g_pool.count = count;
@@ -1221,22 +1215,79 @@ void parallel_for(uint32_t count, ParallelJobFn fn, void* ctx) noexcept {
         g_pool.wake_cond.notify_all();
 #endif
     }
+}
 
+void finish_pool_wave() noexcept {
+    const uint32_t total = g_pool.count;
+    const ParallelJobFn fn = g_pool.fn;
+    void* const ctx = g_pool.ctx;
+    const uint32_t target_ep = g_pool.host_epoch;
     for (;;) {
         const uint32_t idx = g_pool.next_item.fetch_add(1u, std::memory_order_relaxed);
-        if (idx >= count) {
+        if (idx >= total) {
             break;
         }
         fn(idx, ctx);
     }
     for (uint32_t w = 0u; w < g_pool.worker_count; ++w) {
-        while (g_pool.slots[w].done_epoch.load(std::memory_order_acquire) != next_ep) {
+        while (g_pool.slots[w].done_epoch.load(std::memory_order_acquire) != target_ep) {
             cpu_relax();
         }
     }
 }
 
+}  // namespace
+
+void parallel_for(uint32_t count, ParallelJobFn fn, void* ctx) noexcept {
+    if (g_pool.async_in_flight) {
+        parallel_wait();
+    }
+    if (!fn || count == 0u) {
+        return;
+    }
+    if (g_pool.worker_count == 0u || count == 1u) {
+        for (uint32_t i = 0u; i < count; ++i) {
+            fn(i, ctx);
+        }
+        return;
+    }
+    dispatch_pool_wave(count, fn, ctx);
+    finish_pool_wave();
+}
+
+void parallel_for_async(uint32_t count, ParallelJobFn fn, void* ctx) noexcept {
+    if (g_pool.async_in_flight) {
+        parallel_wait();
+    }
+    if (!fn || count == 0u) {
+        return;
+    }
+    if (g_pool.worker_count == 0u || count == 1u) {
+        for (uint32_t i = 0u; i < count; ++i) {
+            fn(i, ctx);
+        }
+        return;
+    }
+    dispatch_pool_wave(count, fn, ctx);
+    g_pool.async_in_flight = true;
+}
+
+void parallel_wait() noexcept {
+    if (!g_pool.async_in_flight) {
+        return;
+    }
+    finish_pool_wave();
+    g_pool.async_in_flight = false;
+}
+
+bool parallel_is_busy() noexcept {
+    return g_pool.async_in_flight;
+}
+
 void shutdown_worker_pool() noexcept {
+    if (g_pool.async_in_flight) {
+        parallel_wait();
+    }
     if (g_pool.worker_count == 0u) {
         return;
     }

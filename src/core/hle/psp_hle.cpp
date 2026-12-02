@@ -2056,6 +2056,9 @@ bool PspHleKernel::dispatch_nid(core::AllegrexState& st,
                 return true;
             case 0x03444EB4u:  // sceGeListSync
             case 0xB287BD61u:  // sceGeDrawSync
+                ge_.wait_hd_idle();
+                st.set_reg(2u, 0u);
+                return true;
             case 0x4C06E472u:  // sceGeContinue
             case 0xB448EC0Du:  // sceGeBreak
             case 0x438A385Au:  // sceGeSaveContext

@@ -19,6 +19,7 @@ add_library(p5psp_core STATIC
     src/core/loader/pbp_loader.cpp
     src/core/loader/elf_loader.cpp
     src/core/loader/iso_loader.cpp
+    src/core/loader/disc_cache.cpp
     src/core/gpu/psp_ge.cpp
     src/core/audio/psp_atrac3plus.cpp
     src/core/audio/psp_sas.cpp

@@ -83,8 +83,21 @@ public:
         HdQueuedPrim prims[kMaxPrims]{};
     };
 
+    /// Job descriptor passed to the 16-strip parallel HD rasterizer (member-owned for async dispatch).
+    struct HdStripJob {
+        const core::PspMemory* mem = nullptr;
+        HdRenderContext* ctx = nullptr;
+        uint32_t slot = 0u;
+        uint32_t prim_count = 0u;
+        uint32_t hd_height = kHdHeight;
+    };
+
     PspGe() noexcept { reset(); }
+    ~PspGe() = default;
     void reset() noexcept;
+
+    /// Wait for any in-flight asynchronous HD rasterization job to finish before reading or mutating HD buffers.
+    void wait_hd_idle() const noexcept;
 
     /// Attach external zero-heap HD backing buffers (nullable to run purely in 1x native VRAM mode).
     void attach_hd_context(HdRenderContext* ctx) noexcept;
@@ -388,11 +401,11 @@ private:
     uint32_t trx_w_ = 1u;
     uint32_t trx_h_ = 1u;
 
-    // Optional 2x HD (960x544) parallel deferred rasterizer state
+    // Optional multi-scale HD parallel deferred rasterizer state
     [[nodiscard]] bool is_hd_target() const noexcept;
     [[nodiscard]] uint32_t select_hd_slot(core::PspMemory& mem) noexcept;
     [[nodiscard]] uint16_t ensure_hd_clut_snapshot(core::PspMemory& mem) noexcept;
-    void flush_hd_queue(core::PspMemory& mem) noexcept;
+    void flush_hd_queue(core::PspMemory& mem, bool allow_async = false) noexcept;
     bool enqueue_hd_triangle(core::PspMemory& mem,
                              const uint8_t* tex_ptr,
                              uint32_t tex_limit,
@@ -449,6 +462,8 @@ private:
     uint16_t hd_trx_save_hw_[2]{0u, 0u};  // saved block extent in HD pixels
     uint16_t hd_trx_save_hh_[2]{0u, 0u};
     uint32_t hd_trx_save_next_ = 0u;
+    HdStripJob hd_async_job_{};
+    mutable bool hd_async_pending_ = false;
 };
 
 }  // namespace p5psp::gpu

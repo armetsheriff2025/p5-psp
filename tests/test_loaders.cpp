@@ -2,6 +2,7 @@
 #include "core/cpu/allegrex.hpp"
 #include "core/crypto/kirk_engine.hpp"
 #include "core/loader/deflate.hpp"
+#include "core/loader/disc_cache.hpp"
 #include "core/loader/elf_loader.hpp"
 #include "core/loader/iso_loader.hpp"
 #include "core/loader/pbp_loader.hpp"
@@ -12,6 +13,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <vector>
 
 using p5psp::core::AllegrexCpu;
@@ -681,4 +683,111 @@ P5_TEST(prx_decryptor_encrypted_psp_sce_and_sce_lbn) {
     std::vector<uint8_t> via_lbn(lbn_loc.size);
     P5_EXPECT_EQ(iso.read_file(lbn_loc, via_lbn.data(), via_lbn.size()), prx.size());
     P5_EXPECT_TRUE(std::memcmp(via_lbn.data(), prx.data(), prx.size()) == 0);
+}
+
+P5_TEST(disc_cache_full_ram_lru_eviction_and_iso_parity) {
+    using p5psp::core::DiscCache;
+    using p5psp::core::DiscCacheMode;
+    using p5psp::core::DiscStream;
+
+    // 1. Build a deterministic 512 KiB + 777 B test image (9 chunks, non-aligned tail).
+    constexpr size_t kImgSize = 512u * 1024u + 777u;
+    std::vector<uint8_t> raw(kImgSize);
+    for (size_t i = 0u; i < kImgSize; ++i) {
+        raw[i] = static_cast<uint8_t>((i * 73u + (i >> 9) * 19u + 7u) & 0xFFu);
+    }
+
+    struct CountingStream {
+        const uint8_t* data = nullptr;
+        size_t size = 0u;
+        uint32_t backing_reads = 0u;
+    };
+    CountingStream backing{raw.data(), raw.size(), 0u};
+    const DiscStream raw_ds{
+        .read = [](void* ctx, uint64_t off, uint8_t* dst, size_t len) noexcept -> bool {
+            auto* cs = static_cast<CountingStream*>(ctx);
+            if (!cs || off > cs->size || len > cs->size - off) {
+                return false;
+            }
+            ++cs->backing_reads;
+            std::memcpy(dst, cs->data + off, len);
+            return true;
+        },
+        .user_data = &backing,
+        .size = raw.size(),
+    };
+
+    // 2. DemandFullRam mode: first read misses, repeated cross-chunk reads hit with zero extra backing reads.
+    {
+        auto cache = std::make_unique<DiscCache>();
+        P5_EXPECT_TRUE(cache->open(raw_ds, 2u * 1024u * 1024u, 256u * 1024u));
+        P5_EXPECT_TRUE(cache->mode() == DiscCacheMode::DemandFullRam);
+        const DiscStream cds = cache->stream();
+
+        // Cross-chunk read spanning chunks 0, 1, 2
+        std::vector<uint8_t> buf(140000u);
+        P5_EXPECT_TRUE(cds.read(cds.user_data, 12345u, buf.data(), buf.size()));
+        P5_EXPECT_TRUE(std::memcmp(buf.data(), raw.data() + 12345u, buf.size()) == 0);
+        const uint32_t reads_after_first = backing.backing_reads;
+        P5_EXPECT_EQ(reads_after_first, 3u);
+
+        // Repeat same read: 100% cache hits, zero new backing reads!
+        std::vector<uint8_t> buf2(140000u);
+        P5_EXPECT_TRUE(cds.read(cds.user_data, 12345u, buf2.data(), buf2.size()));
+        P5_EXPECT_TRUE(std::memcmp(buf2.data(), raw.data() + 12345u, buf2.size()) == 0);
+        P5_EXPECT_EQ(backing.backing_reads, reads_after_first);
+        P5_EXPECT_EQ(cache->hit_count(), 3u);
+
+        // Unaligned tail read right up to EOF + reject OOB
+        std::vector<uint8_t> tail(1024u);
+        P5_EXPECT_TRUE(cds.read(cds.user_data, kImgSize - 1024u, tail.data(), tail.size()));
+        P5_EXPECT_TRUE(std::memcmp(tail.data(), raw.data() + kImgSize - 1024u, tail.size()) == 0);
+        P5_EXPECT_TRUE(!cds.read(cds.user_data, kImgSize - 10u, tail.data(), 16u));
+        cache->close();
+    }
+
+    // 3. LruBlockCache mode: force 1 set x 4 ways (256 KiB) over 9 chunks -> tests LRU eviction + byte parity.
+    {
+        backing.backing_reads = 0u;
+        auto cache = std::make_unique<DiscCache>();
+        P5_EXPECT_TRUE(cache->open(raw_ds, 0u, 256u * 1024u));
+        P5_EXPECT_TRUE(cache->mode() == DiscCacheMode::LruBlockCache);
+        P5_EXPECT_EQ(cache->cache_bytes(), 256u * 1024u);
+        const DiscStream cds = cache->stream();
+
+        std::vector<uint8_t> out(4096u);
+        // Touch chunks 0..7 (evicts 0..3), then re-read chunk 7 (hit) and chunk 0 (evicted miss)
+        for (uint32_t c = 0u; c < 8u; ++c) {
+            const uint64_t off = static_cast<uint64_t>(c) * DiscCache::kChunkSize + 100u;
+            P5_EXPECT_TRUE(cds.read(cds.user_data, off, out.data(), out.size()));
+            P5_EXPECT_TRUE(std::memcmp(out.data(), raw.data() + off, out.size()) == 0);
+        }
+        P5_EXPECT_EQ(backing.backing_reads, 8u);
+        const uint64_t off7 = 7u * DiscCache::kChunkSize + 500u;
+        P5_EXPECT_TRUE(cds.read(cds.user_data, off7, out.data(), out.size()));
+        P5_EXPECT_TRUE(std::memcmp(out.data(), raw.data() + off7, out.size()) == 0);
+        P5_EXPECT_EQ(backing.backing_reads, 8u);  // chunk 7 still hot in LRU!
+
+        const uint64_t off0 = 100u;
+        P5_EXPECT_TRUE(cds.read(cds.user_data, off0, out.data(), out.size()));
+        P5_EXPECT_TRUE(std::memcmp(out.data(), raw.data() + off0, out.size()) == 0);
+        P5_EXPECT_EQ(backing.backing_reads, 9u);  // chunk 0 was evicted and cleanly reloaded!
+        cache->close();
+    }
+
+    // 4. End-to-end IsoImage over DiscCache
+    {
+        const std::vector<uint8_t> dummy_boot = {0x7Fu, 'E', 'L', 'F', 1u, 2u, 3u, 4u};
+        const auto iso_bytes = build_synthetic_iso(dummy_boot);
+        auto cache = std::make_unique<DiscCache>();
+        P5_EXPECT_TRUE(cache->open(p5psp::core::make_memory_disc_stream(iso_bytes.data(), iso_bytes.size())));
+        IsoImage iso;
+        P5_EXPECT_TRUE(iso.open(cache->stream()));
+        const auto loc = iso.find_file("PSP_GAME/SYSDIR/BOOT.BIN");
+        P5_EXPECT_TRUE(loc.found);
+        std::vector<uint8_t> got(loc.size);
+        P5_EXPECT_EQ(iso.read_file(loc, got.data(), got.size()), dummy_boot.size());
+        P5_EXPECT_TRUE(std::memcmp(got.data(), dummy_boot.data(), dummy_boot.size()) == 0);
+        cache->close();
+    }
 }
