@@ -2,7 +2,10 @@
 #include "ui/ui_anim.hpp"
 #include "ui/ui_canvas.hpp"
 #include "ui/ui_font.hpp"
+#include "ui/ui_sfx.hpp"
+#include "ui/ui_shell.hpp"
 
+#include <cstdio>
 #include <memory>
 #include <vector>
 
@@ -105,4 +108,117 @@ P5_TEST(ui_font_atlas_bake_proportional_metrics_and_icons) {
     }
     P5_EXPECT_TRUE(lit_pixels > 500u);
     P5_EXPECT_TRUE(aa_pixels > 150u);  // Confirms smooth anti-aliased edge gradients!
+}
+
+P5_TEST(ui_soundscape_procedural_sfx_and_panning) {
+    auto sfx = std::make_unique<UiSoundscape>();
+    sfx->reset();
+    sfx->set_haptics_enabled(false);
+
+    // Confirm chime generates non-zero stereo audio and decays cleanly to silence.
+    sfx->play(UiSound::Confirm);
+    std::vector<int16_t> pcm(UiSoundscape::kFrameGrain * 2u, 0);
+    sfx->render_mix_block(pcm.data(), UiSoundscape::kFrameGrain);
+    int32_t peak = 0;
+    for (int16_t s : pcm) {
+        const int32_t a = s < 0 ? -int32_t(s) : int32_t(s);
+        if (a > peak) peak = a;
+    }
+    P5_EXPECT_TRUE(peak > 1500);
+
+    // After ~300 ms (18 blocks), confirm chime decays to silence.
+    for (int b = 0; b < 20; ++b) {
+        sfx->render_mix_block(pcm.data(), UiSoundscape::kFrameGrain);
+    }
+    int32_t tail_peak = 0;
+    for (int16_t s : pcm) {
+        const int32_t a = s < 0 ? -int32_t(s) : int32_t(s);
+        if (a > tail_peak) tail_peak = a;
+    }
+    P5_EXPECT_EQ(tail_peak, 0);
+
+    // TabLeft pans left louder than right; TabRight pans right louder than left.
+    sfx->reset();
+    sfx->play(UiSound::TabLeft);
+    sfx->render_mix_block(pcm.data(), UiSoundscape::kFrameGrain);
+    int64_t sum_l = 0, sum_r = 0;
+    for (uint32_t i = 0u; i < UiSoundscape::kFrameGrain; ++i) {
+        sum_l += std::abs(int32_t(pcm[i * 2u + 0u]));
+        sum_r += std::abs(int32_t(pcm[i * 2u + 1u]));
+    }
+    P5_EXPECT_TRUE(sum_l > sum_r);
+
+    sfx->reset();
+    sfx->play(UiSound::TabRight);
+    sfx->render_mix_block(pcm.data(), UiSoundscape::kFrameGrain);
+    sum_l = 0; sum_r = 0;
+    for (uint32_t i = 0u; i < UiSoundscape::kFrameGrain; ++i) {
+        sum_l += std::abs(int32_t(pcm[i * 2u + 0u]));
+        sum_r += std::abs(int32_t(pcm[i * 2u + 1u]));
+    }
+    P5_EXPECT_TRUE(sum_r > sum_l);
+}
+
+P5_TEST(ui_shell_hub_navigation_hover_and_all_hub_renders) {
+    auto font = std::make_unique<UiFontAtlas>();
+    font->bake();
+    auto sfx = std::make_unique<UiSoundscape>();
+    sfx->reset();
+    sfx->set_haptics_enabled(false);
+    auto shell = std::make_unique<UiShell>();
+    shell->init(ShellSettings{}, false);
+
+    ShellGameItem items[3]{};
+    std::snprintf(items[0].title, sizeof(items[0].title), "Naruto Shippuden: Impact");
+    std::snprintf(items[0].disc_id, sizeof(items[0].disc_id), "ULUS10582");
+    items[0].has_save = true;
+    std::snprintf(items[1].title, sizeof(items[1].title), "P5BREW Demo");
+    std::snprintf(items[1].disc_id, sizeof(items[1].disc_id), "P5BREW");
+    std::snprintf(items[2].title, sizeof(items[2].title), "Built-in ELF Demo");
+    items[2].is_builtin = true;
+    shell->set_games(items, 3u);
+
+    p5psp::platform::PadState idle{};
+    idle.connected = true;
+
+    // 1. Move right in carousel -> selects game 1 and triggers PIC1 refresh.
+    p5psp::platform::PadState right = idle;
+    right.buttons = p5psp::platform::kPadRight;
+    auto st = shell->update_60hz(right, sfx.get());
+    P5_EXPECT_EQ(shell->selected_game(), 1u);
+    P5_EXPECT_TRUE(st.need_pic1_refresh);
+
+    // 2. Hover for 24 frames -> triggers SND0.AT3 hover music request once.
+    bool got_snd0 = false;
+    for (int f = 0; f < 30; ++f) {
+        auto h = shell->update_60hz(idle, sfx.get());
+        if (h.need_snd0_load) {
+            got_snd0 = true;
+            P5_EXPECT_EQ(h.game_index, 1u);
+        }
+    }
+    P5_EXPECT_TRUE(got_snd0);
+
+    // 3. Cycle all 4 Console Hubs via R1 and render each at 1920x1080 cleanly.
+    std::vector<uint32_t> fb(1920u * 1080u, 0u);
+    UiCanvas canvas;
+    canvas.attach(fb.data(), 1920u, 1080u, SurfaceLayout::LinearRgba8);
+
+    p5psp::platform::PadState r1 = idle;
+    r1.buttons = p5psp::platform::kPadR1;
+    for (int h = 0; h < 4; ++h) {
+        P5_EXPECT_EQ(static_cast<int>(shell->active_hub()), h);
+        shell->render(canvas, *font, sfx.get());
+        P5_EXPECT_TRUE(canvas.get_pixel(960, 540) != 0u);
+        (void)shell->update_60hz(r1, sfx.get());
+        (void)shell->update_60hz(idle, sfx.get());
+    }
+    P5_EXPECT_TRUE(shell->active_hub() == ConsoleHub::Games);
+
+    // 4. Press Cross on Games Hub -> LaunchGame for selected game 1.
+    p5psp::platform::PadState cross = idle;
+    cross.buttons = p5psp::platform::kPadCross;
+    auto launch = shell->update_60hz(cross, sfx.get());
+    P5_EXPECT_TRUE(launch.action == ShellActionKind::LaunchGame);
+    P5_EXPECT_EQ(launch.game_index, 1u);
 }

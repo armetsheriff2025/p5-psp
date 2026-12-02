@@ -28,6 +28,8 @@ add_library(p5psp_core STATIC
     src/core/hle/psp_hle.cpp
     src/ui/ui_canvas.cpp
     src/ui/ui_font.cpp
+    src/ui/ui_sfx.cpp
+    src/ui/ui_shell.cpp
 )
 
 target_include_directories(p5psp_core

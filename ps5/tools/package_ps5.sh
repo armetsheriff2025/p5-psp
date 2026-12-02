@@ -203,6 +203,8 @@ build_inside_linux() {
     "$clangxx_bin" "${target_flags[@]}" -c "$ROOT_DIR/src/core/hle/psp_hle.cpp" -o "$obj_dir/psp_hle.o"
     "$clangxx_bin" "${target_flags[@]}" -c "$ROOT_DIR/src/ui/ui_canvas.cpp" -o "$obj_dir/ui_canvas.o"
     "$clangxx_bin" "${target_flags[@]}" -c "$ROOT_DIR/src/ui/ui_font.cpp" -o "$obj_dir/ui_font.o"
+    "$clangxx_bin" "${target_flags[@]}" -c "$ROOT_DIR/src/ui/ui_sfx.cpp" -o "$obj_dir/ui_sfx.o"
+    "$clangxx_bin" "${target_flags[@]}" -c "$ROOT_DIR/src/ui/ui_shell.cpp" -o "$obj_dir/ui_shell.o"
     "$clangxx_bin" "${target_flags[@]}" -c "$ROOT_DIR/src/platform/pal.cpp" -o "$obj_dir/pal.o"
     "$clangxx_bin" "${target_flags[@]}" -c "$ROOT_DIR/src/platform/ps5/ps5_video_smoke.cpp" -o "$obj_dir/ps5_video_smoke.o"
 
@@ -233,6 +235,8 @@ build_inside_linux() {
         "$obj_dir/psp_hle.o" \
         "$obj_dir/ui_canvas.o" \
         "$obj_dir/ui_font.o" \
+        "$obj_dir/ui_sfx.o" \
+        "$obj_dir/ui_shell.o" \
         "$obj_dir/pal.o" \
         "$obj_dir/ps5_video_smoke.o" \
         --as-needed "$SDK_DIR"/target/lib/*.so \

@@ -4,7 +4,7 @@
 
 It targets two platforms from a single core codebase:
 1. **PlayStation 5 (Firmware 13.60 jailbreak)** — standalone home-screen title (`PPSA99201`), deployable via FTP to `/data/homebrew/PPSA99201/` (`kstuff-ng` / `etaHEN` / `ShadowMountPlus`) and packageable as `.ffpfsc`.
-2. **macOS / Linux Host** — fast local unit testing (`42/42` tests), retail game headless benchmarking, and visual frame-dump verification.
+2. **macOS / Linux Host** — fast local unit testing (`47/47` tests), retail game headless benchmarking, and visual frame-dump verification.
 
 ---
 
@@ -67,7 +67,7 @@ cmake --build build
 ./build/p5psp_tests
 ctest --test-dir build --output-on-failure
 ```
-Current suite: **42/42 tests passing** (`p5psp_unit_tests` + `p5psp_ps5_param_validation`).
+Current suite: **47/47 tests passing** (`p5psp_unit_tests` + `p5psp_ps5_param_validation`).
 
 ### 2. PS5 Cross-Build & Packaging (requires OrbStack Ubuntu VM + `.deps/ps5-payload-sdk`)
 ```bash
@@ -110,13 +110,13 @@ See [docs/PS5_NETWORK_SETUP.md](docs/PS5_NETWORK_SETUP.md) for the full PS5 FW 1
 
 ## PS5 Controls & Game Paths
 
-### Launcher Dashboard
-- **D-Pad Up / Down:** Select PSP title (scans `/app0/memstick/PSP/GAME`, `/app0/memstick/ISO`, `/download0/PSP/GAME`, `/mnt/usb0/PSP/GAME`, `/mnt/usb0/ISO`, `/data/psp`).
-- **Cross (`X`):** Launch selected game.
-- **Square:** Toggle default display zoom (`4X Fullscreen 1920×1080` vs `3X Centered 1440×816 + HUD`).
-- **Circle:** Cycle render mode (`HD 1.5X 720×408` → `HD 2X 960×544` → `1X PARALLEL 480×272`).
-- **Triangle:** Rescan game directories.
-- **L1 / R1:** Export / Import persistent saves & per-game configs (`/mnt/usb0/P5PSP_BACKUP/` or memstick fallback).
+### Console OS Launcher (`P5PSP PRO` — PS5 + PSP XMB Fusion)
+- **L1 / R1:** Switch Console Hubs (**`GAMES`** ↔ **`SAVES & STATES`** ↔ **`MULTIPLAYER`** ↔ **`SYSTEM`**) with stereo-panned audio whoosh and dynamic DualSense lightbar tint.
+- **D-Pad / Left Stick:** Glide across the `ICON0.PNG` game carousel (cross-fades full-bleed `PIC1.PNG` backdrops + streams live `SND0.AT3` hover theme music!) or drop `Down` to the Hero Action Bar (`PLAY GAME`, `SETTINGS`, `FAVORITE`, `RESCAN`).
+- **Cross (`X`):** Launch selected game (or activate focused button/setting).
+- **Options:** Open the slide-in **Per-Game Settings Drawer** (`Resolution`, `Display Zoom`, `Right Stick Camera`, `DualSense SFX Rumble`, `Audio Filter` — auto-saved per `DISC_ID`).
+- **Square:** Toggle Favorite (`GAMES`) or quick Export Saves (`SAVES & STATES`).
+- **Triangle:** Rescan game directories (`GAMES`) or quick Import Saves (`SAVES & STATES`).
 
 ### In-Game Controls
 - **DualSense → PSP:** Standard mapping (D-Pad, Left Stick with deadzone rescaling, Cross/Circle/Square/Triangle, L1/L2 → L, R1/R2 → R, Options → Start, **`L2 + Options` → Select**).
