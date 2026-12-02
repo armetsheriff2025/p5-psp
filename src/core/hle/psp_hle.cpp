@@ -227,6 +227,38 @@ CtrlSnapshot map_pad_to_psp_ctrl(const platform::PadState& pad) noexcept {
     return map_pad_to_psp_ctrl(pad, CtrlRemapConfig{});
 }
 
+int32_t catmull_rom_sample(int32_t y0, int32_t y1, int32_t y2, int32_t y3, uint32_t frac16) noexcept {
+    const int64_t t = static_cast<int64_t>(frac16 & 0xFFFFu);
+    if (t == 0) {
+        return y1;
+    }
+    const int64_t c1 = static_cast<int64_t>(y2) - static_cast<int64_t>(y0);
+    const int64_t c2 = 2 * static_cast<int64_t>(y0) - 5 * static_cast<int64_t>(y1) +
+                       4 * static_cast<int64_t>(y2) - static_cast<int64_t>(y3);
+    const int64_t c3 = -static_cast<int64_t>(y0) + 3 * static_cast<int64_t>(y1) -
+                       3 * static_cast<int64_t>(y2) + static_cast<int64_t>(y3);
+    // Keep 8 extra guard bits through Horner evaluation to prevent truncation noise.
+    int64_t r = ((c3 << 8) * t) >> 16;
+    r = ((r + (c2 << 8)) * t) >> 16;
+    r = ((r + (c1 << 8)) * t) >> 17;  // divides by 2 * 65536
+    return static_cast<int32_t>(static_cast<int64_t>(y1) + ((r + 128) >> 8));
+}
+
+int16_t soft_clip_s16(int32_t x) noexcept {
+    constexpr int32_t kKnee = 26214;     // 80% full scale (-1.94 dBFS)
+    constexpr int32_t kHeadroom = 6553;  // 32767 - 26214
+    if (x >= -kKnee && x <= kKnee) {
+        return static_cast<int16_t>(x);
+    }
+    const bool neg = (x < 0);
+    const int64_t ax = neg ? -static_cast<int64_t>(x) : static_cast<int64_t>(x);
+    const int64_t over = ax - kKnee;
+    const int64_t compressed = (over * kHeadroom) / (over + kHeadroom);
+    const int32_t mag = static_cast<int32_t>(kKnee + compressed);
+    const int32_t signed_val = neg ? -mag : mag;
+    return static_cast<int16_t>(std::clamp<int32_t>(signed_val, -32767, 32767));
+}
+
 void PspHleKernel::reset(core::PspMemory& mem) noexcept {
     bound_imports_.fill(BoundImport{});
     bound_count_ = 0u;
@@ -242,6 +274,8 @@ void PspHleKernel::reset(core::PspMemory& mem) noexcept {
     files_.fill(OpenFile{});
     audio_channels_.fill(AudioChannel{});
     audio_mix_bus_.fill(0);
+    audio_wide_delay_.fill(0);
+    audio_wide_cursor_ = 0u;
     audio_mix_frames_ = 0u;
     audio_frames_emitted_ = 0u;
     current_thread_idx_ = 0u;
@@ -716,26 +750,46 @@ uint32_t PspHleKernel::submit_audio_channel(core::PspMemory& mem,
     const uint32_t step = static_cast<uint32_t>(
         (static_cast<uint64_t>(src_rate) << 16) / platform::kAudioSampleRate);
     uint32_t pos = ch.frac_pos;
+    const bool use_cubic = (audio_filter_mode_ != AudioFilterMode::Standard);
+
+    // Causal 4-tap lookup across [hist[0..2], buf[0..n-1]] where tap_idx = -3..n-1:
+    //   -3 -> hist[0], -2 -> hist[1], -1 -> hist[2], >=0 -> buf[tap_idx].
+    auto read_tap = [&](int32_t tap_idx, int32_t& out_l, int32_t& out_r) noexcept {
+        if (tap_idx < 0) {
+            const int32_t hi = std::clamp<int32_t>(tap_idx + 3, 0, 2);
+            out_l = ch.hist_l[hi];
+            out_r = ch.hist_r[hi];
+        } else {
+            read_sample(static_cast<uint32_t>(tap_idx), out_l, out_r);
+        }
+    };
 
     while ((pos >> 16) < n && ch.mix_cursor < kMaxAudioMixFrames) {
         const uint32_t idx = pos >> 16;
-        const int32_t frac = static_cast<int32_t>(pos & 0xFFFFu);
+        const uint32_t frac = pos & 0xFFFFu;
+        int32_t interp_l = 0;
+        int32_t interp_r = 0;
 
-        int32_t a_l = 0;
-        int32_t a_r = 0;
-        if (idx == 0u) {
-            a_l = ch.prev_l;
-            a_r = ch.prev_r;
+        if (use_cubic) {
+            int32_t y0_l = 0, y0_r = 0;
+            int32_t y1_l = 0, y1_r = 0;
+            int32_t y2_l = 0, y2_r = 0;
+            int32_t y3_l = 0, y3_r = 0;
+            const int32_t i = static_cast<int32_t>(idx);
+            read_tap(i - 3, y0_l, y0_r);
+            read_tap(i - 2, y1_l, y1_r);
+            read_tap(i - 1, y2_l, y2_r);
+            read_tap(i,     y3_l, y3_r);
+            interp_l = catmull_rom_sample(y0_l, y1_l, y2_l, y3_l, frac);
+            interp_r = catmull_rom_sample(y0_r, y1_r, y2_r, y3_r, frac);
         } else {
-            read_sample(idx - 1u, a_l, a_r);
+            int32_t a_l = 0, a_r = 0;
+            int32_t b_l = 0, b_r = 0;
+            read_tap(static_cast<int32_t>(idx) - 1, a_l, a_r);
+            read_sample(idx, b_l, b_r);
+            interp_l = a_l + (((b_l - a_l) * static_cast<int32_t>(frac)) >> 16);
+            interp_r = a_r + (((b_r - a_r) * static_cast<int32_t>(frac)) >> 16);
         }
-
-        int32_t b_l = 0;
-        int32_t b_r = 0;
-        read_sample(idx, b_l, b_r);
-
-        const int32_t interp_l = a_l + (((b_l - a_l) * frac) >> 16);
-        const int32_t interp_r = a_r + (((b_r - a_r) * frac) >> 16);
 
         const uint32_t out_i = ch.mix_cursor++;
         audio_mix_bus_[out_i * 2u + 0u] += interp_l;
@@ -743,11 +797,26 @@ uint32_t PspHleKernel::submit_audio_channel(core::PspMemory& mem,
         pos += step;
     }
 
-    int32_t last_l = 0;
-    int32_t last_r = 0;
-    read_sample(n - 1u, last_l, last_r);
-    ch.prev_l = static_cast<int16_t>(std::clamp<int32_t>(last_l, -32768, 32767));
-    ch.prev_r = static_cast<int16_t>(std::clamp<int32_t>(last_r, -32768, 32767));
+    // Update 3-sample history window with the last 3 samples of this buffer.
+    if (n >= 3u) {
+        for (uint32_t k = 0u; k < 3u; ++k) {
+            int32_t sl = 0, sr = 0;
+            read_sample(n - 3u + k, sl, sr);
+            ch.hist_l[k] = static_cast<int16_t>(std::clamp<int32_t>(sl, -32768, 32767));
+            ch.hist_r[k] = static_cast<int16_t>(std::clamp<int32_t>(sr, -32768, 32767));
+        }
+    } else {
+        for (uint32_t k = 0u; k < n; ++k) {
+            ch.hist_l[0] = ch.hist_l[1];
+            ch.hist_l[1] = ch.hist_l[2];
+            ch.hist_r[0] = ch.hist_r[1];
+            ch.hist_r[1] = ch.hist_r[2];
+            int32_t sl = 0, sr = 0;
+            read_sample(k, sl, sr);
+            ch.hist_l[2] = static_cast<int16_t>(std::clamp<int32_t>(sl, -32768, 32767));
+            ch.hist_r[2] = static_cast<int16_t>(std::clamp<int32_t>(sr, -32768, 32767));
+        }
+    }
     const uint32_t end_fp = n << 16;
     ch.frac_pos = (pos >= end_fp) ? (pos - end_fp) : 0u;
 
@@ -779,8 +848,27 @@ void PspHleKernel::flush_audio_frame() noexcept {
     // single-frame non-continuous submissions (e.g. 768 samples/VBlank) flush cleanly in full.
     const uint32_t count = (avail >= kAudioPaceThreshold) ? kAudioFrameSlice : avail;
 
-    for (uint32_t i = 0u; i < count * 2u; ++i) {
-        audio_out_pcm_[i] = static_cast<int16_t>(std::clamp<int32_t>(audio_mix_bus_[i], -32768, 32767));
+    const bool wide_mode = (audio_filter_mode_ == AudioFilterMode::CubicWide);
+    for (uint32_t i = 0u; i < count; ++i) {
+        int32_t l = audio_mix_bus_[i * 2u + 0u];
+        int32_t r = audio_mix_bus_[i * 2u + 1u];
+        if (wide_mode) {
+            // M/S stereo widening (1.3125x side gain) + subtle 12 ms cross-channel early reflection (-18 dB).
+            const int32_t mid = (l + r) >> 1;
+            const int32_t side = (l - r) >> 1;
+            const int32_t wide_side = (side * 21) >> 4;
+            const int32_t ref_l = audio_wide_delay_[audio_wide_cursor_ * 2u + 0u];
+            const int32_t ref_r = audio_wide_delay_[audio_wide_cursor_ * 2u + 1u];
+            const int32_t out_l = mid + wide_side + (ref_r >> 3);
+            const int32_t out_r = mid - wide_side + (ref_l >> 3);
+            audio_wide_delay_[audio_wide_cursor_ * 2u + 0u] = soft_clip_s16(l);
+            audio_wide_delay_[audio_wide_cursor_ * 2u + 1u] = soft_clip_s16(r);
+            audio_wide_cursor_ = (audio_wide_cursor_ + 1u) % static_cast<uint32_t>(kAudioWideDelayFrames);
+            l = out_l;
+            r = out_r;
+        }
+        audio_out_pcm_[i * 2u + 0u] = soft_clip_s16(l);
+        audio_out_pcm_[i * 2u + 1u] = soft_clip_s16(r);
     }
     (void)platform::push_audio_frames(audio_out_pcm_.data(), count);
     audio_frames_emitted_ += count;

@@ -20,7 +20,7 @@ struct GameConfig {
     uint8_t right_stick_mode = 0u;  // 0=Off, 1=DPad Camera, 2=Face Camera, 3=Swap Left
     uint8_t rumble_strength = 60u;  // 0..100
     uint8_t cpu_clock_mode = 0u;    // 0=100%, 1=150%, 2=200%
-    uint8_t audio_filter = 0u;      // 0=Standard, 1=Cubic, 2=Cubic+Wide
+    uint8_t audio_filter = 1u;      // 0=Standard, 1=Cubic, 2=Cubic+Wide
     uint8_t cheats_enabled = 0u;    // 0=Off, 1=On
     uint8_t reserved[9]{};
 

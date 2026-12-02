@@ -4,7 +4,7 @@
 
 It targets two platforms from a single core codebase:
 1. **PlayStation 5 (Firmware 13.60 jailbreak)** — standalone home-screen title (`PPSA99201`), deployable via FTP to `/data/homebrew/PPSA99201/` (`kstuff-ng` / `etaHEN` / `ShadowMountPlus`) and packageable as `.ffpfsc`.
-2. **macOS / Linux Host** — fast local unit testing (`40/40` tests), retail game headless benchmarking, and visual frame-dump verification.
+2. **macOS / Linux Host** — fast local unit testing (`42/42` tests), retail game headless benchmarking, and visual frame-dump verification.
 
 ---
 
@@ -50,10 +50,10 @@ Pick up directly from here to eliminate the remaining Mission 1 choppiness and e
    - Atomic `/download0` storage (`write_file_atomic` via temp + `sceKernelFsync` + `sceKernelRename`), host-backed `ms0:/` file & directory I/O with path-traversal protection, full `sceUtilitySavedata` lifecycle (`LOAD`, `SAVE`, `AUTOLOAD`, `AUTOSAVE`, `LIST*`, `FILES`, `SIZES`, `DELETE`), versioned CRC32-validated per-game configs (`config/<DISC_ID>.cfg`), and launcher **L1 Export / R1 Import** backup to `/mnt/usb0/P5PSP_BACKUP/` (or memstick fallback).
 3. **Done (`M3`) — DualSense Pro Controls, Haptics, Lightbar & Touchpad Quick Pause Overlay**
    - Right-stick camera remapping (`Off`, `D-Pad Camera`, `Face Camera`, `Swap Sticks`) + left-stick deadzone rescaling, audio-driven DualSense rumble (`scePadSetVibration`) & state lightbar (`scePadSetLightBar`: Blue launcher, Emerald in-game with SFX hit pulses, Purple pause overlay), and in-game **Touchpad** quick pause overlay (`L2 + Options` sends PSP `Select`).
-4. **Next (`M4`) — Instant Save States, 256 MiB Live Rewind Ring & CWCheat / 60 FPS Patch Engine**
-   - Deterministic serialized save states (5 slots) + live circular rewind buffer in PS5 DMEM, CWCheat/60 FPS patch parser, and guest clock scaling / fast-forward.
-5. **P2 (`M5`–`M7`) — PS5 RDNA2 GPU Probe & Backend, Cover-Art Launcher & Media Compatibility**
-   - Probe `libSceGLSlimVSH.so` / `libSceAgc.so` for hardware `1080p`/`4K` GE, `ICON0.PNG`/`PIC1.PNG` cover-art launcher + cubic audio SRC, and `sceMp3`/`sceMpeg` FMV support + `--compat-report`.
+4. **Done (`M6`) — PS5-Native Cover-Art Launcher & Audio Polish**
+   - Clean-room zero-heap PNG decoder ([src/core/loader/png_decoder.{hpp,cpp}](src/core/loader/png_decoder.cpp)) extracting `ICON0.PNG` (`144×80`) and `PIC1.PNG` (`480×272`) from ISOs and PBPs; 16-strip parallel bilinear `1920×1080` `PIC1.PNG` backdrops with translucent glass cards, `2×` cover showcase, and `[SAVE]`/`[CFG]`/`[PIC1]` badges; **4-tap Catmull-Rom cubic SRC** (`44.1 → 48 kHz`), C1-smooth fixed-point **soft-clip limiter**, and optional **Cubic + Wide** M/S stereo widening selectable live in the Touchpad Pro Menu.
+5. **Next (`M4` / `M5` / `M7`) — Save States + Rewind + CWCheat (`M4`), PS5 RDNA2 GPU Probe & Backend (`M5`), Retail Media & Compat Harness (`M7`)**
+   - Instant save states & 256 MiB live rewind ring, CWCheat / 60 FPS patch engine, isolated FW 13.60 `libSceGLSlimVSH`/`libSceAgc` GPU probe for native `1080p`/`4K`, and `sceMp3`/`sceMpeg` FMV + `--compat-report`.
 
 ---
 
@@ -67,7 +67,7 @@ cmake --build build
 ./build/p5psp_tests
 ctest --test-dir build --output-on-failure
 ```
-Current suite: **40/40 tests passing** (`p5psp_unit_tests` + `p5psp_ps5_param_validation`).
+Current suite: **42/42 tests passing** (`p5psp_unit_tests` + `p5psp_ps5_param_validation`).
 
 ### 2. PS5 Cross-Build & Packaging (requires OrbStack Ubuntu VM + `.deps/ps5-payload-sdk`)
 ```bash
@@ -121,7 +121,7 @@ See [docs/PS5_NETWORK_SETUP.md](docs/PS5_NETWORK_SETUP.md) for the full PS5 FW 1
 ### In-Game Controls
 - **DualSense → PSP:** Standard mapping (D-Pad, Left Stick with deadzone rescaling, Cross/Circle/Square/Triangle, L1/L2 → L, R1/R2 → R, Options → Start, **`L2 + Options` → Select**).
 - **Right Stick:** Configurable per-game in the Touchpad menu (`Off`, `D-Pad Camera`, `Face Camera`, `Swap Sticks`).
-- **Touchpad:** Open **PSP Pro Quick Pause Overlay** (live-change Resolution, Zoom, Right-Stick Camera, DualSense Rumble %, Export Saves & Configs, or Return to Launcher).
+- **Touchpad:** Open **PSP Pro Quick Pause Overlay** (live-change Resolution, Zoom, Right-Stick Camera, DualSense Rumble %, Audio Filter `Standard / Cubic SRC / Cubic + Wide`, Export Saves & Configs, or Return to Launcher).
 - **R3:** Toggle `4X Fullscreen (1920×1080)` ↔ `3X Centered + Performance HUD` (auto-saved per game).
 - **L3:** Cycle render mode (`HD 1.5X 720×408` → `HD 2X 960×544` → `1X PARALLEL 480×272`, auto-saved per game).
 - **L3 + R3** or **L1 + R1 + Options:** Instant return to P5PSP launcher menu.

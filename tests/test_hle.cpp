@@ -2038,3 +2038,95 @@ P5_TEST(sas_peak_amplitude_tracks_active_voices_and_silence) {
     sas.render(mem, kOutAddr, false);
     P5_EXPECT_EQ(sas.last_peak_amplitude(), 0u);
 }
+
+P5_TEST(audio_cubic_src_soft_clip_limiter_and_stereo_wide) {
+    using namespace p5psp::hle;
+
+    // 1. Catmull-Rom 4-tap cubic interpolation: exact on constant, linear ramp, and closer than linear on curve.
+    P5_EXPECT_EQ(catmull_rom_sample(5000, 5000, 5000, 5000, 32768u), 5000);
+    P5_EXPECT_EQ(catmull_rom_sample(-1000, 0, 1000, 2000, 32768u), 500);
+    P5_EXPECT_EQ(catmull_rom_sample(100, 200, 300, 400, 0u), 200);
+    // For a parabola y(x) = 10000 - 1000*(x-0.5)^2 at x=-1,0,1,2 -> (7750, 9750, 9750, 7750):
+    // Linear midpoint is 9750, true peak at x=0.5 is 10000; Catmull-Rom recovers exact 10000!
+    const int32_t peak_mid = catmull_rom_sample(7750, 9750, 9750, 7750, 32768u);
+    P5_EXPECT_EQ(peak_mid, 10000);
+
+    // 2. Soft-clip limiter: exact identity inside linear knee, strictly monotonic & bounded above knee.
+    P5_EXPECT_EQ(soft_clip_s16(0), 0);
+    P5_EXPECT_EQ(soft_clip_s16(26214), 26214);
+    P5_EXPECT_EQ(soft_clip_s16(-26214), -26214);
+    const int16_t lim_1x = soft_clip_s16(32767);
+    const int16_t lim_2x = soft_clip_s16(65536);
+    const int16_t lim_huge = soft_clip_s16(1000000);
+    P5_EXPECT_TRUE(lim_1x > 26214 && lim_1x < lim_2x);
+    P5_EXPECT_TRUE(lim_2x < lim_huge && lim_huge <= 32767);
+    P5_EXPECT_EQ(soft_clip_s16(-65536), static_cast<int16_t>(-lim_2x));
+
+    // 3. End-to-end stereo widening vs standard cubic via sceAudioChReserve + sceAudioOutputBlocking.
+    auto run_stereo_submit = [](AudioFilterMode mode, int16_t sample_l, int16_t sample_r, int16_t& out_l, int16_t& out_r) {
+        PspMemory mem;
+        AllegrexCpu cpu(mem);
+        auto hle = std::make_unique<PspHleKernel>();
+        hle->set_audio_filter_mode(mode);
+
+        constexpr uint32_t kNidBase = 0x08810000u;
+        constexpr uint32_t kStubBase = 0x08811000u;
+        mem.write32(kNidBase + 0u, 0x5EC81C55u);  // sceAudioChReserve
+        mem.write32(kNidBase + 4u, 0x136CAF51u);  // sceAudioOutputBlocking
+
+        p5psp::core::LoadedElfInfo elf{};
+        elf.status = ElfLoadStatus::Ok;
+        elf.entry_pc = 0x08804000u;
+        elf.gp_value = 0x08808000u;
+        elf.load_base = 0x08804000u;
+        elf.image_end = 0x08820000u;
+        elf.library_count = 1u;
+        std::snprintf(elf.libraries[0].name, sizeof(elf.libraries[0].name), "sceAudio");
+        elf.libraries[0].nid_table_addr = kNidBase;
+        elf.libraries[0].func_table_addr = kStubBase;
+        elf.libraries[0].func_count = 2u;
+
+        P5_EXPECT_TRUE(hle->start_program(mem, cpu, elf));
+        const uint32_t sc_res = (mem.read32(kStubBase + 4u) >> 6) & 0xFFFFFu;
+        const uint32_t sc_out = (mem.read32(kStubBase + 12u) >> 6) & 0xFFFFFu;
+
+        constexpr uint32_t kPcm = 0x08920000u;
+        for (uint32_t i = 0u; i < 64u; ++i) {
+            mem.write16(kPcm + i * 4u + 0u, static_cast<uint16_t>(sample_l));
+            mem.write16(kPcm + i * 4u + 2u, static_cast<uint16_t>(sample_r));
+        }
+
+        auto& st = cpu.state();
+        st.set_reg(4u, 0xFFFFFFFFu);  // auto ch
+        st.set_reg(5u, 64u);
+        st.set_reg(6u, 0x00u);        // stereo
+        PspHleKernel::syscall_trampoline(st, mem, sc_res, hle.get());
+        const uint32_t ch = st.reg(2u);
+
+        p5psp::platform::clear_audio_queue();
+        st.set_reg(4u, ch);
+        st.set_reg(5u, 0x8000u);
+        st.set_reg(6u, kPcm);
+        PspHleKernel::syscall_trampoline(st, mem, sc_out, hle.get());
+        // Flush via a single 1-cycle frame tick
+        mem.write32(0x08804000u, 0x00000000u);
+        (void)hle->run_frame(mem, cpu, 1u);
+
+        std::array<int16_t, 256u> out{};
+        const size_t got = p5psp::platform::pop_audio_frames(out.data(), 128u);
+        P5_EXPECT_TRUE(got >= 40u);
+        out_l = out[30u * 2u + 0u];
+        out_r = out[30u * 2u + 1u];
+        hle->reset(mem);
+    };
+
+    int16_t cubic_l = 0, cubic_r = 0;
+    int16_t wide_l = 0, wide_r = 0;
+    run_stereo_submit(AudioFilterMode::Cubic, 12000, -12000, cubic_l, cubic_r);
+    run_stereo_submit(AudioFilterMode::CubicWide, 12000, -12000, wide_l, wide_r);
+    P5_EXPECT_EQ(cubic_l, 12000);
+    P5_EXPECT_EQ(cubic_r, -12000);
+    // CubicWide increases side width by ~1.3125x (15750 vs 12000) while preserving polarity.
+    P5_EXPECT_TRUE(wide_l > cubic_l + 3000);
+    P5_EXPECT_TRUE(wide_r < cubic_r - 3000);
+}

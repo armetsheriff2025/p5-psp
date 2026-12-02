@@ -16,6 +16,7 @@ add_library(p5psp_core STATIC
     src/core/cpu/vfpu.cpp
     src/core/crypto/kirk_engine.cpp
     src/core/loader/deflate.cpp
+    src/core/loader/png_decoder.cpp
     src/core/loader/prx_decryptor.cpp
     src/core/loader/pbp_loader.cpp
     src/core/loader/elf_loader.cpp

@@ -100,6 +100,19 @@ struct CtrlRemapConfig {
                                                 const CtrlRemapConfig& cfg) noexcept;
 [[nodiscard]] CtrlSnapshot map_pad_to_psp_ctrl(const platform::PadState& pad) noexcept;
 
+/// Audio resampling & output post-processing mode.
+enum class AudioFilterMode : uint8_t {
+    Standard = 0u,   // 2-tap linear SRC + smooth soft-clip limiter
+    Cubic = 1u,      // 4-tap Catmull-Rom cubic SRC + smooth soft-clip limiter
+    CubicWide = 2u,  // 4-tap Catmull-Rom cubic SRC + M/S stereo widening & early reflection + soft-clip limiter
+};
+
+/// 4-tap Catmull-Rom cubic interpolation at 16-bit fractional offset frac16 in [0..65535].
+[[nodiscard]] int32_t catmull_rom_sample(int32_t y0, int32_t y1, int32_t y2, int32_t y3, uint32_t frac16) noexcept;
+
+/// Smooth C1-continuous fixed-point soft-clip limiter (linear up to +/-26214, asymptotic to +/-32767).
+[[nodiscard]] int16_t soft_clip_s16(int32_t x) noexcept;
+
 using HleLogFn = void (*)(const char* line, void* user_data) noexcept;
 
 /// Clean-room PSP HLE OS kernel (SysMem, ThreadMan, LoadExec, Display, Ctrl, IoFileMgr, GE, Audio, Rtc, Utils).
@@ -125,6 +138,8 @@ public:
     void set_log_callback(HleLogFn fn, void* user_data = nullptr) noexcept;
     void set_disc_image(core::IsoImage* iso) noexcept { disc_iso_ = iso; }
     void set_ctrl_input(const CtrlSnapshot& ctrl) noexcept { ctrl_ = ctrl; }
+    void set_audio_filter_mode(AudioFilterMode mode) noexcept { audio_filter_mode_ = mode; }
+    [[nodiscard]] AudioFilterMode audio_filter_mode() const noexcept { return audio_filter_mode_; }
 
     /// Attach guest executable metadata, bind all imported NIDs to syscall trampolines, and spawn main thread.
     bool start_program(core::PspMemory& mem,
@@ -218,8 +233,8 @@ private:
         int32_t vol_right = 0x8000;
         uint32_t sample_rate = 44100u;
         uint32_t frac_pos = 0u;
-        int16_t prev_l = 0;
-        int16_t prev_r = 0;
+        int16_t hist_l[3]{};
+        int16_t hist_r[3]{};
         uint32_t mix_cursor = 0u;
     };
 
@@ -290,9 +305,13 @@ private:
 
     std::array<SyncObject, kMaxSyncObjects> syncs_{};
     std::array<OpenFile, kMaxOpenFiles> files_{};
+    static constexpr size_t kAudioWideDelayFrames = 576u;  // 12 ms @ 48 kHz early reflection ring
     std::array<AudioChannel, kMaxAudioChannels> audio_channels_{};
     std::array<int32_t, kMaxAudioMixFrames * 2u> audio_mix_bus_{};
     std::array<int16_t, kMaxAudioMixFrames * 2u> audio_out_pcm_{};
+    std::array<int16_t, kAudioWideDelayFrames * 2u> audio_wide_delay_{};
+    uint32_t audio_wide_cursor_ = 0u;
+    AudioFilterMode audio_filter_mode_ = AudioFilterMode::Cubic;
     uint32_t audio_mix_frames_ = 0u;
     uint64_t audio_frames_emitted_ = 0u;
     uint32_t prng_state_[4]{0x12345678u, 0x9ABCDEF0u, 0x13579BDFu, 0x2468ACE0u};

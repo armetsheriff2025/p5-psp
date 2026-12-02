@@ -15,6 +15,7 @@
 #include "core/loader/elf_loader.hpp"
 #include "core/loader/iso_loader.hpp"
 #include "core/loader/pbp_loader.hpp"
+#include "core/loader/png_decoder.hpp"
 #include "core/memory/psp_memory.hpp"
 #include "platform/pal.hpp"
 
@@ -100,6 +101,40 @@ p5psp::hle::PspHleKernel g_hle{};
 p5psp::core::DiscCache g_disc_cache{};
 p5psp::platform::GuestMemoryBlock g_hd_mem{};
 p5psp::gpu::PspGe::HdRenderContext* g_hd_ctx = nullptr;
+
+struct LauncherArtCache {
+    static constexpr std::size_t kMaxGames = 16u;
+    static constexpr std::uint32_t kIconMaxW = 144u;
+    static constexpr std::uint32_t kIconMaxH = 80u;
+    static constexpr std::uint32_t kPicMaxW = 480u;
+    static constexpr std::uint32_t kPicMaxH = 272u;
+    static constexpr std::size_t kPngFileCap = 512u * 1024u;
+    static constexpr std::size_t kScratchCap = 1536u * 1024u;
+
+    struct GameMeta {
+        char disc_id[32]{};
+        char clean_title[64]{};
+        bool has_icon = false;
+        bool has_save = false;
+        bool has_cfg = false;
+        std::uint32_t icon_w = 0u;
+        std::uint32_t icon_h = 0u;
+        std::uint32_t icon_rgba[kIconMaxW * kIconMaxH]{};
+    };
+
+    GameMeta meta[kMaxGames]{};
+    int pic1_game_idx = -1;
+    bool has_pic1 = false;
+    std::uint32_t pic1_w = 0u;
+    std::uint32_t pic1_h = 0u;
+    std::uint32_t pic1_rgba[kPicMaxW * kPicMaxH]{};
+    std::uint32_t temp_decode_rgba[kPicMaxW * kPicMaxH]{};
+    std::uint8_t png_file_buf[kPngFileCap]{};
+    std::uint8_t decode_scratch[kScratchCap]{};
+};
+
+p5psp::platform::GuestMemoryBlock g_art_mem{};
+LauncherArtCache* g_art_cache = nullptr;
 std::array<std::uint32_t, kFrameWidth> g_x_blk{};
 std::array<std::uint32_t, kFrameWidth> g_x_xor{};
 std::array<std::uint32_t, p5psp::gpu::PspGe::kScreenWidth> g_row_rgba{};
@@ -795,6 +830,22 @@ const char* right_stick_mode_label(std::uint8_t mode) noexcept {
     }
 }
 
+const char* audio_filter_label(std::uint8_t mode) noexcept {
+    switch (mode) {
+        case 0u: return "STANDARD";
+        case 2u: return "CUBIC + WIDE";
+        default: return "CUBIC SRC";
+    }
+}
+
+void apply_audio_filter(p5psp::hle::PspHleKernel& hle, std::uint8_t mode) noexcept {
+    switch (mode) {
+        case 0u: hle.set_audio_filter_mode(p5psp::hle::AudioFilterMode::Standard); break;
+        case 2u: hle.set_audio_filter_mode(p5psp::hle::AudioFilterMode::CubicWide); break;
+        default: hle.set_audio_filter_mode(p5psp::hle::AudioFilterMode::Cubic); break;
+    }
+}
+
 std::uint8_t step_rumble_preset(std::uint8_t current, int delta) noexcept {
     constexpr std::uint8_t kPresets[4] = {0u, 30u, 60u, 100u};
     int idx = 2;
@@ -1242,9 +1293,9 @@ void draw_pause_overlay_card(std::uint32_t* ps5_fb,
                              const p5psp::core::GameConfig& game_cfg,
                              const char* overlay_msg) noexcept {
     constexpr unsigned kCardX = 340u;
-    constexpr unsigned kCardY = 140u;
+    constexpr unsigned kCardY = 110u;
     constexpr unsigned kCardW = 1240u;
-    constexpr unsigned kCardH = 800u;
+    constexpr unsigned kCardH = 860u;
 
     const std::uint32_t border = rgba(155, 92, 255);
     const std::uint32_t card_bg = rgba(15, 22, 42);
@@ -1256,17 +1307,17 @@ void draw_pause_overlay_card(std::uint32_t* ps5_fb,
 
     fill_rect(ps5_fb, kCardX - 4u, kCardY - 4u, kCardW + 8u, kCardH + 8u, border);
     fill_rect(ps5_fb, kCardX, kCardY, kCardW, kCardH, card_bg);
-    fill_rect(ps5_fb, kCardX + 36u, kCardY + 112u, kCardW - 72u, 4u, border);
+    fill_rect(ps5_fb, kCardX + 36u, kCardY + 108u, kCardW - 72u, 4u, border);
 
     char hdr[96];
     std::snprintf(hdr, sizeof(hdr), "PSP PRO MENU // %s", title);
-    draw_text(ps5_fb, kCardX + 36u, kCardY + 32u, hdr, 4u, white);
+    draw_text(ps5_fb, kCardX + 36u, kCardY + 28u, hdr, 4u, white);
 
     char sub[96];
     std::snprintf(sub, sizeof(sub), "DISC:%s   CFG AUTO-SAVED TO /DOWNLOAD0", disc_id);
-    draw_text(ps5_fb, kCardX + 36u, kCardY + 76u, sub, 3u, dim);
+    draw_text(ps5_fb, kCardX + 36u, kCardY + 72u, sub, 3u, dim);
 
-    char rows[7][96]{};
+    char rows[8][96]{};
     std::snprintf(rows[0], sizeof(rows[0]), "RESUME GAME");
     std::snprintf(rows[1], sizeof(rows[1]), "RESOLUTION: < %s >", render_mode_menu_label(render_mode));
     std::snprintf(rows[2],
@@ -1281,25 +1332,29 @@ void draw_pause_overlay_card(std::uint32_t* ps5_fb,
                   sizeof(rows[4]),
                   "DUALSENSE RUMBLE: < %u%% >",
                   static_cast<unsigned>(game_cfg.rumble_strength));
-    std::snprintf(rows[5], sizeof(rows[5]), "EXPORT SAVES & CONFIGS");
-    std::snprintf(rows[6], sizeof(rows[6]), "RETURN TO LAUNCHER");
+    std::snprintf(rows[5],
+                  sizeof(rows[5]),
+                  "AUDIO FILTER: < %s >",
+                  audio_filter_label(game_cfg.audio_filter));
+    std::snprintf(rows[6], sizeof(rows[6]), "EXPORT SAVES & CONFIGS");
+    std::snprintf(rows[7], sizeof(rows[7]), "RETURN TO LAUNCHER");
 
-    for (std::size_t i = 0u; i < 7u; ++i) {
-        const unsigned ry = kCardY + 144u + static_cast<unsigned>(i) * 74u;
+    for (std::size_t i = 0u; i < 8u; ++i) {
+        const unsigned ry = kCardY + 138u + static_cast<unsigned>(i) * 72u;
         const bool is_sel = (i == selected);
         if (is_sel) {
-            fill_rect(ps5_fb, kCardX + 32u, ry - 10u, kCardW - 64u, 52u, row_hi);
+            fill_rect(ps5_fb, kCardX + 32u, ry - 10u, kCardW - 64u, 50u, row_hi);
         }
         char line[104];
         std::snprintf(line, sizeof(line), "%s %s", is_sel ? ">" : " ", rows[i]);
         draw_text(ps5_fb, kCardX + 48u, ry, line, 4u, is_sel ? accent : dim);
     }
 
-    fill_rect(ps5_fb, kCardX + 36u, kCardY + kCardH - 118u, kCardW - 72u, 3u, border);
-    draw_text(ps5_fb, kCardX + 36u, kCardY + kCardH - 96u, overlay_msg, 3u, warn_col);
+    fill_rect(ps5_fb, kCardX + 36u, kCardY + kCardH - 114u, kCardW - 72u, 3u, border);
+    draw_text(ps5_fb, kCardX + 36u, kCardY + kCardH - 92u, overlay_msg, 3u, warn_col);
     draw_text(ps5_fb,
               kCardX + 36u,
-              kCardY + kCardH - 52u,
+              kCardY + kCardH - 48u,
               "UP/DOWN: SELECT   LEFT/RIGHT/X: CHANGE   O/TOUCHPAD: RESUME",
               3u,
               white);
@@ -1367,10 +1422,10 @@ bool run_ingame_pause_overlay(int video,
         bool config_changed = false;
 
         if ((pressed & p5psp::platform::kPadUp) != 0u) {
-            selected = (selected == 0u) ? 6u : (selected - 1u);
+            selected = (selected == 0u) ? 7u : (selected - 1u);
             redraw = true;
         } else if ((pressed & p5psp::platform::kPadDown) != 0u) {
-            selected = (selected + 1u) % 7u;
+            selected = (selected + 1u) % 8u;
             redraw = true;
         }
 
@@ -1432,6 +1487,16 @@ bool run_ingame_pause_overlay(int video,
                     redraw = true;
                     break;
                 case 5u:
+                    game_cfg.audio_filter = static_cast<std::uint8_t>((game_cfg.audio_filter + dir + 3) % 3);
+                    apply_audio_filter(g_hle, game_cfg.audio_filter);
+                    std::snprintf(overlay_msg,
+                                  sizeof(overlay_msg),
+                                  "AUDIO FILTER -> %s",
+                                  audio_filter_label(game_cfg.audio_filter));
+                    config_changed = true;
+                    redraw = true;
+                    break;
+                case 6u:
                     if (act_cross) {
                         char dst[128]{};
                         const std::size_t n = p5psp::core::export_persistent_backup(nullptr, dst, sizeof(dst));
@@ -1440,7 +1505,7 @@ bool run_ingame_pause_overlay(int video,
                         redraw = true;
                     }
                     break;
-                case 6u:
+                case 7u:
                     if (act_cross) {
                         exit_to_launcher = true;
                         goto overlay_done;
@@ -1504,6 +1569,7 @@ void run_live_hle_loop(int video,
     p5psp::platform::set_pad_vibration(0u, 0u);
     p5psp::platform::set_pad_lightbar(32u, 210u, 120u);
     apply_render_mode(g_hle.ge_mut(), render_mode);
+    apply_audio_filter(g_hle, game_cfg.audio_filter);
     char toast[160];
     std::snprintf(toast, sizeof(toast), "P5PSP: %s (Touchpad: Menu, R3: Zoom, L3: Res, L2+Opt: Select)", title);
     notify(toast);
@@ -2072,87 +2138,550 @@ bool launch_selected_game(int video,
     return true;
 }
 
-void draw_static_chrome(std::uint32_t* pixels) noexcept {
-    const std::uint32_t bg = rgba(11, 18, 34);
-    const std::uint32_t accent = rgba(58, 168, 255);
-    const std::uint32_t white = rgba(242, 247, 255);
-
-    fill_rect(pixels, 0, 0, kFrameWidth, kFrameHeight, bg);
-    fill_rect(pixels, 80, 60, 1760, 6, accent);
-    draw_text(pixels, 80, 88, "P5PSP CLEAN-ROOM EMULATOR", 8, white);
-    draw_text(pixels, 80, 165, "PPSA99201  FW 13.60  PHASE 4: HLE + GE + LIVE AUDIO", 4, accent);
+[[nodiscard]] inline std::uint32_t blend_pixel_alpha(std::uint32_t dst, std::uint32_t src, std::uint32_t a) noexcept {
+    if (a == 0u) return dst;
+    if (a >= 255u) return src | 0xFF000000u;
+    const std::uint32_t ia = 255u - a;
+    const std::uint32_t r = (((src & 0xFFu) * a) + ((dst & 0xFFu) * ia) + 127u) / 255u;
+    const std::uint32_t g = ((((src >> 8) & 0xFFu) * a) + (((dst >> 8) & 0xFFu) * ia) + 127u) / 255u;
+    const std::uint32_t b = ((((src >> 16) & 0xFFu) * a) + (((dst >> 16) & 0xFFu) * ia) + 127u) / 255u;
+    return 0xFF000000u | (b << 16) | (g << 8) | r;
 }
 
-void draw_dynamic_dashboard(std::uint32_t* pixels,
-                            const SelfTestReport& report,
-                            const p5psp::platform::PadState& pad,
-                            const p5psp::platform::GameEntry* games,
-                            std::size_t game_count,
-                            std::size_t selected,
-                            bool fullscreen_4x,
-                            RenderMode render_mode,
-                            const char* action_line,
-                            std::uint64_t frame_counter) noexcept {
-    const std::uint32_t card = rgba(21, 34, 61);
-    const std::uint32_t card_hi = rgba(34, 59, 102);
-    const std::uint32_t accent = rgba(58, 168, 255);
-    const std::uint32_t white = rgba(242, 247, 255);
-    const std::uint32_t dim = rgba(154, 174, 204);
-    const std::uint32_t pass_col = rgba(66, 224, 140);
-    const std::uint32_t fail_col = rgba(245, 78, 94);
-
-    fill_rect(pixels, 80, 225, 1760, 775, card);
-
-    char diag1[128];
-    std::snprintf(diag1,
-                  sizeof(diag1),
-                  "SELF-TEST: DMEM=%s MIR=%s CPU=%s VFPU=%s LDR=%s GE=%s %s",
-                  report.memory_ready ? "OK" : "NO",
-                  report.mirror_ok ? "OK" : "NO",
-                  report.cpu_ok ? "OK" : "NO",
-                  report.fpu_vfpu_ok ? "OK" : "NO",
-                  report.loader_ok ? "OK" : "NO",
-                  report.hle_ge_ok ? "OK" : "NO",
-                  report.passed() ? "[PASS]" : "[FAIL]");
-    draw_text(pixels, 115, 250, diag1, 4, report.passed() ? pass_col : fail_col);
-
-    char pad_line[160];
-    std::snprintf(pad_line,
-                  sizeof(pad_line),
-                  "PAD:%s  AUD:%s  BTN=0X%06X  ZOOM:%s  RES:%s",
-                  pad.connected ? "OK " : "WAIT",
-                  p5psp::platform::is_audio_ready() ? "48KHZ" : "OFF  ",
-                  pad.buttons,
-                  fullscreen_4x ? "4X" : "3X",
-                  render_mode_hud_short(render_mode));
-    draw_text(pixels, 115, 315, pad_line, 4, pad.connected ? pass_col : accent);
-
-    draw_text(pixels, 115, 390, "PSP HOMEBREW & DISC LIBRARY (/APP0/MEMSTICK + USB0):", 4, white);
-
-    const std::size_t visible = game_count < 6u ? game_count : 6u;
-    for (std::size_t i = 0u; i < visible; ++i) {
-        const unsigned y = 445u + static_cast<unsigned>(i) * 56u;
-        const bool is_sel = (i == selected);
-        if (is_sel) {
-            fill_rect(pixels, 115, y - 8u, 1690, 44, card_hi);
+void blend_rect(std::uint32_t* pixels,
+                unsigned x,
+                unsigned y,
+                unsigned w,
+                unsigned h,
+                std::uint32_t color,
+                std::uint8_t alpha) noexcept {
+    if (x >= kFrameWidth || y >= kFrameHeight) {
+        return;
+    }
+    const unsigned right = w > kFrameWidth - x ? kFrameWidth : x + w;
+    const unsigned bottom = h > kFrameHeight - y ? kFrameHeight : y + h;
+    auto* bytes = reinterpret_cast<std::uint8_t*>(pixels);
+    for (unsigned row = y; row < bottom; ++row) {
+        const std::uint32_t yb = y_tile_blk(row);
+        const std::uint32_t yx = y_tile_xor(row);
+        for (unsigned col = x; col < right; ++col) {
+            const std::size_t off = static_cast<std::size_t>(yb + g_x_blk[col] + (yx ^ g_x_xor[col]));
+            auto* px = reinterpret_cast<std::uint32_t*>(bytes + off);
+            *px = blend_pixel_alpha(*px, color, alpha);
         }
-        char row[110];
-        std::snprintf(row, sizeof(row), "%s %s", is_sel ? ">" : " ", games[i].title);
-        draw_text(pixels, 130, y, row, 4, is_sel ? pass_col : dim);
+    }
+}
+
+void blit_rgba_scaled(std::uint32_t* pixels,
+                      unsigned dst_x,
+                      unsigned dst_y,
+                      unsigned dst_w,
+                      unsigned dst_h,
+                      const std::uint32_t* src,
+                      std::uint32_t src_w,
+                      std::uint32_t src_h) noexcept {
+    if (!src || src_w == 0u || src_h == 0u || dst_w == 0u || dst_h == 0u) {
+        return;
+    }
+    auto* bytes = reinterpret_cast<std::uint8_t*>(pixels);
+    for (unsigned dy = 0u; dy < dst_h; ++dy) {
+        const unsigned py = dst_y + dy;
+        if (py >= kFrameHeight) break;
+        const std::uint32_t sy = (dy * src_h) / dst_h;
+        const std::uint32_t* srow = src + static_cast<std::size_t>(sy) * src_w;
+        const std::uint32_t yb = y_tile_blk(py);
+        const std::uint32_t yx = y_tile_xor(py);
+        for (unsigned dx = 0u; dx < dst_w; ++dx) {
+            const unsigned px = dst_x + dx;
+            if (px >= kFrameWidth) break;
+            const std::uint32_t sx = (dx * src_w) / dst_w;
+            const std::uint32_t spx = srow[sx];
+            const std::uint32_t a = spx >> 24;
+            if (a == 0u) continue;
+            const std::size_t off = static_cast<std::size_t>(yb + g_x_blk[px] + (yx ^ g_x_xor[px]));
+            auto* dp = reinterpret_cast<std::uint32_t*>(bytes + off);
+            *dp = (a == 255u) ? spx : blend_pixel_alpha(*dp, spx, a);
+        }
+    }
+}
+
+struct BackdropJob {
+    std::uint8_t* ps5_bytes = nullptr;
+    const std::uint32_t* pic1 = nullptr;
+    std::uint32_t pic_w = 0u;
+    std::uint32_t pic_h = 0u;
+};
+
+[[nodiscard]] inline std::uint32_t tint_backdrop_pixel(std::uint32_t c) noexcept {
+    // 40% image + 60% deep midnight navy (8, 14, 28) for legible PS5 dashboard contrast.
+    const std::uint32_t r = ((c & 0xFFu) * 102u + 8u * 154u) >> 8;
+    const std::uint32_t g = (((c >> 8) & 0xFFu) * 102u + 14u * 154u) >> 8;
+    const std::uint32_t b = (((c >> 16) & 0xFFu) * 102u + 28u * 154u) >> 8;
+    return 0xFF000000u | (b << 16) | (g << 8) | r;
+}
+
+void draw_backdrop_strip_worker(std::uint32_t strip, void* ctx_ptr) noexcept {
+    const auto* job = static_cast<const BackdropJob*>(ctx_ptr);
+    std::uint8_t* const bytes = job->ps5_bytes;
+    const unsigned y0 = (strip * kFrameHeight) / 16u;
+    const unsigned y1 = ((strip + 1u) * kFrameHeight) / 16u;
+
+    if (!job->pic1 || job->pic_w == 0u || job->pic_h == 0u) {
+        // Fallback: sleek midnight PlayStation vertical gradient.
+        for (unsigned y = y0; y < y1; ++y) {
+            const std::uint8_t r = static_cast<std::uint8_t>(9u + (y * 10u) / kFrameHeight);
+            const std::uint8_t g = static_cast<std::uint8_t>(15u + (y * 16u) / kFrameHeight);
+            const std::uint8_t b = static_cast<std::uint8_t>(30u + (y * 34u) / kFrameHeight);
+            const std::uint32_t col = rgba(r, g, b);
+            const std::uint32_t yb = y_tile_blk(y);
+            const std::uint32_t yx = y_tile_xor(y);
+            for (unsigned x = 0u; x < kFrameWidth; ++x) {
+                *reinterpret_cast<std::uint32_t*>(
+                    bytes + static_cast<std::size_t>(yb + g_x_blk[x] + (yx ^ g_x_xor[x]))) = col;
+            }
+        }
+        return;
     }
 
-    fill_rect(pixels, 115, 810, 1690, 4, accent);
-    draw_text(pixels, 115, 840, action_line, 4, white);
-
-    char footer[128];
-    std::snprintf(footer,
-                  sizeof(footer),
-                  "X:PLAY  SQ:ZOOM  O:RES  TRI:SCAN  L1:EXPORT  R1:IMPORT  B:%llu",
-                  static_cast<unsigned long long>(frame_counter / 60u));
-    draw_text(pixels, 115, 920, footer, 4, accent);
+    const std::uint32_t pw = job->pic_w;
+    const std::uint32_t ph = job->pic_h;
+    const std::uint32_t* const src = job->pic1;
+    for (unsigned y = y0; y < y1; ++y) {
+        const std::uint32_t fy = (y * ((ph - 1u) << 8)) / (kFrameHeight - 1u);
+        const std::uint32_t sy0 = fy >> 8;
+        const std::uint32_t sy1 = (sy0 + 1u < ph) ? (sy0 + 1u) : (ph - 1u);
+        const std::uint32_t wy = fy & 0xFFu;
+        const std::uint32_t* const row0 = src + static_cast<std::size_t>(sy0) * pw;
+        const std::uint32_t* const row1 = src + static_cast<std::size_t>(sy1) * pw;
+        const std::uint32_t yb = y_tile_blk(y);
+        const std::uint32_t yx = y_tile_xor(y);
+        for (unsigned x = 0u; x < kFrameWidth; ++x) {
+            const std::uint32_t fx = (x * ((pw - 1u) << 8)) / (kFrameWidth - 1u);
+            const std::uint32_t sx0 = fx >> 8;
+            const std::uint32_t sx1 = (sx0 + 1u < pw) ? (sx0 + 1u) : (pw - 1u);
+            const std::uint32_t wx = fx & 0xFFu;
+            const std::uint32_t c00 = row0[sx0];
+            const std::uint32_t c10 = row0[sx1];
+            const std::uint32_t c01 = row1[sx0];
+            const std::uint32_t c11 = row1[sx1];
+            const std::uint32_t iwx = 256u - wx;
+            const std::uint32_t iwy = 256u - wy;
+            auto bilerp = [&](unsigned shift) noexcept -> std::uint32_t {
+                const std::uint32_t t0 = (((c00 >> shift) & 0xFFu) * iwx + ((c10 >> shift) & 0xFFu) * wx) >> 8;
+                const std::uint32_t t1 = (((c01 >> shift) & 0xFFu) * iwx + ((c11 >> shift) & 0xFFu) * wx) >> 8;
+                return (t0 * iwy + t1 * wy) >> 8;
+            };
+            const std::uint32_t bcol = 0xFF000000u | (bilerp(16u) << 16) | (bilerp(8u) << 8) | bilerp(0u);
+            *reinterpret_cast<std::uint32_t*>(
+                bytes + static_cast<std::size_t>(yb + g_x_blk[x] + (yx ^ g_x_xor[x]))) = tint_backdrop_pixel(bcol);
+        }
+    }
 }
 
-void enrich_game_title(p5psp::platform::GameEntry& entry) noexcept {
+void draw_launcher_backdrop_parallel(std::uint32_t* pixels) noexcept {
+    BackdropJob job{};
+    job.ps5_bytes = reinterpret_cast<std::uint8_t*>(pixels);
+    if (g_art_cache && g_art_cache->has_pic1) {
+        job.pic1 = g_art_cache->pic1_rgba;
+        job.pic_w = g_art_cache->pic1_w;
+        job.pic_h = g_art_cache->pic1_h;
+    }
+    p5psp::platform::parallel_for(16u, &draw_backdrop_strip_worker, &job);
+}
+
+bool starts_with_ci(const char* str, const char* prefix) noexcept {
+    if (!str || !prefix || prefix[0] == '\0') {
+        return false;
+    }
+    for (std::size_t i = 0u; prefix[i] != '\0'; ++i) {
+        if (str[i] == '\0') return false;
+        const int a = std::tolower(static_cast<unsigned char>(str[i]));
+        const int b = std::tolower(static_cast<unsigned char>(prefix[i]));
+        if (a != b) return false;
+    }
+    return true;
+}
+
+void refresh_game_badges(std::size_t game_count) noexcept {
+    if (!g_art_cache) return;
+    char save_dir[256]{};
+    std::snprintf(save_dir, sizeof(save_dir), "%s/memstick/PSP/SAVEDATA", p5psp::platform::persistent_root_dir());
+    std::array<p5psp::platform::FileEntry, 64u> save_entries{};
+    const std::size_t save_count = p5psp::platform::list_directory(save_dir, save_entries.data(), save_entries.size());
+
+    const std::size_t limit = (game_count < LauncherArtCache::kMaxGames) ? game_count : LauncherArtCache::kMaxGames;
+    for (std::size_t i = 0u; i < limit; ++i) {
+        auto& m = g_art_cache->meta[i];
+        m.has_cfg = false;
+        m.has_save = false;
+        if (m.disc_id[0] == '\0') continue;
+        p5psp::core::GameConfig tmp{};
+        m.has_cfg = p5psp::core::load_game_config(m.disc_id, tmp);
+        for (std::size_t s = 0u; s < save_count; ++s) {
+            if (starts_with_ci(save_entries[s].name, m.disc_id)) {
+                m.has_save = true;
+                break;
+            }
+        }
+    }
+}
+
+std::size_t read_game_png_bytes(const char* game_path,
+                                const char* iso_member_path,
+                                bool is_pic1,
+                                std::uint8_t* dst,
+                                std::size_t dst_cap) noexcept {
+    if (!game_path || !dst || dst_cap == 0u || std::strcmp(game_path, "__BUILTIN__") == 0) {
+        return 0u;
+    }
+    if (ends_with_ci(game_path, ".iso") || ends_with_ci(game_path, ".cso")) {
+        auto fs = p5psp::platform::open_file_stream(game_path);
+        if (fs.handle < 0) return 0u;
+        std::size_t got = 0u;
+        p5psp::core::IsoImage iso;
+        const p5psp::core::DiscStream ds{&p5psp::platform::read_file_stream_at, &fs, fs.size};
+        if (iso.open(ds)) {
+            const auto loc = iso.find_file(iso_member_path);
+            if (loc.found && loc.size >= 33u && loc.size <= dst_cap) {
+                got = iso.read_file(loc, dst, loc.size);
+            }
+        }
+        p5psp::platform::close_file_stream(fs);
+        return got;
+    }
+    if (ends_with_ci(game_path, ".pbp")) {
+        auto fs = p5psp::platform::open_file_stream(game_path);
+        if (fs.handle < 0 || fs.size < 40u) {
+            p5psp::platform::close_file_stream(fs);
+            return 0u;
+        }
+        std::uint8_t hdr[40]{};
+        if (!p5psp::platform::read_file_stream_at(&fs, 0u, hdr, sizeof(hdr))) {
+            p5psp::platform::close_file_stream(fs);
+            return 0u;
+        }
+        auto rd32 = [&](std::size_t off) noexcept -> std::uint32_t {
+            return static_cast<std::uint32_t>(hdr[off]) |
+                   (static_cast<std::uint32_t>(hdr[off + 1u]) << 8) |
+                   (static_cast<std::uint32_t>(hdr[off + 2u]) << 16) |
+                   (static_cast<std::uint32_t>(hdr[off + 3u]) << 24);
+        };
+        std::size_t got = 0u;
+        if (rd32(0u) == 0x50425000u) {
+            // PBP section offsets: [0]=param.sfo(8), [1]=icon0.png(12), [2]=icon1(16), [3]=pic0(20), [4]=pic1.png(24), [5]=snd0(28)
+            const std::uint32_t off = is_pic1 ? rd32(24u) : rd32(12u);
+            const std::uint32_t end = is_pic1 ? rd32(28u) : rd32(16u);
+            if (end > off && static_cast<std::uint64_t>(end) <= fs.size) {
+                const std::size_t len = static_cast<std::size_t>(end - off);
+                if (len >= 33u && len <= dst_cap &&
+                    p5psp::platform::read_file_stream_at(&fs, off, dst, len)) {
+                    got = len;
+                }
+            }
+        }
+        p5psp::platform::close_file_stream(fs);
+        return got;
+    }
+    return 0u;
+}
+
+void ensure_selected_pic1(const p5psp::platform::GameEntry* games,
+                          std::size_t game_count,
+                          std::size_t selected) noexcept {
+    if (!g_art_cache || selected >= game_count) {
+        return;
+    }
+    if (g_art_cache->pic1_game_idx == static_cast<int>(selected)) {
+        return;
+    }
+    g_art_cache->pic1_game_idx = static_cast<int>(selected);
+    g_art_cache->has_pic1 = false;
+    g_art_cache->pic1_w = 0u;
+    g_art_cache->pic1_h = 0u;
+
+    const std::size_t png_len = read_game_png_bytes(games[selected].path,
+                                                    "PSP_GAME/PIC1.PNG",
+                                                    true,
+                                                    g_art_cache->png_file_buf,
+                                                    LauncherArtCache::kPngFileCap);
+    if (png_len < 33u) {
+        return;
+    }
+    p5psp::core::PngInfo info{};
+    if (p5psp::core::decode_png_rgba(g_art_cache->png_file_buf,
+                                     png_len,
+                                     g_art_cache->pic1_rgba,
+                                     LauncherArtCache::kPicMaxW * LauncherArtCache::kPicMaxH,
+                                     g_art_cache->decode_scratch,
+                                     LauncherArtCache::kScratchCap,
+                                     info)) {
+        g_art_cache->has_pic1 = true;
+        g_art_cache->pic1_w = info.width;
+        g_art_cache->pic1_h = info.height;
+    }
+}
+
+void draw_text_clipped(std::uint32_t* pixels,
+                       unsigned x,
+                       unsigned y,
+                       const char* text,
+                       unsigned scale,
+                       std::uint32_t color,
+                       std::size_t max_chars) noexcept {
+    if (!text) return;
+    std::size_t len = std::strlen(text);
+    if (len > max_chars) {
+        len = max_chars;
+    }
+    draw_text(pixels, x, y, std::string_view(text, len), scale, color);
+}
+
+void draw_cover_art_dashboard(std::uint32_t* pixels,
+                              const SelfTestReport& report,
+                              const p5psp::platform::PadState& pad,
+                              const p5psp::platform::GameEntry* games,
+                              std::size_t game_count,
+                              std::size_t selected,
+                              bool fullscreen_4x,
+                              RenderMode render_mode,
+                              const char* action_line) noexcept {
+    draw_launcher_backdrop_parallel(pixels);
+
+    const std::uint32_t glass_dark = rgba(10, 17, 34);
+    const std::uint32_t glass_card = rgba(14, 23, 44);
+    const std::uint32_t row_hi = rgba(28, 56, 102);
+    const std::uint32_t border_cyan = rgba(58, 168, 255);
+    const std::uint32_t border_dim = rgba(44, 72, 118);
+    const std::uint32_t white = rgba(244, 248, 255);
+    const std::uint32_t dim = rgba(164, 184, 214);
+    const std::uint32_t pass_col = rgba(66, 224, 140);
+    const std::uint32_t fail_col = rgba(245, 78, 94);
+    const std::uint32_t gold_col = rgba(255, 202, 88);
+    const std::uint32_t purple_col = rgba(176, 118, 255);
+
+    // Top Header Bar
+    blend_rect(pixels, 0u, 0u, kFrameWidth, 138u, glass_dark, 215u);
+    fill_rect(pixels, 64u, 134u, kFrameWidth - 128u, 4u, border_cyan);
+    draw_text(pixels, 68u, 28u, "P5PSP PRO", 7u, white);
+    draw_text(pixels, 68u, 90u, "PPSA99201  FW 13.60  DUALSENSE PRO + CUBIC AUDIO", 3u, border_cyan);
+
+    char health[96];
+    std::snprintf(health,
+                  sizeof(health),
+                  "TEST:%s  PAD:%s  AUD:%s",
+                  report.passed() ? "PASS" : "FAIL",
+                  pad.connected ? "OK" : "WAIT",
+                  p5psp::platform::is_audio_ready() ? "48KHZ" : "OFF");
+    draw_text(pixels, 1180u, 44u, health, 3u, report.passed() ? pass_col : fail_col);
+
+    char mode_pill[96];
+    std::snprintf(mode_pill,
+                  sizeof(mode_pill),
+                  "DEFAULT: %s  /  %s",
+                  fullscreen_4x ? "4X 1080P" : "3X + HUD",
+                  render_mode_tag(render_mode));
+    draw_text(pixels, 1180u, 88u, mode_pill, 3u, dim);
+
+    // Left Library Panel
+    constexpr unsigned kLibX = 64u;
+    constexpr unsigned kLibY = 166u;
+    constexpr unsigned kLibW = 1044u;
+    constexpr unsigned kLibH = 776u;
+    blend_rect(pixels, kLibX, kLibY, kLibW, kLibH, glass_card, 206u);
+    fill_rect(pixels, kLibX, kLibY, kLibW, 3u, border_dim);
+    fill_rect(pixels, kLibX, kLibY + kLibH - 3u, kLibW, 3u, border_dim);
+    fill_rect(pixels, kLibX, kLibY, 3u, kLibH, border_dim);
+    fill_rect(pixels, kLibX + kLibW - 3u, kLibY, 3u, kLibH, border_dim);
+
+    char lib_hdr[96];
+    std::snprintf(lib_hdr, sizeof(lib_hdr), "LIBRARY (%zu TITLES)", game_count);
+    draw_text(pixels, kLibX + 28u, kLibY + 24u, lib_hdr, 3u, white);
+    fill_rect(pixels, kLibX + 24u, kLibY + 60u, kLibW - 48u, 2u, border_dim);
+
+    constexpr std::size_t kMaxVisible = 6u;
+    const std::size_t scroll_top = (selected >= kMaxVisible) ? (selected - kMaxVisible + 1u) : 0u;
+    const std::size_t visible = (game_count > scroll_top)
+                                    ? ((game_count - scroll_top < kMaxVisible) ? (game_count - scroll_top) : kMaxVisible)
+                                    : 0u;
+
+    for (std::size_t row = 0u; row < visible; ++row) {
+        const std::size_t idx = scroll_top + row;
+        const unsigned ry = kLibY + 76u + static_cast<unsigned>(row) * 112u;
+        const bool is_sel = (idx == selected);
+        if (is_sel) {
+            blend_rect(pixels, kLibX + 20u, ry, kLibW - 40u, 100u, row_hi, 224u);
+            fill_rect(pixels, kLibX + 20u, ry, 6u, 100u, pass_col);
+        } else {
+            blend_rect(pixels, kLibX + 20u, ry, kLibW - 40u, 100u, glass_dark, 150u);
+        }
+
+        const unsigned icon_x = kLibX + 38u;
+        const unsigned icon_y = ry + 10u;
+        const auto* meta = (g_art_cache && idx < LauncherArtCache::kMaxGames) ? &g_art_cache->meta[idx] : nullptr;
+        if (meta && meta->has_icon) {
+            blit_rgba_scaled(pixels, icon_x, icon_y, 144u, 80u, meta->icon_rgba, meta->icon_w, meta->icon_h);
+        } else {
+            fill_rect(pixels, icon_x, icon_y, 144u, 80u, rgba(24, 38, 68));
+            fill_rect(pixels, icon_x, icon_y, 144u, 3u, border_dim);
+            fill_rect(pixels, icon_x, icon_y + 77u, 144u, 3u, border_dim);
+            draw_text(pixels, icon_x + 36u, icon_y + 28u, "PSP", 4u, border_cyan);
+        }
+
+        const char* show_title = (meta && meta->clean_title[0] != '\0') ? meta->clean_title : games[idx].title;
+        draw_text_clipped(pixels, icon_x + 164u, ry + 18u, show_title, 3u, is_sel ? white : dim, 43u);
+
+        char sub_row[96];
+        std::snprintf(sub_row,
+                      sizeof(sub_row),
+                      "%s%s%s",
+                      (meta && meta->disc_id[0] != '\0') ? meta->disc_id : "HOMEBREW",
+                      (meta && meta->has_save) ? "   [SAVE]" : "",
+                      (meta && meta->has_cfg) ? "   [CFG]" : "");
+        draw_text_clipped(pixels, icon_x + 164u, ry + 58u, sub_row, 2u, is_sel ? pass_col : border_cyan, 54u);
+    }
+
+    // Right Showcase Panel
+    constexpr unsigned kDetX = 1136u;
+    constexpr unsigned kDetY = 166u;
+    constexpr unsigned kDetW = 720u;
+    constexpr unsigned kDetH = 776u;
+    blend_rect(pixels, kDetX, kDetY, kDetW, kDetH, glass_card, 218u);
+    fill_rect(pixels, kDetX, kDetY, kDetW, 3u, border_cyan);
+    fill_rect(pixels, kDetX, kDetY + kDetH - 3u, kDetW, 3u, border_cyan);
+    fill_rect(pixels, kDetX, kDetY, 3u, kDetH, border_cyan);
+    fill_rect(pixels, kDetX + kDetW - 3u, kDetY, 3u, kDetH, border_cyan);
+
+    if (selected < game_count) {
+        const auto* meta =
+            (g_art_cache && selected < LauncherArtCache::kMaxGames) ? &g_art_cache->meta[selected] : nullptr;
+        const unsigned big_x = kDetX + (kDetW - 288u) / 2u;
+        const unsigned big_y = kDetY + 34u;
+        fill_rect(pixels, big_x - 4u, big_y - 4u, 296u, 168u, border_cyan);
+        fill_rect(pixels, big_x, big_y, 288u, 160u, rgba(16, 26, 48));
+        if (meta && meta->has_icon) {
+            blit_rgba_scaled(pixels, big_x, big_y, 288u, 160u, meta->icon_rgba, meta->icon_w, meta->icon_h);
+        } else {
+            draw_text(pixels, big_x + 54u, big_y + 62u, "P5PSP", 6u, border_cyan);
+        }
+
+        const char* full_title = (meta && meta->clean_title[0] != '\0') ? meta->clean_title : games[selected].title;
+        draw_text_clipped(pixels, kDetX + 32u, kDetY + 224u, full_title, 3u, white, 36u);
+        if (std::strlen(full_title) > 36u) {
+            draw_text_clipped(pixels, kDetX + 32u, kDetY + 258u, full_title + 36u, 3u, white, 36u);
+        }
+
+        char id_line[64];
+        std::snprintf(id_line,
+                      sizeof(id_line),
+                      "ID: %s",
+                      (meta && meta->disc_id[0] != '\0') ? meta->disc_id : "LOCAL / BUILTIN");
+        draw_text(pixels, kDetX + 32u, kDetY + 300u, id_line, 3u, border_cyan);
+
+        // Badges row
+        const unsigned by = kDetY + 346u;
+        const bool has_save = meta && meta->has_save;
+        const bool has_cfg = meta && meta->has_cfg;
+        const bool has_pic = g_art_cache && g_art_cache->has_pic1;
+        fill_rect(pixels, kDetX + 32u, by, 148u, 34u, has_save ? rgba(20, 74, 48) : rgba(24, 34, 54));
+        draw_text(pixels, kDetX + 44u, by + 9u, has_save ? "SAVE: OK" : "NO SAVE", 2u, has_save ? pass_col : dim);
+        fill_rect(pixels, kDetX + 194u, by, 148u, 34u, has_cfg ? rgba(20, 58, 92) : rgba(24, 34, 54));
+        draw_text(pixels, kDetX + 206u, by + 9u, has_cfg ? "CFG: SAVED" : "CFG: DEF", 2u, has_cfg ? border_cyan : dim);
+        fill_rect(pixels, kDetX + 356u, by, 148u, 34u, has_pic ? rgba(54, 32, 92) : rgba(24, 34, 54));
+        draw_text(pixels, kDetX + 368u, by + 9u, has_pic ? "PIC1: HD" : "PIC1: --", 2u, has_pic ? purple_col : dim);
+
+        // Effective per-game settings preview
+        p5psp::core::GameConfig eff{};
+        eff.render_mode = static_cast<std::uint8_t>(render_mode);
+        eff.fullscreen_zoom = fullscreen_4x ? 1u : 0u;
+        if (meta && meta->disc_id[0] != '\0') {
+            p5psp::core::GameConfig saved{};
+            if (p5psp::core::load_game_config(meta->disc_id, saved)) {
+                eff = saved;
+            }
+        }
+        fill_rect(pixels, kDetX + 32u, kDetY + 400u, kDetW - 64u, 2u, border_dim);
+        char s1[64], s2[64], s3[64], s4[64];
+        std::snprintf(s1,
+                      sizeof(s1),
+                      "RENDER: %s",
+                      render_mode_tag(static_cast<RenderMode>(eff.render_mode <= 2u ? eff.render_mode : 0u)));
+        std::snprintf(s2, sizeof(s2), "ZOOM:   %s", (eff.fullscreen_zoom != 0u) ? "4X FULLSCREEN" : "3X + HUD");
+        std::snprintf(s3, sizeof(s3), "R-STICK:%s", right_stick_mode_label(eff.right_stick_mode));
+        std::snprintf(s4,
+                      sizeof(s4),
+                      "AUDIO:  %s  RUMBLE:%u%%",
+                      audio_filter_label(eff.audio_filter),
+                      static_cast<unsigned>(eff.rumble_strength));
+        draw_text(pixels, kDetX + 32u, kDetY + 424u, s1, 3u, white);
+        draw_text(pixels, kDetX + 32u, kDetY + 466u, s2, 3u, white);
+        draw_text(pixels, kDetX + 32u, kDetY + 508u, s3, 3u, white);
+        draw_text(pixels, kDetX + 32u, kDetY + 550u, s4, 3u, pass_col);
+    }
+
+    // Status message box inside Right Panel
+    fill_rect(pixels, kDetX + 32u, kDetY + kDetH - 134u, kDetW - 64u, 2u, border_dim);
+    draw_text_clipped(pixels, kDetX + 32u, kDetY + kDetH - 112u, action_line, 2u, gold_col, 54u);
+    if (std::strlen(action_line) > 54u) {
+        draw_text_clipped(pixels, kDetX + 32u, kDetY + kDetH - 82u, action_line + 54u, 2u, gold_col, 54u);
+    }
+    draw_text(pixels, kDetX + 32u, kDetY + kDetH - 42u, "IN-GAME: PRESS TOUCHPAD FOR PRO MENU", 2u, dim);
+
+    // Bottom Controller Legend Bar
+    blend_rect(pixels, 0u, 968u, kFrameWidth, 112u, glass_dark, 224u);
+    fill_rect(pixels, 64u, 968u, kFrameWidth - 128u, 3u, border_dim);
+    draw_text(pixels,
+              68u,
+              1004u,
+              "X: PLAY   SQ: ZOOM   O: RES   TRI: RESCAN   L1: EXPORT SAVES   R1: IMPORT SAVES",
+              3u,
+              border_cyan);
+}
+
+void store_decoded_icon(LauncherArtCache::GameMeta& meta,
+                        const std::uint8_t* png_bytes,
+                        std::size_t png_len) noexcept {
+    if (!g_art_cache || !png_bytes || png_len < 33u) return;
+    p5psp::core::PngInfo info{};
+    if (!p5psp::core::decode_png_rgba(png_bytes,
+                                      png_len,
+                                      g_art_cache->temp_decode_rgba,
+                                      LauncherArtCache::kPicMaxW * LauncherArtCache::kPicMaxH,
+                                      g_art_cache->decode_scratch,
+                                      LauncherArtCache::kScratchCap,
+                                      info)) {
+        return;
+    }
+    if (info.width <= LauncherArtCache::kIconMaxW && info.height <= LauncherArtCache::kIconMaxH) {
+        std::memcpy(meta.icon_rgba,
+                    g_art_cache->temp_decode_rgba,
+                    static_cast<std::size_t>(info.width) * info.height * sizeof(std::uint32_t));
+        meta.icon_w = info.width;
+        meta.icon_h = info.height;
+        meta.has_icon = true;
+    } else {
+        // Fit larger icons safely into 144x80.
+        for (std::uint32_t y = 0u; y < LauncherArtCache::kIconMaxH; ++y) {
+            const std::uint32_t sy = (y * info.height) / LauncherArtCache::kIconMaxH;
+            for (std::uint32_t x = 0u; x < LauncherArtCache::kIconMaxW; ++x) {
+                const std::uint32_t sx = (x * info.width) / LauncherArtCache::kIconMaxW;
+                meta.icon_rgba[y * LauncherArtCache::kIconMaxW + x] =
+                    g_art_cache->temp_decode_rgba[sy * info.width + sx];
+            }
+        }
+        meta.icon_w = LauncherArtCache::kIconMaxW;
+        meta.icon_h = LauncherArtCache::kIconMaxH;
+        meta.has_icon = true;
+    }
+}
+
+void enrich_game_title(p5psp::platform::GameEntry& entry, std::size_t slot_idx) noexcept {
+    LauncherArtCache::GameMeta* meta =
+        (g_art_cache && slot_idx < LauncherArtCache::kMaxGames) ? &g_art_cache->meta[slot_idx] : nullptr;
+    if (meta) {
+        *meta = LauncherArtCache::GameMeta{};
+        std::snprintf(meta->clean_title, sizeof(meta->clean_title), "%s", entry.title);
+    }
+
     if (ends_with_ci(entry.path, ".iso") || ends_with_ci(entry.path, ".cso")) {
         auto fs = p5psp::platform::open_file_stream(entry.path);
         if (fs.handle < 0) {
@@ -2168,11 +2697,26 @@ void enrich_game_title(p5psp::platform::GameEntry& entry) noexcept {
                     p5psp::core::SfoMetadata sfo{};
                     if (p5psp::core::parse_param_sfo(sfo_buf.data(), sfo_loc.size, sfo) &&
                         sfo.valid && sfo.title[0] != '\0') {
+                        if (meta) {
+                            std::snprintf(meta->clean_title, sizeof(meta->clean_title), "%s", sfo.title);
+                            if (sfo.disc_id[0] != '\0') {
+                                std::snprintf(meta->disc_id, sizeof(meta->disc_id), "%s", sfo.disc_id);
+                            }
+                        }
                         if (sfo.disc_id[0] != '\0') {
                             std::snprintf(entry.title, sizeof(entry.title), "%s [%s]", sfo.title, sfo.disc_id);
                         } else {
                             std::snprintf(entry.title, sizeof(entry.title), "%s", sfo.title);
                         }
+                    }
+                }
+            }
+            if (meta) {
+                const auto icon_loc = iso.find_file("PSP_GAME/ICON0.PNG");
+                if (icon_loc.found && icon_loc.size >= 33u && icon_loc.size <= LauncherArtCache::kPngFileCap) {
+                    const std::size_t got = iso.read_file(icon_loc, g_art_cache->png_file_buf, icon_loc.size);
+                    if (got == icon_loc.size) {
+                        store_decoded_icon(*meta, g_art_cache->png_file_buf, got);
                     }
                 }
             }
@@ -2199,15 +2743,29 @@ void enrich_game_title(p5psp::platform::GameEntry& entry) noexcept {
     }
     const std::uint32_t sfo_off = rd32(8u);
     const std::uint32_t sfo_end = rd32(12u);
-    if (sfo_off < 40u || sfo_end <= sfo_off || sfo_end > got) {
-        return;
+    if (sfo_off >= 40u && sfo_end > sfo_off && sfo_end <= got) {
+        p5psp::core::SfoMetadata sfo{};
+        if (p5psp::core::parse_param_sfo(hdr.data() + sfo_off, sfo_end - sfo_off, sfo) &&
+            sfo.valid && sfo.title[0] != '\0') {
+            char folder[64];
+            std::snprintf(folder, sizeof(folder), "%s", entry.title);
+            if (meta) {
+                std::snprintf(meta->clean_title, sizeof(meta->clean_title), "%s", sfo.title);
+                if (sfo.disc_id[0] != '\0') {
+                    std::snprintf(meta->disc_id, sizeof(meta->disc_id), "%s", sfo.disc_id);
+                } else {
+                    p5psp::core::sanitize_config_key(sfo.title, meta->disc_id, sizeof(meta->disc_id));
+                }
+            }
+            std::snprintf(entry.title, sizeof(entry.title), "%s [%s]", sfo.title, folder);
+        }
     }
-    p5psp::core::SfoMetadata sfo{};
-    if (p5psp::core::parse_param_sfo(hdr.data() + sfo_off, sfo_end - sfo_off, sfo) &&
-        sfo.valid && sfo.title[0] != '\0') {
-        char folder[64];
-        std::snprintf(folder, sizeof(folder), "%s", entry.title);
-        std::snprintf(entry.title, sizeof(entry.title), "%s [%s]", sfo.title, folder);
+    if (meta) {
+        const std::size_t png_len = read_game_png_bytes(
+            entry.path, "PSP_GAME/ICON0.PNG", false, g_art_cache->png_file_buf, LauncherArtCache::kPngFileCap);
+        if (png_len >= 33u) {
+            store_decoded_icon(*meta, g_art_cache->png_file_buf, png_len);
+        }
     }
 }
 
@@ -2215,6 +2773,10 @@ void populate_game_list(p5psp::platform::GameEntry* games,
                         std::size_t max_games,
                         std::size_t& out_count) noexcept {
     out_count = 0u;
+    if (g_art_cache) {
+        g_art_cache->pic1_game_idx = -1;
+        g_art_cache->has_pic1 = false;
+    }
     if (max_games == 0u) {
         return;
     }
@@ -2273,16 +2835,26 @@ void populate_game_list(p5psp::platform::GameEntry* games,
     }
 
     for (std::size_t i = 0u; i < scanned; ++i) {
-        enrich_game_title(games[i]);
+        enrich_game_title(games[i], i);
     }
     out_count = scanned;
 
     if (out_count < max_games) {
-        auto& builtin = games[out_count++];
+        const std::size_t bidx = out_count++;
+        auto& builtin = games[bidx];
         std::snprintf(builtin.title, sizeof(builtin.title), "BUILTIN: CLEAN-ROOM PRX+ELF32+VFPU DEMO");
         std::snprintf(builtin.path, sizeof(builtin.path), "__BUILTIN__");
         builtin.from_eboot_dir = false;
+        if (g_art_cache && bidx < LauncherArtCache::kMaxGames) {
+            g_art_cache->meta[bidx] = LauncherArtCache::GameMeta{};
+            std::snprintf(g_art_cache->meta[bidx].clean_title,
+                          sizeof(g_art_cache->meta[bidx].clean_title),
+                          "BUILTIN CLEAN-ROOM DEMO");
+            std::snprintf(g_art_cache->meta[bidx].disc_id, sizeof(g_art_cache->meta[bidx].disc_id), "BUILTIN");
+        }
     }
+
+    refresh_game_badges(out_count);
 
     char log_msg[128];
     std::snprintf(log_msg, sizeof(log_msg), "Scanner found %zu total launch targets", out_count);
@@ -2312,14 +2884,22 @@ int main() {
         std::memset(g_hd_ctx, 0, sizeof(*g_hd_ctx));
         g_hle.ge_mut().attach_hd_context(g_hd_ctx);
     }
+    g_art_mem = p5psp::platform::allocate_guest_memory(sizeof(LauncherArtCache));
+    if (g_art_mem.data != nullptr) {
+        g_art_cache = static_cast<LauncherArtCache*>(g_art_mem.data);
+        std::memset(g_art_cache, 0, sizeof(*g_art_cache));
+        g_art_cache->pic1_game_idx = -1;
+    }
     {
-        char rt_msg[128];
+        char rt_msg[160];
         std::snprintf(rt_msg,
                       sizeof(rt_msg),
-                      "Runtime: worker_lanes=%u hd2x=%d (%zu KiB)",
+                      "Runtime: worker_lanes=%u hd2x=%d (%zu KiB) art=%d (%zu KiB)",
                       pool_lanes,
                       g_hd_ctx != nullptr ? 1 : 0,
-                      sizeof(p5psp::gpu::PspGe::HdRenderContext) / 1024u);
+                      sizeof(p5psp::gpu::PspGe::HdRenderContext) / 1024u,
+                      g_art_cache != nullptr ? 1 : 0,
+                      sizeof(LauncherArtCache) / 1024u);
         p5psp::platform::log_info(rt_msg);
     }
 
@@ -2350,10 +2930,6 @@ int main() {
 
     auto* frame0 = static_cast<std::uint32_t*>(mapped);
     auto* frame1 = reinterpret_cast<std::uint32_t*>(static_cast<std::uint8_t*>(mapped) + kFrameBytes);
-    draw_static_chrome(frame0);
-    draw_static_chrome(frame1);
-    flush_range(frame0, kActiveFrameBytes);
-    flush_range(frame1, kActiveFrameBytes);
 
     std::array<VideoBuffer, 2> buffers{{
         {frame0, nullptr, nullptr, nullptr},
@@ -2371,6 +2947,7 @@ int main() {
     std::size_t game_count = 0u;
     populate_game_list(games.data(), games.size(), game_count);
     std::size_t selected = 0u;
+    ensure_selected_pic1(games.data(), game_count, selected);
     bool fullscreen_4x = false;
     RenderMode render_mode = RenderMode::Hd15x;
 
@@ -2381,17 +2958,16 @@ int main() {
     std::uint8_t dirty_mask = 0x03u;
     std::uint32_t active_buf = 0u;
     std::int64_t flip_arg = 1;
-    std::uint64_t frame_counter = 0u;
 
-    draw_dynamic_dashboard(
-        frame0, report, prev_pad, games.data(), game_count, selected, fullscreen_4x, render_mode, action_line, 0u);
-    flush_range(frame0, kActiveFrameBytes);
+    draw_cover_art_dashboard(
+        frame0, report, prev_pad, games.data(), game_count, selected, fullscreen_4x, render_mode, action_line);
+    flush_range_parallel(frame0, kActiveFrameBytes);
     (void)sceVideoOutSubmitFlip(video, 0, 1, flip_arg++);
     (void)sceVideoOutWaitVblank(video);
     dirty_mask &= ~0x01u;
 
     notify(report.passed()
-               ? (p5psp::platform::is_audio_ready() ? "P5PSP Ready (Audio 48kHz)" : "P5PSP Ready (No Audio)")
+               ? (p5psp::platform::is_audio_ready() ? "P5PSP Pro Ready (Audio 48kHz Cubic)" : "P5PSP Pro Ready")
                : "P5PSP Self-Test Issue");
 
     for (;;) {
@@ -2403,10 +2979,12 @@ int main() {
 
         if ((newly_pressed & p5psp::platform::kPadUp) != 0u && game_count > 0u) {
             selected = (selected == 0u) ? (game_count - 1u) : (selected - 1u);
+            ensure_selected_pic1(games.data(), game_count, selected);
             dirty_mask = 0x03u;
         }
         if ((newly_pressed & p5psp::platform::kPadDown) != 0u && game_count > 0u) {
             selected = (selected + 1u) % game_count;
+            ensure_selected_pic1(games.data(), game_count, selected);
             dirty_mask = 0x03u;
         }
         if ((newly_pressed & p5psp::platform::kPadSquare) != 0u) {
@@ -2436,6 +3014,7 @@ int main() {
         if ((newly_pressed & p5psp::platform::kPadR1) != 0u) {
             char src[160]{};
             const std::size_t n = p5psp::core::import_persistent_backup(nullptr, src, sizeof(src));
+            refresh_game_badges(game_count);
             std::snprintf(action_line, sizeof(action_line), "IMPORTED %zu SAVE/CFG FILES <- %s", n, src);
             p5psp::platform::log_info(action_line);
             notify(action_line);
@@ -2446,55 +3025,42 @@ int main() {
             if (selected >= game_count) {
                 selected = 0u;
             }
+            ensure_selected_pic1(games.data(), game_count, selected);
             std::snprintf(action_line, sizeof(action_line), "RESCANNED TARGET DIRECTORIES (%zu ITEMS)", game_count);
             dirty_mask = 0x03u;
         }
         if ((newly_pressed & p5psp::platform::kPadCross) != 0u && selected < game_count) {
-            const bool ran_game = launch_selected_game(video,
-                                                       frame0,
-                                                       frame1,
-                                                       active_buf,
-                                                       flip_arg,
-                                                       games[selected],
-                                                       fullscreen_4x,
-                                                       render_mode,
-                                                       action_line,
-                                                       sizeof(action_line));
-            if (ran_game) {
-                draw_static_chrome(frame0);
-                draw_static_chrome(frame1);
-                flush_range(frame0, kActiveFrameBytes);
-                flush_range(frame1, kActiveFrameBytes);
-            }
+            (void)launch_selected_game(video,
+                                       frame0,
+                                       frame1,
+                                       active_buf,
+                                       flip_arg,
+                                       games[selected],
+                                       fullscreen_4x,
+                                       render_mode,
+                                       action_line,
+                                       sizeof(action_line));
+            refresh_game_badges(game_count);
             dirty_mask = 0x03u;
         }
 
-        auto abs_diff = [](std::uint8_t a, std::uint8_t b) noexcept -> int {
-            return a > b ? static_cast<int>(a - b) : static_cast<int>(b - a);
-        };
-        if (pad.buttons != prev_pad.buttons || pad.connected != prev_pad.connected ||
-            abs_diff(pad.lx, prev_pad.lx) >= 2 || abs_diff(pad.ly, prev_pad.ly) >= 2) {
-            dirty_mask = 0x03u;
-        }
-        if ((frame_counter % 60u) == 0u) {
+        if (pad.connected != prev_pad.connected) {
             dirty_mask = 0x03u;
         }
 
         const std::uint32_t back_buf = 1u - active_buf;
         if ((dirty_mask & (1u << back_buf)) != 0u) {
             std::uint32_t* back_ptr = (back_buf == 0u) ? frame0 : frame1;
-            draw_dynamic_dashboard(back_ptr,
-                                   report,
-                                   pad,
-                                   games.data(),
-                                   game_count,
-                                   selected,
-                                   fullscreen_4x,
-                                   render_mode,
-                                   action_line,
-                                   frame_counter);
-            // Card rows y=225..1000 live in macro-tile bands 1..7 (bytes 0x0F0000..0x780000).
-            flush_range(reinterpret_cast<std::uint8_t*>(back_ptr) + 0x0F0000u, 0x690000u);
+            draw_cover_art_dashboard(back_ptr,
+                                     report,
+                                     pad,
+                                     games.data(),
+                                     game_count,
+                                     selected,
+                                     fullscreen_4x,
+                                     render_mode,
+                                     action_line);
+            flush_range_parallel(back_ptr, kActiveFrameBytes);
             dirty_mask &= static_cast<std::uint8_t>(~(1u << back_buf));
             if (sceVideoOutSubmitFlip(video, static_cast<std::int32_t>(back_buf), 1, flip_arg++) == 0) {
                 active_buf = back_buf;
@@ -2502,7 +3068,6 @@ int main() {
         }
 
         prev_pad = pad;
-        ++frame_counter;
         (void)sceVideoOutWaitVblank(video);
     }
 }

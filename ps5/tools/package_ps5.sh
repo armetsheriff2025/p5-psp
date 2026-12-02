@@ -191,6 +191,7 @@ build_inside_linux() {
     "$clangxx_bin" "${target_flags[@]}" -c "$ROOT_DIR/src/core/cpu/vfpu.cpp" -o "$obj_dir/vfpu.o"
     "$clangxx_bin" "${target_flags[@]}" -c "$ROOT_DIR/src/core/crypto/kirk_engine.cpp" -o "$obj_dir/kirk_engine.o"
     "$clangxx_bin" "${target_flags[@]}" -c "$ROOT_DIR/src/core/loader/deflate.cpp" -o "$obj_dir/deflate.o"
+    "$clangxx_bin" "${target_flags[@]}" -c "$ROOT_DIR/src/core/loader/png_decoder.cpp" -o "$obj_dir/png_decoder.o"
     "$clangxx_bin" "${target_flags[@]}" -c "$ROOT_DIR/src/core/loader/prx_decryptor.cpp" -o "$obj_dir/prx_decryptor.o"
     "$clangxx_bin" "${target_flags[@]}" -c "$ROOT_DIR/src/core/loader/pbp_loader.cpp" -o "$obj_dir/pbp_loader.o"
     "$clangxx_bin" "${target_flags[@]}" -c "$ROOT_DIR/src/core/loader/elf_loader.cpp" -o "$obj_dir/elf_loader.o"
@@ -218,6 +219,7 @@ build_inside_linux() {
         "$obj_dir/vfpu.o" \
         "$obj_dir/kirk_engine.o" \
         "$obj_dir/deflate.o" \
+        "$obj_dir/png_decoder.o" \
         "$obj_dir/prx_decryptor.o" \
         "$obj_dir/pbp_loader.o" \
         "$obj_dir/elf_loader.o" \

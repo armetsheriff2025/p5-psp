@@ -6,6 +6,7 @@
 #include "core/loader/elf_loader.hpp"
 #include "core/loader/iso_loader.hpp"
 #include "core/loader/pbp_loader.hpp"
+#include "core/loader/png_decoder.hpp"
 #include "core/loader/prx_decryptor.hpp"
 #include "core/memory/psp_memory.hpp"
 #include "platform/pal.hpp"
@@ -789,5 +790,157 @@ P5_TEST(disc_cache_full_ram_lru_eviction_and_iso_parity) {
         P5_EXPECT_EQ(iso.read_file(loc, got.data(), got.size()), dummy_boot.size());
         P5_EXPECT_TRUE(std::memcmp(got.data(), dummy_boot.data(), dummy_boot.size()) == 0);
         cache->close();
+    }
+}
+
+P5_TEST(png_decoder_filters_palettes_and_real_icon) {
+    using p5psp::core::PngInfo;
+    using p5psp::core::decode_png_rgba;
+    using p5psp::core::parse_png_header;
+
+    auto push_be32 = [](std::vector<uint8_t>& out, uint32_t v) {
+        out.push_back(static_cast<uint8_t>((v >> 24) & 0xFFu));
+        out.push_back(static_cast<uint8_t>((v >> 16) & 0xFFu));
+        out.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+        out.push_back(static_cast<uint8_t>(v & 0xFFu));
+    };
+    auto append_chunk = [&](std::vector<uint8_t>& out, const char type[4], const std::vector<uint8_t>& data) {
+        push_be32(out, static_cast<uint32_t>(data.size()));
+        out.insert(out.end(), type, type + 4);
+        out.insert(out.end(), data.begin(), data.end());
+        push_be32(out, 0u);  // CRC ignored by clean-room decoder
+    };
+    auto wrap_zlib_stored = [](const std::vector<uint8_t>& raw) -> std::vector<uint8_t> {
+        std::vector<uint8_t> z;
+        z.push_back(0x78u);
+        z.push_back(0x01u);  // valid RFC 1950 header (0x7801 % 31 == 0)
+        z.push_back(0x01u);  // BFINAL=1, BTYPE=00 (stored)
+        const uint16_t len = static_cast<uint16_t>(raw.size());
+        const uint16_t nlen = static_cast<uint16_t>(~len);
+        z.push_back(static_cast<uint8_t>(len & 0xFFu));
+        z.push_back(static_cast<uint8_t>(len >> 8));
+        z.push_back(static_cast<uint8_t>(nlen & 0xFFu));
+        z.push_back(static_cast<uint8_t>(nlen >> 8));
+        z.insert(z.end(), raw.begin(), raw.end());
+        z.push_back(0u); z.push_back(0u); z.push_back(0u); z.push_back(0u);  // Adler32 trailer
+        return z;
+    };
+    auto paeth = [](uint8_t a, uint8_t b, uint8_t c) -> uint8_t {
+        const int p = int(a) + int(b) - int(c);
+        const int pa = p >= a ? p - a : a - p;
+        const int pb = p >= b ? p - b : b - p;
+        const int pc = p >= c ? p - c : c - p;
+        if (pa <= pb && pa <= pc) return a;
+        if (pb <= pc) return b;
+        return c;
+    };
+
+    // 1. 4x5 RGBA8888 PNG exercising ALL 5 scanline filters (None, Sub, Up, Average, Paeth).
+    {
+        constexpr uint32_t kW = 4u, kH = 5u;
+        uint8_t src[kH][kW * 4u]{};
+        for (uint32_t y = 0u; y < kH; ++y) {
+            for (uint32_t x = 0u; x < kW; ++x) {
+                src[y][x * 4u + 0u] = static_cast<uint8_t>(10u + y * 40u + x * 13u);
+                src[y][x * 4u + 1u] = static_cast<uint8_t>(200u - y * 25u + x * 7u);
+                src[y][x * 4u + 2u] = static_cast<uint8_t>(33u + y * 19u + x * 29u);
+                src[y][x * 4u + 3u] = static_cast<uint8_t>(255u - (x + y) * 10u);
+            }
+        }
+        std::vector<uint8_t> raw;
+        for (uint32_t y = 0u; y < kH; ++y) {
+            const uint8_t f = static_cast<uint8_t>(y);  // 0, 1, 2, 3, 4
+            raw.push_back(f);
+            for (uint32_t i = 0u; i < kW * 4u; ++i) {
+                const uint8_t cur = src[y][i];
+                const uint8_t a = (i >= 4u) ? src[y][i - 4u] : 0u;
+                const uint8_t b = (y > 0u) ? src[y - 1u][i] : 0u;
+                const uint8_t c = (y > 0u && i >= 4u) ? src[y - 1u][i - 4u] : 0u;
+                uint8_t pred = 0u;
+                if (f == 1u) pred = a;
+                else if (f == 2u) pred = b;
+                else if (f == 3u) pred = static_cast<uint8_t>((uint32_t(a) + uint32_t(b)) >> 1);
+                else if (f == 4u) pred = paeth(a, b, c);
+                raw.push_back(static_cast<uint8_t>(cur - pred));
+            }
+        }
+        std::vector<uint8_t> png = {0x89u, 'P', 'N', 'G', 0x0Du, 0x0Au, 0x1Au, 0x0Au};
+        std::vector<uint8_t> ihdr;
+        push_be32(ihdr, kW);
+        push_be32(ihdr, kH);
+        ihdr.push_back(8u);  // bit depth
+        ihdr.push_back(6u);  // RGBA
+        ihdr.push_back(0u); ihdr.push_back(0u); ihdr.push_back(0u);
+        append_chunk(png, "IHDR", ihdr);
+        append_chunk(png, "IDAT", wrap_zlib_stored(raw));
+        append_chunk(png, "IEND", {});
+
+        uint32_t out[kW * kH]{};
+        uint8_t scratch[4096]{};
+        PngInfo info{};
+        P5_EXPECT_TRUE(decode_png_rgba(png.data(), png.size(), out, kW * kH, scratch, sizeof(scratch), info));
+        P5_EXPECT_EQ(info.width, kW);
+        P5_EXPECT_EQ(info.height, kH);
+        for (uint32_t y = 0u; y < kH; ++y) {
+            for (uint32_t x = 0u; x < kW; ++x) {
+                const uint32_t expect = uint32_t(src[y][x * 4u + 0u]) |
+                                        (uint32_t(src[y][x * 4u + 1u]) << 8) |
+                                        (uint32_t(src[y][x * 4u + 2u]) << 16) |
+                                        (uint32_t(src[y][x * 4u + 3u]) << 24);
+                P5_EXPECT_EQ(out[y * kW + x], expect);
+            }
+        }
+    }
+
+    // 2. 4-bit Indexed palette PNG with tRNS alpha override.
+    {
+        std::vector<uint8_t> png = {0x89u, 'P', 'N', 'G', 0x0Du, 0x0Au, 0x1Au, 0x0Au};
+        std::vector<uint8_t> ihdr;
+        push_be32(ihdr, 4u);
+        push_be32(ihdr, 1u);
+        ihdr.push_back(4u);  // 4-bit indexed
+        ihdr.push_back(3u);  // PLTE
+        ihdr.push_back(0u); ihdr.push_back(0u); ihdr.push_back(0u);
+        append_chunk(png, "IHDR", ihdr);
+        append_chunk(png, "PLTE", {255u, 0u, 0u,  0u, 255u, 0u,  0u, 0u, 255u});
+        append_chunk(png, "tRNS", {0x40u, 0x80u});  // idx 0 -> A=0x40, idx 1 -> A=0x80, idx 2 -> A=0xFF
+        append_chunk(png, "IDAT", wrap_zlib_stored({0u, 0x01u, 0x20u}));  // pixels: 0, 1, 2, 0
+        append_chunk(png, "IEND", {});
+
+        uint32_t out[4]{};
+        uint8_t scratch[1024]{};
+        PngInfo info{};
+        P5_EXPECT_TRUE(decode_png_rgba(png.data(), png.size(), out, 4u, scratch, sizeof(scratch), info));
+        P5_EXPECT_EQ(out[0], 0x400000FFu);
+        P5_EXPECT_EQ(out[1], 0x8000FF00u);
+        P5_EXPECT_EQ(out[2], 0xFFFF0000u);
+        P5_EXPECT_EQ(out[3], 0x400000FFu);
+    }
+
+    // 3. Real PNG file in repo: ps5/sce_sys/icon0.png (full Huffman + zlib decode check).
+    {
+        const std::filesystem::path icon_path = std::filesystem::path(P5PSP_SOURCE_DIR) / "ps5" / "sce_sys" / "icon0.png";
+        std::ifstream f(icon_path, std::ios::binary);
+        P5_EXPECT_TRUE(f.good());
+        std::vector<uint8_t> file_bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        PngInfo hdr_info{};
+        P5_EXPECT_TRUE(parse_png_header(file_bytes.data(), file_bytes.size(), hdr_info));
+        P5_EXPECT_TRUE(hdr_info.width > 0u && hdr_info.height > 0u);
+        std::vector<uint32_t> rgba(static_cast<size_t>(hdr_info.width) * hdr_info.height);
+        std::vector<uint8_t> scratch(file_bytes.size() + static_cast<size_t>(hdr_info.width) * hdr_info.height * 4u + 65536u);
+        PngInfo dec_info{};
+        P5_EXPECT_TRUE(decode_png_rgba(
+            file_bytes.data(), file_bytes.size(), rgba.data(), rgba.size(), scratch.data(), scratch.size(), dec_info));
+        P5_EXPECT_EQ(dec_info.width, hdr_info.width);
+        P5_EXPECT_EQ(dec_info.height, hdr_info.height);
+        // Verify non-blank decoded artwork (at least one pixel has non-zero RGB).
+        bool has_color = false;
+        for (uint32_t px : rgba) {
+            if ((px & 0x00FFFFFFu) != 0u) {
+                has_color = true;
+                break;
+            }
+        }
+        P5_EXPECT_TRUE(has_color);
     }
 }
