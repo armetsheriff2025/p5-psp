@@ -34,6 +34,7 @@ int32_t sceKernelMunmap(void* address, size_t length);
 int32_t sceKernelUsleep(uint32_t microseconds);
 
 // Direct DT_NEEDED imports resolved from /<sandbox>/common/lib/libSceAgcDriver.sprx & libSceAgc.sprx
+int32_t sceAgcInit(void* state, uint32_t state_size);
 uint32_t sceAgcDriverGetSetFlipPacketSizeInDwords(void);
 uint32_t sceAgcDriverGetWaitRenderingPacketSizeInDwords(void);
 int32_t sceAgcDriverSubmitDcb(const AgcDcbSubmitDesc* desc);
@@ -46,10 +47,12 @@ namespace p5psp::platform {
 namespace {
 
 #ifdef P5PSP_PLATFORM_PS5
-constexpr int kMemTypeWcGarlic = 3;  // Write-combining GPU GDDR6 (matches VideoOut buffers)
-constexpr int kProtCpuGpuRw = 0x33;  // CPU_RW (0x03) | GPU_RW (0x30)
+constexpr int kMemTypeMainCpu = 0x0C;  // PS5 main direct memory (CPU+GPU accessible)
+constexpr int kProtCpuGpuRw = 0x33;    // CPU_RW (0x03) | GPU_RW (0x30)
 constexpr size_t kProbeArenaBytes = 2u * 1024u * 1024u;
 constexpr size_t kProbeArenaAlign = 2u * 1024u * 1024u;
+
+uint64_t g_agc_init_state = 0u;
 
 void gpu_flush_range(const volatile void* ptr, size_t bytes) noexcept {
     const uintptr_t start = reinterpret_cast<uintptr_t>(ptr) & ~uintptr_t{63u};
@@ -61,6 +64,11 @@ void gpu_flush_range(const volatile void* ptr, size_t bytes) noexcept {
     __asm__ volatile("sfence" ::: "memory");
 }
 
+void gpu_invalidate_line(const volatile void* ptr) noexcept {
+    __asm__ volatile("clflush (%0)" : : "r"(reinterpret_cast<const void*>(const_cast<const void*>(ptr))) : "memory");
+    __asm__ volatile("mfence" ::: "memory");
+}
+
 // Standard AMD GFX10 (RDNA2 / gfx1013) PM4 Type-3 packet header.
 // shader_type: 0 = Graphics, 1 = Compute (selects Compute SH pipe on Graphics DCB).
 [[nodiscard]] constexpr uint32_t pm4_type3(uint32_t opcode, uint32_t total_dwords, uint32_t shader_type = 0u) noexcept {
@@ -70,7 +78,6 @@ void gpu_flush_range(const volatile void* ptr, size_t bytes) noexcept {
 // AMD GFX10 PM4 opcodes (public AMD RDNA2 ISA & Linux amdgpu gfx_v10_0).
 constexpr uint32_t kPm4Nop = 0x10u;
 constexpr uint32_t kPm4DispatchDirect = 0x15u;
-constexpr uint32_t kPm4WriteData = 0x37u;
 constexpr uint32_t kPm4EventWrite = 0x46u;
 constexpr uint32_t kPm4ReleaseMem = 0x49u;
 constexpr uint32_t kPm4SetShReg = 0x76u;
@@ -119,8 +126,8 @@ struct ProbeArenaLayout {
     alignas(256) uint32_t dcb_compute[256];
     alignas(256) uint32_t shader_code[64];
     alignas(256) ProbeKernarg kernarg;
-    alignas(256) volatile uint32_t fence_cp[8];
-    alignas(256) volatile uint32_t fence_cs[8];
+    alignas(256) volatile uint64_t fence_cp;
+    alignas(256) volatile uint64_t fence_cs;
     alignas(256) volatile uint32_t cs_out[256];
 };
 
@@ -136,6 +143,19 @@ struct ProbeArenaLayout {
     return p;
 }
 
+// PS5 GFX10 (gfx1013) 8-DWORD IT_RELEASE_MEM (0x49) EOP 64-bit immediate fence + GL2 writeback/invalidate.
+[[nodiscard]] uint32_t* emit_release_mem_eop64(uint32_t* p, uint64_t fence_addr, uint64_t value) noexcept {
+    *p++ = pm4_type3(kPm4ReleaseMem, 8u, 0u);  // 0xC0064900 (8 DWORDs total!)
+    *p++ = 0x06000528u;                         // BOTTOM_OF_PIPE_TS | EOP(5) | GL2 WB+INV
+    *p++ = 0x42010000u;                         // 64-bit immediate write to memory
+    *p++ = static_cast<uint32_t>(fence_addr & 0xFFFFFFF8ULL);
+    *p++ = static_cast<uint32_t>(fence_addr >> 32);
+    *p++ = static_cast<uint32_t>(value & 0xFFFFFFFFULL);
+    *p++ = static_cast<uint32_t>(value >> 32);
+    *p++ = 0u;  // int_ctxid (8th DWORD required on GFX10)
+    return p;
+}
+
 [[nodiscard]] uint32_t* pad_dcb_8dw(uint32_t* base, uint32_t* cur) noexcept {
     while (((cur - base) & 7) != 0) {
         if (((cur - base) & 7) == 7) {
@@ -148,20 +168,16 @@ struct ProbeArenaLayout {
     return cur;
 }
 
-[[nodiscard]] bool wait_either_fence(volatile uint32_t* a,
-                                     uint32_t exp_a,
-                                     volatile uint32_t* b,
-                                     uint32_t exp_b,
-                                     uint32_t max_ms) noexcept {
+[[nodiscard]] bool wait_fence_u64(volatile uint64_t* slot, uint64_t expected, uint32_t max_ms) noexcept {
     for (uint32_t step = 0u; step < max_ms * 10u; ++step) {
-        __asm__ volatile("lfence" ::: "memory");
-        if (*a == exp_a || *b == exp_b) {
+        gpu_invalidate_line(slot);
+        if (*slot == expected) {
             return true;
         }
         (void)sceKernelUsleep(100u);
     }
-    __asm__ volatile("lfence" ::: "memory");
-    return (*a == exp_a || *b == exp_b);
+    gpu_invalidate_line(slot);
+    return (*slot == expected);
 }
 #endif
 
@@ -170,45 +186,54 @@ struct ProbeArenaLayout {
 void run_ps5_gpu_probe(Ps5GpuProbeReport& out_report) noexcept {
     out_report = Ps5GpuProbeReport{};
 #ifdef P5PSP_PLATFORM_PS5
-    log_info("GPU Probe (M5.1e): starting WC_GARLIC + clflush PS5 RDNA2 (gfx1013) AGC probe...");
+    log_info("GPU Probe (M5.1f): starting sceAgcInit + 8dw RELEASE_MEM PS5 RDNA2 (gfx1013) probe...");
+
+    using AgcInitFn = int32_t (*)(void*, uint32_t);
+    using SubmitDcbFn = int32_t (*)(const AgcDcbSubmitDesc*);
+    using SuspendPtFn = int32_t (*)(void);
+    volatile AgcInitFn agc_init_fn = &sceAgcInit;
+    volatile SubmitDcbFn submit_dcb_fn = &sceAgcDriverSubmitDcb;
+    volatile SuspendPtFn suspend_pt_fn = &sceAgcSuspendPoint;
+    const AgcInitFn agc_init = agc_init_fn;
+    const SubmitDcbFn submit_dcb = submit_dcb_fn;
+    const SuspendPtFn suspend_pt = suspend_pt_fn;
+
+    int32_t init_rc = -1;
+    if (agc_init != nullptr) {
+        g_agc_init_state = 0u;
+        init_rc = agc_init(&g_agc_init_state, static_cast<uint32_t>(sizeof(g_agc_init_state)));
+    }
 
     out_report.set_flip_dwords = sceAgcDriverGetSetFlipPacketSizeInDwords();
     out_report.wait_render_dwords = sceAgcDriverGetWaitRenderingPacketSizeInDwords();
-    out_report.agc_driver_linked = (out_report.set_flip_dwords > 0u && out_report.wait_render_dwords > 0u);
-
-    using SubmitDcbFn = int32_t (*)(const AgcDcbSubmitDesc*);
-    using SuspendPtFn = int32_t (*)(void);
-    volatile SubmitDcbFn submit_dcb_fn = &sceAgcDriverSubmitDcb;
-    volatile SuspendPtFn suspend_pt_fn = &sceAgcSuspendPoint;
-    const SubmitDcbFn submit_dcb = submit_dcb_fn;
-    const SuspendPtFn suspend_pt = suspend_pt_fn;
+    out_report.agc_driver_linked = (init_rc == 0 && out_report.set_flip_dwords > 0u);
     {
-        char msg[224];
+        char msg[240];
         std::snprintf(msg,
                       sizeof(msg),
-                      "GPU Probe: AgcDriver OK! setFlipDw=0x%x waitRenderDw=0x%x submitDcb=%p suspendPt=%p",
+                      "GPU Probe: sceAgcInit rc=0x%08x state=0x%llx setFlipDw=0x%x waitRenderDw=0x%x",
+                      static_cast<uint32_t>(init_rc),
+                      static_cast<unsigned long long>(g_agc_init_state),
                       out_report.set_flip_dwords,
-                      out_report.wait_render_dwords,
-                      reinterpret_cast<const void*>(submit_dcb),
-                      reinterpret_cast<const void*>(suspend_pt));
+                      out_report.wait_render_dwords);
         log_info(msg);
     }
 
-    if (submit_dcb == nullptr) {
-        std::snprintf(out_report.summary, sizeof(out_report.summary), "RDNA2 AGC:LINKED SUBMIT_NULL");
+    if (submit_dcb == nullptr || suspend_pt == nullptr) {
+        std::snprintf(out_report.summary, sizeof(out_report.summary), "RDNA2 AGC:INIT=0x%08x MISSING_SYM", static_cast<uint32_t>(init_rc));
         return;
     }
 
-    // Allocate a 2 MiB WC_GARLIC GPU-visible DMEM arena (identical to VideoOut framebuffers).
+    // Allocate 2 MiB main direct memory (type=0x0c, prot=0x33 = CPU_RW | GPU_RW).
     const int64_t total_dmem = sceKernelGetDirectMemorySize();
     int64_t phys = 0;
     const int32_t alloc_rc =
-        sceKernelAllocateDirectMemory(0, total_dmem, kProbeArenaBytes, kProbeArenaAlign, kMemTypeWcGarlic, &phys);
+        sceKernelAllocateDirectMemory(0, total_dmem, kProbeArenaBytes, kProbeArenaAlign, kMemTypeMainCpu, &phys);
     if (alloc_rc != 0) {
         char msg[160];
-        std::snprintf(msg, sizeof(msg), "GPU Probe: WC_GARLIC DMEM alloc failed rc=0x%08x", static_cast<uint32_t>(alloc_rc));
+        std::snprintf(msg, sizeof(msg), "GPU Probe: DMEM(0x0c) alloc failed rc=0x%08x", static_cast<uint32_t>(alloc_rc));
         log_info(msg);
-        std::snprintf(out_report.summary, sizeof(out_report.summary), "AGC:LINKED DMEM_FAIL=0x%08x", static_cast<uint32_t>(alloc_rc));
+        std::snprintf(out_report.summary, sizeof(out_report.summary), "AGC:INIT_OK DMEM_FAIL=0x%08x", static_cast<uint32_t>(alloc_rc));
         return;
     }
 
@@ -217,73 +242,51 @@ void run_ps5_gpu_probe(Ps5GpuProbeReport& out_report) noexcept {
     if (map_rc != 0 || va == nullptr) {
         (void)sceKernelReleaseDirectMemory(phys, kProbeArenaBytes);
         char msg[160];
-        std::snprintf(msg, sizeof(msg), "GPU Probe: WC_GARLIC DMEM map(0x33) failed rc=0x%08x", static_cast<uint32_t>(map_rc));
+        std::snprintf(msg, sizeof(msg), "GPU Probe: DMEM(0x0c) map(0x33) failed rc=0x%08x", static_cast<uint32_t>(map_rc));
         log_info(msg);
-        std::snprintf(out_report.summary, sizeof(out_report.summary), "AGC:LINKED MAP_FAIL=0x%08x", static_cast<uint32_t>(map_rc));
+        std::snprintf(out_report.summary, sizeof(out_report.summary), "AGC:INIT_OK MAP_FAIL=0x%08x", static_cast<uint32_t>(map_rc));
         return;
     }
 
     std::memset(va, 0, sizeof(ProbeArenaLayout));
     auto* arena = static_cast<ProbeArenaLayout*>(va);
 
-    // Step 2: Hardware RDNA2 Command Processor test (IT_WRITE_DATA DST_SEL=MEMORY_SYNC + IT_RELEASE_MEM EOP).
-    for (size_t i = 0u; i < 8u; ++i) {
-        arena->fence_cp[i] = 0u;
-    }
-    const uint64_t fence_wd_addr = reinterpret_cast<uint64_t>(const_cast<uint32_t*>(&arena->fence_cp[0]));
-    const uint64_t fence_rm_addr = reinterpret_cast<uint64_t>(const_cast<uint32_t*>(&arena->fence_cp[2]));
+    // Step 2: Hardware RDNA2 Command Processor test (8-DWORD GFX10 IT_RELEASE_MEM EOP fence!).
+    constexpr uint64_t kFenceCpMagic = UINT64_C(0xBEEF00011337CAFE);
+    arena->fence_cp = UINT64_C(0x1111111111111111);
+    gpu_flush_range(&arena->fence_cp, sizeof(arena->fence_cp));
 
+    const uint64_t fence_cp_addr = reinterpret_cast<uint64_t>(const_cast<uint64_t*>(&arena->fence_cp));
     uint32_t* p = arena->dcb_fence;
-    // Packet A: IT_WRITE_DATA with ENGINE_SEL=ME(1), WR_CONFIRM=1 (bit 20), DST_SEL=2 (MEMORY_SYNC).
-    *p++ = pm4_type3(kPm4WriteData, 6u, 0u);
-    *p++ = (1u << 30) | (1u << 20) | (2u << 8);
-    *p++ = static_cast<uint32_t>(fence_wd_addr & 0xFFFFFFFCULL);
-    *p++ = static_cast<uint32_t>(fence_wd_addr >> 32);
-    *p++ = 0x1337CAFEu;
-    *p++ = 0xBEEF0001u;
-
-    // Packet B: IT_RELEASE_MEM EOP (CACHE_FLUSH_AND_INV_TS_EVENT + GL2_WB|GL2_INV, 64-bit immediate).
-    *p++ = pm4_type3(kPm4ReleaseMem, 7u, 0u);
-    *p++ = 0x14u | (5u << 8) | (1u << 12) | (1u << 14) | (1u << 15) | (1u << 20) | (1u << 21);
-    *p++ = (2u << 29);
-    *p++ = static_cast<uint32_t>(fence_rm_addr & 0xFFFFFFF8ULL);
-    *p++ = static_cast<uint32_t>(fence_rm_addr >> 32);
-    *p++ = 0xCAFEBABEu;
-    *p++ = 0x12345678u;
-
+    p = emit_release_mem_eop64(p, fence_cp_addr, kFenceCpMagic);
     p = pad_dcb_8dw(arena->dcb_fence, p);
     const uint32_t cp_dwords = static_cast<uint32_t>(p - arena->dcb_fence);
     gpu_flush_range(arena->dcb_fence, static_cast<size_t>(cp_dwords) * 4u);
 
+    const uint64_t t_cp0 = monotonic_time_us();
     AgcDcbSubmitDesc cp_desc{};
     cp_desc.command_address = reinterpret_cast<uint64_t>(arena->dcb_fence);
     cp_desc.dword_count = cp_dwords;
     cp_desc.flags = 0u;
     out_report.cp_submit_rc = submit_dcb(&cp_desc);
-    int32_t sp_rc = -1;
-    bool cp_hit = false;
+    const int32_t sp_cp_rc = (out_report.cp_submit_rc == 0) ? suspend_pt() : -1;
+    uint64_t cp_us = 0u;
     if (out_report.cp_submit_rc == 0) {
-        cp_hit = wait_either_fence(&arena->fence_cp[0], 0x1337CAFEu, &arena->fence_cp[2], 0xCAFEBABEu, 15u);
-        if (!cp_hit && suspend_pt != nullptr) {
-            sp_rc = suspend_pt();
-            cp_hit = wait_either_fence(&arena->fence_cp[0], 0x1337CAFEu, &arena->fence_cp[2], 0xCAFEBABEu, 25u);
-        }
-        out_report.agc_cp_fence_verified = cp_hit;
+        out_report.agc_cp_fence_verified = wait_fence_u64(&arena->fence_cp, kFenceCpMagic, 50u);
+        cp_us = monotonic_time_us() - t_cp0;
     }
     {
         char msg[240];
         std::snprintf(msg,
                       sizeof(msg),
-                      "GPU Probe: DCB CP (%udw va=%p) rc=0x%08x sp=0x%08x hit=%d wd=(0x%08x,0x%08x) rm=(0x%08x,0x%08x)",
+                      "GPU Probe: DCB EOP8 (%udw va=%p) rc=0x%08x sp=0x%08x verified=%d us=%llu fence=0x%016llx",
                       cp_dwords,
                       va,
                       static_cast<uint32_t>(out_report.cp_submit_rc),
-                      static_cast<uint32_t>(sp_rc),
-                      cp_hit ? 1 : 0,
-                      static_cast<uint32_t>(arena->fence_cp[0]),
-                      static_cast<uint32_t>(arena->fence_cp[1]),
-                      static_cast<uint32_t>(arena->fence_cp[2]),
-                      static_cast<uint32_t>(arena->fence_cp[3]));
+                      static_cast<uint32_t>(sp_cp_rc),
+                      out_report.agc_cp_fence_verified ? 1 : 0,
+                      static_cast<unsigned long long>(cp_us),
+                      static_cast<unsigned long long>(arena->fence_cp));
         log_info(msg);
     }
 
@@ -298,9 +301,11 @@ void run_ps5_gpu_probe(Ps5GpuProbeReport& out_report) noexcept {
         for (size_t i = 0u; i < 64u; ++i) {
             arena->cs_out[i] = 0u;
         }
-        for (size_t i = 0u; i < 8u; ++i) {
-            arena->fence_cs[i] = 0u;
-        }
+        gpu_flush_range(arena->cs_out, 64u * sizeof(uint32_t));
+
+        constexpr uint64_t kFenceCsMagic = UINT64_C(0x505335301337C0DE);
+        arena->fence_cs = UINT64_C(0x2222222222222222);
+        gpu_flush_range(&arena->fence_cs, sizeof(arena->fence_cs));
 
         arena->kernarg.out_ptr = reinterpret_cast<uint64_t>(const_cast<uint32_t*>(arena->cs_out));
         arena->kernarg.magic = 0x50533500u;
@@ -309,7 +314,7 @@ void run_ps5_gpu_probe(Ps5GpuProbeReport& out_report) noexcept {
 
         const uint64_t shader_addr = reinterpret_cast<uint64_t>(arena->shader_code);
         const uint64_t kernarg_addr = reinterpret_cast<uint64_t>(&arena->kernarg);
-        const uint64_t fence_cs_addr = reinterpret_cast<uint64_t>(const_cast<uint32_t*>(&arena->fence_cs[0]));
+        const uint64_t fence_cs_addr = reinterpret_cast<uint64_t>(const_cast<uint64_t*>(&arena->fence_cs));
 
         uint32_t* c = arena->dcb_compute;
         const uint32_t pgm_regs[2] = {
@@ -347,17 +352,10 @@ void run_ps5_gpu_probe(Ps5GpuProbeReport& out_report) noexcept {
         *c++ = 1u;
         *c++ = kDispatchInitiatorWave32;
 
-        // CS_PARTIAL_FLUSH + IT_RELEASE_MEM with full GL2/GL1/GLV writeback+invalidate.
+        // CS_PARTIAL_FLUSH + 8-DWORD IT_RELEASE_MEM EOP64 with GL2 WB+INV.
         *c++ = pm4_type3(kPm4EventWrite, 2u, 0u);
         *c++ = 0x07u | (4u << 8);
-
-        *c++ = pm4_type3(kPm4ReleaseMem, 7u, 0u);
-        *c++ = 0x14u | (5u << 8) | (1u << 12) | (1u << 14) | (1u << 15) | (1u << 20) | (1u << 21);
-        *c++ = (2u << 29);
-        *c++ = static_cast<uint32_t>(fence_cs_addr & 0xFFFFFFF8ULL);
-        *c++ = static_cast<uint32_t>(fence_cs_addr >> 32);
-        *c++ = 0x1337C0DEu;
-        *c++ = 0x50533530u;
+        c = emit_release_mem_eop64(c, fence_cs_addr, kFenceCsMagic);
 
         c = pad_dcb_8dw(arena->dcb_compute, c);
         const uint32_t cs_dwords = static_cast<uint32_t>(c - arena->dcb_compute);
@@ -369,13 +367,12 @@ void run_ps5_gpu_probe(Ps5GpuProbeReport& out_report) noexcept {
         cs_desc.dword_count = cs_dwords;
         cs_desc.flags = 0u;
         out_report.cs_submit_rc = submit_dcb(&cs_desc);
-        if (out_report.cs_submit_rc == 0 && suspend_pt != nullptr && sp_rc == 0) {
+        if (out_report.cs_submit_rc == 0) {
             (void)suspend_pt();
         }
-        if (out_report.cs_submit_rc == 0 &&
-            wait_either_fence(&arena->fence_cs[0], 0x1337C0DEu, &arena->fence_cs[1], 0x50533530u, 50u)) {
+        if (out_report.cs_submit_rc == 0 && wait_fence_u64(&arena->fence_cs, kFenceCsMagic, 50u)) {
             out_report.cs_elapsed_us = monotonic_time_us() - t0;
-            __asm__ volatile("lfence" ::: "memory");
+            gpu_flush_range(arena->cs_out, 64u * sizeof(uint32_t));
             bool all_ok = true;
             for (uint32_t i = 0u; i < 64u; ++i) {
                 if (arena->cs_out[i] != (0x50533500u + i)) {
@@ -388,16 +385,17 @@ void run_ps5_gpu_probe(Ps5GpuProbeReport& out_report) noexcept {
             out_report.agc_compute_verified = all_ok;
         } else {
             out_report.cs_elapsed_us = monotonic_time_us() - t0;
+            gpu_flush_range(arena->cs_out, 64u * sizeof(uint32_t));
             out_report.cs_sample0 = arena->cs_out[0];
             out_report.cs_sample63 = arena->cs_out[63];
         }
         char msg[240];
         std::snprintf(msg,
                       sizeof(msg),
-                      "GPU Probe: RDNA2 gfx1013 CS64 (%udw) rc=0x%08x fence=0x%08x verified=%d us=%llu out[0]=0x%08x out[63]=0x%08x",
+                      "GPU Probe: RDNA2 gfx1013 CS64 (%udw) rc=0x%08x fence=0x%016llx verified=%d us=%llu out[0]=0x%08x out[63]=0x%08x",
                       cs_dwords,
                       static_cast<uint32_t>(out_report.cs_submit_rc),
-                      static_cast<uint32_t>(arena->fence_cs[0]),
+                      static_cast<unsigned long long>(arena->fence_cs),
                       out_report.agc_compute_verified ? 1 : 0,
                       static_cast<unsigned long long>(out_report.cs_elapsed_us),
                       out_report.cs_sample0,
