@@ -55,7 +55,10 @@ Send these `.elf` payloads to `<PS5_IP>:9021` (using `python3 ps5/tools/send_pay
 
 ### 4. Launch on PS5
 `ShadowMountPlus` automatically mounts `/data/homebrew/PPSA99201/` onto the PS5 Home Screen. Select **P5PSP Emulator**, launch it, and verify:
-1. Splash screen hides immediately.
-2. PS5 displays **`P5PSP CLEAN-ROOM EMULATOR`** (`STATUS: ALLEGREX SELF-TEST PASS`) at `1920x1080`.
-3. Top-left PS5 toast notification reads **`P5PSP Ready (Allegrex PASS)`**.
-4. Terminal 1 (`klogsrv`) logs `[P5PSP] Booting PS5-Prospero-13.60` and `Allegrex self-test: PASS`.
+1. Splash screen hides immediately and the **launcher dashboard** appears at `1920x1080`:
+   - Header: **`P5PSP CLEAN-ROOM EMULATOR`** / `PPSA99201  FW 13.60  PHASE 4: HLE + GE + LIVE AUDIO`.
+   - Self-test line: `SELF-TEST: DMEM=OK MIR=OK CPU=OK VFPU=OK LDR=OK GE=OK [PASS]`.
+   - Status line: `PAD:OK  AUD:48KHZ ...` plus the game library list (built-in `P5BREW` demo + any ISO/CSO/PBP found).
+2. Top-left PS5 toast notification reads **`P5PSP Ready (Audio 48kHz)`** (or `P5PSP Ready (No Audio)` / `P5PSP Self-Test Issue`).
+3. Terminal 1 (`klogsrv`) logs `[P5PSP] Self-test: ready=1 mir=1 cpu=1 vfpu=1 ldr=1 ge=1 ...` and `[P5PSP] Runtime: worker_lanes=6 hd2x=1 (... KiB)`.
+4. Select a title with D-Pad and press **Cross** to launch; in-game `Perf @<N>F (...)` lines appear in klog every 300 frames.

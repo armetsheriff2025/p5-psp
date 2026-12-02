@@ -46,6 +46,7 @@ Pick up directly from here to eliminate the remaining Mission 1 choppiness and e
    - **Quick software win C — Parallelize 1× Native GE & Add `1.5×` (`720×408`) Mode:** Currently toggling `L3` to `1X PIXEL` falls back to the single-threaded 1× rasterizer (which is actually *slower* than 6-lane 2× HD on heavy 3D frames!). Routing `1×` (or a `1.5×` mode) through the same 16-strip parallel deferred queue gives instant `< 10 ms` 3D frames on PS5 right away.
    - **Ultimate architectural win — PS5 RDNA2 GPU Hardware GE Backend:** Offload PSP GE command lists to PS5's GPU (`Agc` / `PS5_Vulkan` RADV) so 3D rendering drops from `~25 ms` to **`< 1 ms`** even at full native `1080p`/`4K`.
 2. **P1 — Save Data Persistence (`sceUtilitySavedata`)**
+   - **Current state:** `sceUtilitySavedata*` is only a dialog state-machine stub in `src/core/hle/psp_hle.cpp` — every load/list query reports `NO_DATA` (`0x80110307`) and save requests are acknowledged without writing anything, so progress is lost on exit.
    - Persist `ms0:/PSP/SAVEDATA/` to writable PS5 storage (`/download0/PSP/SAVEDATA/` or `/data/homebrew/PPSA99201/memstick/PSP/SAVEDATA/`) so games can save progress across launches.
 3. **P2 — Media & Broader Retail Compatibility**
    - Add `sceMpeg` (PSM/H.264 FMV video decode) and `sceMp3` stubs/decoders, plus test additional retail PSP ISOs/CSOs and log any unresolved NIDs.
