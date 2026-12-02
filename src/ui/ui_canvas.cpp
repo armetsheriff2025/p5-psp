@@ -463,11 +463,11 @@ void UiCanvas::draw_drop_shadow(int32_t x,
                                 int32_t spread,
                                 uint8_t max_alpha) noexcept {
     if (!pixels_ || w <= 0 || h <= 0 || spread <= 0 || max_alpha == 0u) return;
-    // Soft 4-layer feathered shadow offset slightly downward (+4px) for natural elevation.
-    constexpr int32_t kLayers = 4;
+    // Soft 2-layer feathered shadow offset slightly downward (+4px) for natural elevation.
+    constexpr int32_t kLayers = 2;
     for (int32_t i = kLayers; i >= 1; --i) {
         const int32_t pad = (spread * i) / kLayers;
-        const uint8_t a = static_cast<uint8_t>((static_cast<uint32_t>(max_alpha) * (kLayers + 1 - i)) / (kLayers * 3));
+        const uint8_t a = static_cast<uint8_t>((static_cast<uint32_t>(max_alpha) * (kLayers + 1 - i)) / (kLayers * 2));
         fill_rounded_rect(x - pad, y - pad / 2 + 4, w + pad * 2, h + pad * 2, radius + pad / 2, rgba(0, 0, 0, a));
     }
 }

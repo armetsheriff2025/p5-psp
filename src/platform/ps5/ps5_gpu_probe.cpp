@@ -8,6 +8,24 @@
 
 #ifdef P5PSP_PLATFORM_PS5
 extern "C" {
+struct Ps5ModuleSegmentInfo {
+    void* address;
+    uint32_t size;
+    int32_t prot;
+};
+
+struct Ps5ModuleInfo {
+    size_t size;
+    char name[256];
+    Ps5ModuleSegmentInfo segments[4];
+    uint32_t segment_count;
+    uint8_t fingerprint[20];
+    uint8_t pad[16];  // Extra safety padding; info.size explicitly set to 0x160 (352 B).
+};
+
+const char* sceKernelGetFsSandboxRandomWord(void);
+int32_t sceKernelGetModuleList(int32_t* handles, size_t max_handles, size_t* actual_count);
+int32_t sceKernelGetModuleInfo(int32_t handle, Ps5ModuleInfo* info);
 int32_t sceKernelLoadStartModule(const char* path,
                                  size_t args,
                                  const void* argp,
@@ -39,9 +57,41 @@ namespace {
     return false;
 }
 
+void log_loaded_modules() noexcept {
+    int32_t handles[64]{};
+    size_t count = 0u;
+    const int32_t rc = sceKernelGetModuleList(handles, 64u, &count);
+    char msg[256];
+    std::snprintf(msg, sizeof(msg), "GPU Probe: GetModuleList rc=0x%08x count=%zu", static_cast<uint32_t>(rc), count);
+    log_info(msg);
+    if (rc != 0) return;
+    for (size_t i = 0u; i < count && i < 64u; ++i) {
+        Ps5ModuleInfo info{};
+        info.size = 0x160u;
+        int32_t irc = sceKernelGetModuleInfo(handles[i], &info);
+        if (irc != 0) {
+            info.size = 0x168u;
+            irc = sceKernelGetModuleInfo(handles[i], &info);
+        }
+        if (irc == 0) {
+            info.name[sizeof(info.name) - 1u] = '\0';
+            std::snprintf(msg, sizeof(msg), "GPU Probe: loaded[%zu] h=0x%x name=%s", i, handles[i], info.name);
+            log_info(msg);
+        } else if (i < 4u) {
+            std::snprintf(msg,
+                          sizeof(msg),
+                          "GPU Probe: loaded[%zu] h=0x%x GetModuleInfo rc=0x%08x",
+                          i,
+                          handles[i],
+                          static_cast<uint32_t>(irc));
+            log_info(msg);
+        }
+    }
+}
+
 void log_available_gpu_sprx(const char* dir) noexcept {
-    static FileEntry entries[128]{};
-    const size_t n = list_directory(dir, entries, 128u);
+    static FileEntry entries[256]{};
+    const size_t n = list_directory(dir, entries, 256u);
     char msg[256];
     std::snprintf(msg, sizeof(msg), "GPU Probe: scan %s -> %zu entries", dir, n);
     log_info(msg);
@@ -49,28 +99,39 @@ void log_available_gpu_sprx(const char* dir) noexcept {
         const char* nm = entries[i].name;
         if (contains_ci(nm, "gl") || contains_ci(nm, "piglet") || contains_ci(nm, "shacc") ||
             contains_ci(nm, "agc") || contains_ci(nm, "gnm") || contains_ci(nm, "vulkan") ||
-            contains_ci(nm, "gpu")) {
+            contains_ci(nm, "gpu") || contains_ci(nm, "video") || contains_ci(nm, "comp")) {
             std::snprintf(msg, sizeof(msg), "GPU Probe: found %s/%s", dir, nm);
             log_info(msg);
         }
     }
 }
 
-int32_t try_load_module_list(const char* const* paths, size_t count, const char** out_path) noexcept {
+int32_t try_load_sprx(const char* rnd, const char* filename, char* out_used, size_t out_cap) noexcept {
+    char cand[4][256]{};
+    size_t count = 0u;
+    if (rnd && rnd[0] != '\0') {
+        std::snprintf(cand[count++], sizeof(cand[0]), "/%s/common/lib/%s", rnd, filename);
+        std::snprintf(cand[count++], sizeof(cand[0]), "/%s/priv/lib/%s", rnd, filename);
+    }
+    std::snprintf(cand[count++], sizeof(cand[0]), "/system/common/lib/%s", filename);
+    std::snprintf(cand[count++], sizeof(cand[0]), "%s", filename);
+
     int32_t last_rc = -1;
     for (size_t i = 0u; i < count; ++i) {
         int32_t mod_res = 0;
-        const int32_t h = sceKernelLoadStartModule(paths[i], 0u, nullptr, 0u, nullptr, &mod_res);
-        char msg[224];
+        const int32_t h = sceKernelLoadStartModule(cand[i], 0u, nullptr, 0u, nullptr, &mod_res);
+        char msg[256];
         std::snprintf(msg,
                       sizeof(msg),
                       "GPU Probe: LoadStartModule(%s) -> rc=0x%08x res=0x%08x",
-                      paths[i],
+                      cand[i],
                       static_cast<uint32_t>(h),
                       static_cast<uint32_t>(mod_res));
         log_info(msg);
         if (h >= 0) {
-            if (out_path) *out_path = paths[i];
+            if (out_used && out_cap > 0u) {
+                std::snprintf(out_used, out_cap, "%s", cand[i]);
+            }
             return h;
         }
         last_rc = h;
@@ -90,30 +151,18 @@ bool resolve_sym(int32_t handle, const char* name, Fn& out_fn) noexcept {
     return false;
 }
 
-void probe_gles_path(Ps5GpuProbeReport& rep) noexcept {
-    const char* gl_paths[] = {
-        "/system/common/lib/libSceGLSlimVSH.sprx",
-        "/system/priv/lib/libSceGLSlimVSH.sprx",
-        "/system/common/lib/libScePigletv2VSH.sprx",
-        "/system/priv/lib/libScePigletv2VSH.sprx",
-        "/system_ex/common_ex/lib/libSceGLSlimVSH.sprx",
-        "/system_ex/common_ex/lib/libScePigletv2VSH.sprx",
-    };
-    const char* loaded_path = nullptr;
-    const int32_t h = try_load_module_list(gl_paths, sizeof(gl_paths) / sizeof(gl_paths[0]), &loaded_path);
+void probe_gles_path(const char* rnd, Ps5GpuProbeReport& rep) noexcept {
+    char loaded_path[256]{};
+    int32_t h = try_load_sprx(rnd, "libSceGLSlimVSH.sprx", loaded_path, sizeof(loaded_path));
+    if (h < 0) {
+        h = try_load_sprx(rnd, "libScePigletv2VSH.sprx", loaded_path, sizeof(loaded_path));
+    }
     rep.gl_load_rc = h;
     if (h < 0) {
         return;
     }
     rep.gl_module_loaded = true;
-
-    // Also try loading Sony's VSH shader compiler SPRX if present.
-    const char* shacc_paths[] = {
-        "/system/common/lib/libSceShaccVSH.sprx",
-        "/system/priv/lib/libSceShaccVSH.sprx",
-        "/system_ex/common_ex/lib/libSceShaccVSH.sprx",
-    };
-    (void)try_load_module_list(shacc_paths, sizeof(shacc_paths) / sizeof(shacc_paths[0]), nullptr);
+    (void)try_load_sprx(rnd, "libSceShaccVSH.sprx", nullptr, 0u);
 
     using EglDisplay = void*;
     using EglConfig = void*;
@@ -172,22 +221,16 @@ void probe_gles_path(Ps5GpuProbeReport& rep) noexcept {
     }
     rep.egl_initialized = true;
     {
-        char msg[160];
-        std::snprintf(msg, sizeof(msg), "GPU Probe: EGL %d.%d initialized (%s)!", maj, min, loaded_path ? loaded_path : "?");
+        char msg[256];
+        std::snprintf(msg, sizeof(msg), "GPU Probe: EGL %d.%d initialized (%s)!", maj, min, loaded_path);
         log_info(msg);
     }
 
     if (p_eglBindAPI) {
-        (void)p_eglBindAPI(0x30A0u);  // EGL_OPENGL_ES_API
+        (void)p_eglBindAPI(0x30A0u);
     }
     const int32_t cfg_attrs[] = {
-        0x3033, 0x0001,  // EGL_SURFACE_TYPE, EGL_PBUFFER_BIT
-        0x3040, 0x0004,  // EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT
-        0x3024, 8,       // EGL_RED_SIZE
-        0x3023, 8,       // EGL_GREEN_SIZE
-        0x3022, 8,       // EGL_BLUE_SIZE
-        0x3021, 8,       // EGL_ALPHA_SIZE
-        0x3038           // EGL_NONE
+        0x3033, 0x0001, 0x3040, 0x0004, 0x3024, 8, 0x3023, 8, 0x3022, 8, 0x3021, 8, 0x3038
     };
     EglConfig cfg = nullptr;
     int32_t num_cfg = 0;
@@ -199,9 +242,9 @@ void probe_gles_path(Ps5GpuProbeReport& rep) noexcept {
         return;
     }
 
-    const int32_t pbuf_attrs[] = {0x3057, 64, 0x3056, 64, 0x3038};  // WIDTH=64, HEIGHT=64
+    const int32_t pbuf_attrs[] = {0x3057, 64, 0x3056, 64, 0x3038};
     EglSurface surf = p_eglCreatePbufferSurface(dpy, cfg, pbuf_attrs);
-    const int32_t ctx_attrs[] = {0x3098, 2, 0x3038};  // EGL_CONTEXT_CLIENT_VERSION=2
+    const int32_t ctx_attrs[] = {0x3098, 2, 0x3038};
     EglContext ctx = p_eglCreateContext(dpy, cfg, nullptr, ctx_attrs);
     if (!surf || !ctx || !p_eglMakeCurrent(dpy, surf, surf, ctx)) {
         rep.egl_error = p_eglGetError();
@@ -285,25 +328,18 @@ void probe_gles_path(Ps5GpuProbeReport& rep) noexcept {
     uint32_t px = 0u;
     p_glReadPixels(32, 32, 1, 1, 0x1908u, 0x1401u, &px);
     rep.gl_sample_pixel = px;
-    const uint32_t g = (px >> 8) & 0xFFu;
-    rep.gl_triangle_verified = (g >= 240u);
-    {
-        char msg[160];
-        std::snprintf(msg,
-                      sizeof(msg),
-                      "GPU Probe: GLES2 triangle render -> pixel=0x%08x verified=%d!",
-                      px,
-                      rep.gl_triangle_verified ? 1 : 0);
-        log_info(msg);
-    }
+    rep.gl_triangle_verified = (((px >> 8) & 0xFFu) >= 240u);
+    char msg[160];
+    std::snprintf(msg,
+                  sizeof(msg),
+                  "GPU Probe: GLES2 triangle render -> pixel=0x%08x verified=%d!",
+                  px,
+                  rep.gl_triangle_verified ? 1 : 0);
+    log_info(msg);
 }
 
-void probe_agc_and_gnm_paths(Ps5GpuProbeReport& rep) noexcept {
-    const char* agc_drv_paths[] = {
-        "/system/common/lib/libSceAgcDriver.sprx",
-        "/system/priv/lib/libSceAgcDriver.sprx",
-    };
-    const int32_t h_drv = try_load_module_list(agc_drv_paths, 2u, nullptr);
+void probe_agc_and_gnm_paths(const char* rnd, Ps5GpuProbeReport& rep) noexcept {
+    const int32_t h_drv = try_load_sprx(rnd, "libSceAgcDriver.sprx", nullptr, 0u);
     rep.agc_driver_rc = h_drv;
     if (h_drv >= 0) {
         rep.agc_driver_loaded = true;
@@ -326,11 +362,7 @@ void probe_agc_and_gnm_paths(Ps5GpuProbeReport& rep) noexcept {
         log_info(msg);
     }
 
-    const char* agc_paths[] = {
-        "/system/common/lib/libSceAgc.sprx",
-        "/system/priv/lib/libSceAgc.sprx",
-    };
-    const int32_t h_agc = try_load_module_list(agc_paths, 2u, nullptr);
+    const int32_t h_agc = try_load_sprx(rnd, "libSceAgc.sprx", nullptr, 0u);
     rep.agc_core_rc = h_agc;
     if (h_agc >= 0) {
         rep.agc_core_loaded = true;
@@ -347,11 +379,7 @@ void probe_agc_and_gnm_paths(Ps5GpuProbeReport& rep) noexcept {
         log_info(msg);
     }
 
-    const char* gnm_paths[] = {
-        "/system/common/lib/libSceGnmDriver.sprx",
-        "/system/priv/lib/libSceGnmDriver.sprx",
-    };
-    const int32_t h_gnm = try_load_module_list(gnm_paths, 2u, nullptr);
+    const int32_t h_gnm = try_load_sprx(rnd, "libSceGnmDriver.sprx", nullptr, 0u);
     rep.gnm_load_rc = h_gnm;
     if (h_gnm >= 0) {
         rep.gnm_loaded = true;
@@ -374,11 +402,25 @@ void probe_agc_and_gnm_paths(Ps5GpuProbeReport& rep) noexcept {
 void run_ps5_gpu_probe(Ps5GpuProbeReport& out_report) noexcept {
     out_report = Ps5GpuProbeReport{};
 #ifdef P5PSP_PLATFORM_PS5
-    log_info("GPU Probe (M5.1): starting isolated PS5 FW 13.60 RDNA2 capability probe...");
-    log_available_gpu_sprx("/system/common/lib");
-    log_available_gpu_sprx("/system/priv/lib");
-    probe_gles_path(out_report);
-    probe_agc_and_gnm_paths(out_report);
+    log_info("GPU Probe (M5.1b): starting sandbox-aware PS5 FW 13.60 RDNA2 probe...");
+    const char* rnd = sceKernelGetFsSandboxRandomWord();
+    {
+        char msg[160];
+        std::snprintf(msg, sizeof(msg), "GPU Probe: sandbox_word='%s'", rnd ? rnd : "(null)");
+        log_info(msg);
+    }
+    log_loaded_modules();
+
+    if (rnd && rnd[0] != '\0') {
+        char d1[128], d2[128];
+        std::snprintf(d1, sizeof(d1), "/%s/common/lib", rnd);
+        std::snprintf(d2, sizeof(d2), "/%s/priv/lib", rnd);
+        log_available_gpu_sprx(d1);
+        log_available_gpu_sprx(d2);
+    }
+
+    probe_gles_path(rnd, out_report);
+    probe_agc_and_gnm_paths(rnd, out_report);
 
     std::snprintf(out_report.summary,
                   sizeof(out_report.summary),
