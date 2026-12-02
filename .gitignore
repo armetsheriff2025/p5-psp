@@ -1,0 +1,30 @@
+# Build trees (host, PS5 cross, PS5 package, P5BREW sample)
+build/
+build-*/
+dist/
+
+# Third-party SDKs / toolchains fetched locally (not redistributed)
+.deps/
+
+# Local secrets / environment
+.env
+
+# Build artifacts
+*.o
+*.a
+*.elf
+*.bin
+*.prx
+*.ffpkg
+*.ffpfsc
+*.pkg
+
+# Retail game images must never be committed (IP hygiene)
+*.iso
+*.cso
+
+# Editor / OS noise
+.DS_Store
+.vscode/
+.idea/
+compile_commands.json
