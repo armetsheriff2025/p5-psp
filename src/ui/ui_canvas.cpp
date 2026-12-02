@@ -104,11 +104,13 @@ struct XmbBackdropJob {
     uint32_t prev_h = 0u;
     uint8_t crossfade = 255u;
     bool show_waves = true;
-    // Precomputed per-column wave centers & widths (2 silk ribbons) so strips do zero trig per pixel!
+    // Precomputed per-column wave centers, heights, and reciprocals (0 divisions per pixel!).
     float wave1_y[UiCanvas::kDefaultWidth]{};
     float wave2_y[UiCanvas::kDefaultWidth]{};
     float wave1_h[UiCanvas::kDefaultWidth]{};
     float wave2_h[UiCanvas::kDefaultWidth]{};
+    float wave1_inv_h[UiCanvas::kDefaultWidth]{};
+    float wave2_inv_h[UiCanvas::kDefaultWidth]{};
 };
 
 void xmb_backdrop_strip_worker(uint32_t strip, void* ctx_ptr) noexcept {
@@ -121,6 +123,10 @@ void xmb_backdrop_strip_worker(uint32_t strip, void* ctx_ptr) noexcept {
 
     const bool has_curr = (job->pic_curr != nullptr && job->curr_w > 1u && job->curr_h > 1u);
     const bool has_prev = (job->pic_prev != nullptr && job->prev_w > 1u && job->prev_h > 1u && job->crossfade < 255u);
+    const uint32_t w_den = (w > 1u) ? (w - 1u) : 1u;
+    const uint32_t h_den = (h > 1u) ? (h - 1u) : 1u;
+    const uint32_t curr_fx_step = has_curr ? (((job->curr_w - 1u) << 16) / w_den) : 0u;
+    const uint32_t prev_fx_step = has_prev ? (((job->prev_w - 1u) << 16) / w_den) : 0u;
 
     for (uint32_t y = y0; y < y1; ++y) {
         const uint32_t yb = tiled ? ps5_y_blk(y) : 0u;
@@ -136,11 +142,9 @@ void xmb_backdrop_strip_worker(uint32_t strip, void* ctx_ptr) noexcept {
                                         static_cast<uint8_t>(grad_b));
 
         // Vertical cinematic vignette: keeps top bright for artwork, deepens smoothly toward bottom action bar.
-        // top y=0: ~190/256 image brightness; y=50%: ~150/256; y=100%: ~48/256 (deep glass readability).
-        const uint32_t y_norm = (y * 256u) / (h > 1u ? (h - 1u) : 1u);
+        const uint32_t y_norm = (y * 256u) / h_den;
         uint32_t vig = 212u;
         if (y_norm < 32u) {
-            // Subtle top bar shade
             vig = 148u + (y_norm * 2u);
         } else if (y_norm > 110u) {
             const uint32_t t = y_norm - 110u;  // 0..146
@@ -148,21 +152,23 @@ void xmb_backdrop_strip_worker(uint32_t strip, void* ctx_ptr) noexcept {
             vig = (212u > drop) ? (212u - drop) : 48u;
         }
 
-        const uint32_t curr_fy = has_curr ? ((y * ((job->curr_h - 1u) << 8)) / (h - 1u)) : 0u;
-        const uint32_t prev_fy = has_prev ? ((y * ((job->prev_h - 1u) << 8)) / (h - 1u)) : 0u;
+        const uint32_t curr_fy = has_curr ? ((y * ((job->curr_h - 1u) << 8)) / h_den) : 0u;
+        const uint32_t prev_fy = has_prev ? ((y * ((job->prev_h - 1u) << 8)) / h_den) : 0u;
         const float fy = static_cast<float>(y);
+        uint32_t curr_fx16 = 0u;
+        uint32_t prev_fx16 = 0u;
 
         for (uint32_t x = 0u; x < w; ++x) {
             uint32_t col = base_grad;
             if (has_curr || has_prev) {
                 uint32_t c_curr = base_grad;
                 if (has_curr) {
-                    const uint32_t fx = (x * ((job->curr_w - 1u) << 8)) / (w - 1u);
-                    c_curr = sample_bilinear(job->pic_curr, job->curr_w, job->curr_h, fx, curr_fy);
+                    c_curr = sample_bilinear(job->pic_curr, job->curr_w, job->curr_h, curr_fx16 >> 8, curr_fy);
+                    curr_fx16 += curr_fx_step;
                 }
                 if (has_prev) {
-                    const uint32_t fx = (x * ((job->prev_w - 1u) << 8)) / (w - 1u);
-                    const uint32_t c_prev = sample_bilinear(job->pic_prev, job->prev_w, job->prev_h, fx, prev_fy);
+                    const uint32_t c_prev = sample_bilinear(job->pic_prev, job->prev_w, job->prev_h, prev_fx16 >> 8, prev_fy);
+                    prev_fx16 += prev_fx_step;
                     col = lerp_rgba(c_prev, c_curr, job->crossfade);
                 } else {
                     col = c_curr;
@@ -170,7 +176,7 @@ void xmb_backdrop_strip_worker(uint32_t strip, void* ctx_ptr) noexcept {
                 // Apply cinematic vignette + slight left-edge darkening for Hero Title legibility.
                 uint32_t lv = vig;
                 if (x < 640u && y > 460u) {
-                    const uint32_t lfade = ((640u - x) * 44u) / 640u;
+                    const uint32_t lfade = ((640u - x) * 35u) >> 9;
                     lv = (lv > lfade + 38u) ? (lv - lfade) : 38u;
                 }
                 const uint32_t ilv = 256u - lv;
@@ -186,11 +192,10 @@ void xmb_backdrop_strip_worker(uint32_t strip, void* ctx_ptr) noexcept {
                 const float h1 = job->wave1_h[x];
                 if (d1 >= -4.0f && d1 <= h1) {
                     if (d1 < 0.0f) {
-                        // Soft anti-aliased glowing top silk edge
                         const uint32_t edge_a = static_cast<uint32_t>((4.0f + d1) * 18.0f);
                         col = add_glow(col, rgba(130, 210, 255), edge_a);
                     } else {
-                        const float u = 1.0f - (d1 / h1);
+                        const float u = 1.0f - (d1 * job->wave1_inv_h[x]);
                         const float falloff = u * u;
                         uint32_t a = static_cast<uint32_t>(falloff * 68.0f);
                         if (d1 < 3.5f) {
@@ -206,7 +211,7 @@ void xmb_backdrop_strip_worker(uint32_t strip, void* ctx_ptr) noexcept {
                         const uint32_t edge_a = static_cast<uint32_t>((4.0f + d2) * 14.0f);
                         col = add_glow(col, rgba(180, 145, 255), edge_a);
                     } else {
-                        const float u = 1.0f - (d2 / h2);
+                        const float u = 1.0f - (d2 * job->wave2_inv_h[x]);
                         const float falloff = u * u;
                         uint32_t a = static_cast<uint32_t>(falloff * 50.0f);
                         if (d2 < 3.0f) {
@@ -593,8 +598,10 @@ void UiCanvas::draw_xmb_backdrop_parallel(float time_sec,
                              core::fmath::vfpu_sin_f(u * 5.4f + t2 * 0.8f) * 0.30f;
             job.wave1_y[x] = hf * (0.43f + 0.085f * s1);
             job.wave1_h[x] = hf * (0.14f + 0.045f * core::fmath::vfpu_sin_f(u * 2.2f + t1 * 0.5f));
+            job.wave1_inv_h[x] = (job.wave1_h[x] > 1.0f) ? (1.0f / job.wave1_h[x]) : 0.0f;
             job.wave2_y[x] = hf * (0.50f + 0.095f * s2);
             job.wave2_h[x] = hf * (0.16f + 0.050f * core::fmath::vfpu_sin_f(u * 1.9f - t2 * 0.6f));
+            job.wave2_inv_h[x] = (job.wave2_h[x] > 1.0f) ? (1.0f / job.wave2_h[x]) : 0.0f;
         }
     }
 
