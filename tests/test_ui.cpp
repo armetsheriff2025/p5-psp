@@ -1,4 +1,6 @@
 #include "test_harness.hpp"
+#include "platform/ps5/ps5_rdna2_gpu.hpp"
+#include "platform/ps5/ps5_rdna2_shaders.hpp"
 #include "ui/ui_anim.hpp"
 #include "ui/ui_canvas.hpp"
 #include "ui/ui_font.hpp"
@@ -221,4 +223,59 @@ P5_TEST(ui_shell_hub_navigation_hover_and_all_hub_renders) {
     auto launch = shell->update_60hz(cross, sfx.get());
     P5_EXPECT_TRUE(launch.action == ShellActionKind::LaunchGame);
     P5_EXPECT_EQ(launch.game_index, 1u);
+}
+
+P5_TEST(rdna2_shaders_and_shell_prerendered_backdrop) {
+    using namespace p5psp::platform::rdna2_shaders;
+
+    // 1. Validate all 3 compiled gfx1013 Wave32 compute kernel binaries.
+    P5_EXPECT_TRUE(kKernel_xmb_backdrop_1080p.isa_dword_count > 64u);
+    P5_EXPECT_EQ(kKernel_xmb_backdrop_1080p.group_x, 8u);
+    P5_EXPECT_EQ(kKernel_xmb_backdrop_1080p.group_y, 8u);
+    P5_EXPECT_EQ(kKernel_xmb_backdrop_1080p.kernarg_size, 64u);
+    P5_EXPECT_TRUE(kKernel_xmb_backdrop_1080p.pgm_rsrc1 != 0u);
+    P5_EXPECT_TRUE(kKernel_xmb_backdrop_1080p.pgm_rsrc2 != 0u);
+
+    P5_EXPECT_TRUE(kKernel_blit_linear_to_ps5_tiled.isa_dword_count > 16u);
+    P5_EXPECT_EQ(kKernel_blit_linear_to_ps5_tiled.group_x, 8u);
+    P5_EXPECT_EQ(kKernel_blit_linear_to_ps5_tiled.group_y, 8u);
+    P5_EXPECT_EQ(kKernel_blit_linear_to_ps5_tiled.kernarg_size, 24u);
+
+    P5_EXPECT_TRUE(kKernel_psp_present_upscale_tiled.isa_dword_count > 64u);
+    P5_EXPECT_EQ(kKernel_psp_present_upscale_tiled.group_x, 8u);
+    P5_EXPECT_EQ(kKernel_psp_present_upscale_tiled.group_y, 8u);
+    P5_EXPECT_EQ(kKernel_psp_present_upscale_tiled.kernarg_size, 56u);
+
+    // 2. Host no-op runtime safety check (Ps5Rdna2Gpu must return false cleanly on host).
+    p5psp::platform::Ps5Rdna2Gpu gpu;
+    P5_EXPECT_TRUE(!gpu.ready());
+    P5_EXPECT_TRUE(!gpu.init());
+    P5_EXPECT_TRUE(!gpu.ready());
+
+    // 3. Verify UiShell::render(..., backdrop_prerendered = true) preserves a pre-rendered
+    //    GPU backdrop pixel in open background space while still drawing UI elements.
+    auto font = std::make_unique<UiFontAtlas>();
+    font->bake();
+    auto shell = std::make_unique<UiShell>();
+    shell->init(ShellSettings{}, false);
+
+    constexpr uint32_t kSentinel = 0xFF332211u;
+    std::vector<uint32_t> fb(1920u * 1080u, kSentinel);
+    UiCanvas canvas;
+    canvas.attach(fb.data(), 1920u, 1080u, SurfaceLayout::LinearRgba8);
+
+    shell->render(canvas, *font, nullptr, /*backdrop_prerendered=*/true);
+    // Open lower-right backdrop margin should retain the GPU-prerendered sentinel pixel.
+    P5_EXPECT_EQ(canvas.get_pixel(1860, 140), kSentinel);
+    // Top bar / UI chrome should have been drawn on top.
+    bool drew_ui = false;
+    for (uint32_t y = 20u; y < 80u && !drew_ui; ++y) {
+        for (uint32_t x = 40u; x < 300u; ++x) {
+            if (canvas.get_pixel(x, y) != kSentinel) {
+                drew_ui = true;
+                break;
+            }
+        }
+    }
+    P5_EXPECT_TRUE(drew_ui);
 }

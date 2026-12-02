@@ -979,8 +979,14 @@ void UiShell::draw_toast(UiCanvas& canvas, const UiFontAtlas& font) const noexce
     font.draw_text_ellipsis(canvas, tx + 30, ty + 48, kTW - 48, toast_sub_, FontSize::Caption, theme::kTextSecondary, false);
 }
 
-void UiShell::draw_boot_splash(UiCanvas& canvas, const UiFontAtlas& font) const noexcept {
-    canvas.draw_xmb_backdrop_parallel(time_sec_, nullptr, 0u, 0u, nullptr, 0u, 0u, 255u, true);
+uint8_t UiShell::pic_fade_u8() const noexcept {
+    return static_cast<uint8_t>(clamp_01(pic_fade_) * 255.0f + 0.5f);
+}
+
+void UiShell::draw_boot_splash(UiCanvas& canvas, const UiFontAtlas& font, bool backdrop_prerendered) const noexcept {
+    if (!backdrop_prerendered) {
+        canvas.draw_xmb_backdrop_parallel(time_sec_, nullptr, 0u, 0u, nullptr, 0u, 0u, 255u, true);
+    }
     const float progress = 1.0f - (static_cast<float>(boot_frames_) / 46.0f);
     const float alpha_f = (progress < 0.7f) ? clamp_01(progress / 0.35f) : clamp_01((1.0f - progress) / 0.3f);
     const uint8_t a = static_cast<uint8_t>(alpha_f * 255.0f);
@@ -993,23 +999,28 @@ void UiShell::draw_boot_splash(UiCanvas& canvas, const UiFontAtlas& font) const 
     font.draw_text_shadow(canvas, (1920 - sw) / 2, 534, sub, FontSize::Body, with_alpha(theme::kAccentPsBlue, a));
 }
 
-void UiShell::render(UiCanvas& canvas, const UiFontAtlas& font, const UiSoundscape* sfx) const noexcept {
+void UiShell::render(UiCanvas& canvas,
+                     const UiFontAtlas& font,
+                     const UiSoundscape* sfx,
+                     bool backdrop_prerendered) const noexcept {
     if (boot_frames_ > 0u) {
-        draw_boot_splash(canvas, font);
+        draw_boot_splash(canvas, font, backdrop_prerendered);
         return;
     }
 
-    const bool show_pic = (hub_ == ConsoleHub::Games);
-    const uint8_t fade_u8 = static_cast<uint8_t>(clamp_01(pic_fade_) * 255.0f + 0.5f);
-    canvas.draw_xmb_backdrop_parallel(time_sec_,
-                                      show_pic ? pic_curr_ : nullptr,
-                                      show_pic ? pic_curr_w_ : 0u,
-                                      show_pic ? pic_curr_h_ : 0u,
-                                      show_pic ? pic_prev_ : nullptr,
-                                      show_pic ? pic_prev_w_ : 0u,
-                                      show_pic ? pic_prev_h_ : 0u,
-                                      fade_u8,
-                                      settings_.show_waves);
+    if (!backdrop_prerendered) {
+        const bool show_pic = (hub_ == ConsoleHub::Games);
+        const uint8_t fade_u8 = pic_fade_u8();
+        canvas.draw_xmb_backdrop_parallel(time_sec_,
+                                          show_pic ? pic_curr_ : nullptr,
+                                          show_pic ? pic_curr_w_ : 0u,
+                                          show_pic ? pic_curr_h_ : 0u,
+                                          show_pic ? pic_prev_ : nullptr,
+                                          show_pic ? pic_prev_w_ : 0u,
+                                          show_pic ? pic_prev_h_ : 0u,
+                                          fade_u8,
+                                          settings_.show_waves);
+    }
 
     draw_top_bar(canvas, font);
 

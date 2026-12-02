@@ -54,6 +54,7 @@ endif()
 
 add_library(p5psp_platform STATIC
     src/platform/pal.cpp
+    src/platform/ps5/ps5_rdna2_gpu.cpp
 )
 
 target_include_directories(p5psp_platform

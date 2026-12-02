@@ -120,7 +120,11 @@ public:
     [[nodiscard]] ShellStepResult update_60hz(const platform::PadState& pad, UiSoundscape* sfx) noexcept;
 
     /// Render the complete 1920x1080 Console OS frame onto canvas (Host linear or PS5 RDNA2-tiled).
-    void render(UiCanvas& canvas, const UiFontAtlas& font, const UiSoundscape* sfx) const noexcept;
+    /// Set backdrop_prerendered=true when the PS5 RDNA2 GPU already rendered the 1080p backdrop into canvas.
+    void render(UiCanvas& canvas,
+                const UiFontAtlas& font,
+                const UiSoundscape* sfx,
+                bool backdrop_prerendered = false) const noexcept;
 
     [[nodiscard]] ConsoleHub active_hub() const noexcept { return hub_; }
     void set_active_hub(ConsoleHub h) noexcept { hub_ = h; }
@@ -128,6 +132,10 @@ public:
     [[nodiscard]] const ShellSettings& settings() const noexcept { return settings_; }
     [[nodiscard]] ShellSettings& settings_mut() noexcept { return settings_; }
     [[nodiscard]] bool in_boot_splash() const noexcept { return boot_frames_ > 0u; }
+    [[nodiscard]] float time_sec() const noexcept { return time_sec_; }
+    [[nodiscard]] uint8_t pic_fade_u8() const noexcept;
+    [[nodiscard]] bool wants_pic_backdrop() const noexcept { return boot_frames_ == 0u && hub_ == ConsoleHub::Games; }
+    [[nodiscard]] bool wants_waves() const noexcept { return boot_frames_ > 0u || settings_.show_waves; }
 
 private:
     void sync_selected_game_config() noexcept;
@@ -139,7 +147,7 @@ private:
     void draw_multiplayer_hub(UiCanvas& canvas, const UiFontAtlas& font) const noexcept;
     void draw_system_hub(UiCanvas& canvas, const UiFontAtlas& font) const noexcept;
     void draw_toast(UiCanvas& canvas, const UiFontAtlas& font) const noexcept;
-    void draw_boot_splash(UiCanvas& canvas, const UiFontAtlas& font) const noexcept;
+    void draw_boot_splash(UiCanvas& canvas, const UiFontAtlas& font, bool backdrop_prerendered) const noexcept;
 
     ConsoleHub hub_ = ConsoleHub::Games;
     ShellSettings settings_{};

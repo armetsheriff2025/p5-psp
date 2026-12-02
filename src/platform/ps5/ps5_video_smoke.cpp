@@ -19,6 +19,7 @@
 #include "core/memory/psp_memory.hpp"
 #include "platform/pal.hpp"
 #include "platform/ps5/ps5_gpu_probe.hpp"
+#include "platform/ps5/ps5_rdna2_gpu.hpp"
 #include "ui/ui_canvas.hpp"
 #include "ui/ui_font.hpp"
 #include "ui/ui_sfx.hpp"
@@ -155,6 +156,9 @@ p5psp::platform::GuestMemoryBlock g_art_mem{};
 LauncherArtCache* g_art_cache = nullptr;
 p5psp::platform::GuestMemoryBlock g_os_mem{};
 ConsoleOsRuntime* g_os = nullptr;
+p5psp::platform::Ps5Rdna2Gpu g_rdna2_gpu{};
+std::uint64_t g_pic_curr_gen = 0u;
+std::uint64_t g_pic_prev_gen = 0u;
 std::array<std::uint32_t, kFrameWidth> g_x_blk{};
 std::array<std::uint32_t, kFrameWidth> g_x_xor{};
 std::array<std::uint32_t, p5psp::gpu::PspGe::kScreenWidth> g_row_rgba{};
@@ -1761,14 +1765,22 @@ void run_live_hle_loop(int video,
             }
 
             if (fullscreen_4x) {
-                if (hd_fb) {
-                    blit_hd_to_1080p_parallel(back_ptr, hd_fb, hd_w);
-                } else if (smooth_fallback) {
-                    blit_psp_4x_fullscreen_smooth(back_ptr, mem, g_hle.display());
-                } else {
-                    blit_psp_4x_fullscreen(back_ptr, mem, g_hle.display());
+                bool gpu_presented = false;
+                if (hd_fb && g_rdna2_gpu.ready()) {
+                    const std::uint32_t hd_h = (hd_w == 960u) ? 544u : (hd_w == 720u ? 408u : 272u);
+                    gpu_presented = g_rdna2_gpu.present_psp_frame_to_videoout(
+                        back_ptr, hd_fb, hd_w, hd_h, hd_w, 0u, 0u, kFrameWidth, kFrameHeight, true, false);
                 }
-                flush_range_parallel(back_ptr, kActiveFrameBytes);
+                if (!gpu_presented) {
+                    if (hd_fb) {
+                        blit_hd_to_1080p_parallel(back_ptr, hd_fb, hd_w);
+                    } else if (smooth_fallback) {
+                        blit_psp_4x_fullscreen_smooth(back_ptr, mem, g_hle.display());
+                    } else {
+                        blit_psp_4x_fullscreen(back_ptr, mem, g_hle.display());
+                    }
+                    flush_range_parallel(back_ptr, kActiveFrameBytes);
+                }
             } else {
                 if (hd_fb) {
                     blit_hd_to_3x_centered_parallel(back_ptr, hd_fb, hd_w);
@@ -2445,6 +2457,12 @@ void refresh_shell_pic1_crossfade(const p5psp::platform::GameEntry* games,
     }
 
     ensure_selected_pic1(games, game_count, selected);
+    ++g_pic_curr_gen;
+    if (g_os->has_prev_pic1) {
+        ++g_pic_prev_gen;
+    } else {
+        g_pic_prev_gen = 0u;
+    }
     g_os->shell.set_backdrop_art(g_art_cache->has_pic1 ? g_art_cache->pic1_rgba : nullptr,
                                  g_art_cache->pic1_w,
                                  g_art_cache->pic1_h,
@@ -2690,6 +2708,9 @@ int main() {
     const SelfTestReport report = run_emulator_self_test();
     p5psp::platform::Ps5GpuProbeReport gpu_probe{};
     p5psp::platform::run_ps5_gpu_probe(gpu_probe);
+    if (gpu_probe.agc_compute_verified) {
+        (void)g_rdna2_gpu.init();
+    }
     (void)p5psp::platform::init_pad();
     p5psp::platform::set_pad_vibration(0u, 0u);
     p5psp::platform::set_pad_lightbar(30u, 110u, 255u);
@@ -2784,7 +2805,8 @@ int main() {
     std::uint64_t ui_frame_counter = 0u;
     char action_line[160]{};
     p5psp::ui::UiCanvas canvas{};
-    canvas.attach(g_os->ui_shadow_fb, kFrameWidth, kFrameHeight, p5psp::ui::SurfaceLayout::LinearRgba8);
+    std::uint32_t* const ui_linear_fb = g_rdna2_gpu.ready() ? g_rdna2_gpu.ui_linear_fb() : g_os->ui_shadow_fb;
+    canvas.attach(ui_linear_fb, kFrameWidth, kFrameHeight, p5psp::ui::SurfaceLayout::LinearRgba8);
 
     notify(report.passed() ? "P5PSP Pro Console OS Ready" : "P5PSP Self-Test Issue");
 
@@ -2869,21 +2891,41 @@ int main() {
         }
 
         const std::uint64_t t_ui0 = p5psp::platform::monotonic_time_us();
-        g_os->shell.render(canvas, g_os->font, &g_os->sfx);
+        bool gpu_bg_ok = false;
+        if (g_rdna2_gpu.ready()) {
+            if (g_os->shell.wants_pic_backdrop() && g_art_cache) {
+                g_rdna2_gpu.sync_ui_backdrop_art(g_art_cache->has_pic1 ? g_art_cache->pic1_rgba : nullptr,
+                                                 g_art_cache->pic1_w,
+                                                 g_art_cache->pic1_h,
+                                                 g_art_cache->has_pic1 ? g_pic_curr_gen : 0u,
+                                                 g_os->has_prev_pic1 ? g_os->prev_pic1_rgba : nullptr,
+                                                 g_os->prev_pic1_w,
+                                                 g_os->prev_pic1_h,
+                                                 g_os->has_prev_pic1 ? g_pic_prev_gen : 0u);
+            } else {
+                g_rdna2_gpu.sync_ui_backdrop_art(nullptr, 0u, 0u, 0u, nullptr, 0u, 0u, 0u);
+            }
+            gpu_bg_ok = g_rdna2_gpu.render_xmb_backdrop_1080p(
+                g_os->shell.time_sec(), g_os->shell.pic_fade_u8(), g_os->shell.wants_waves());
+        }
+        const std::uint64_t t_bg1 = p5psp::platform::monotonic_time_us();
+        g_os->shell.render(canvas, g_os->font, &g_os->sfx, gpu_bg_ok);
         const std::uint64_t t_ui1 = p5psp::platform::monotonic_time_us();
 
         const std::uint32_t back_buf = 1u - active_buf;
         std::uint32_t* back_ptr = (back_buf == 0u) ? frame0 : frame1;
-        blit_linear_1080p_to_ps5_tiled_parallel(back_ptr, g_os->ui_shadow_fb);
+        blit_linear_1080p_to_ps5_tiled_parallel(back_ptr, ui_linear_fb);
         flush_range_parallel(back_ptr, kActiveFrameBytes);
         const std::uint64_t t_ui2 = p5psp::platform::monotonic_time_us();
         if (ui_frame_counter == 60u || (ui_frame_counter % 300u) == 0u) {
-            char ui_perf[128];
+            char ui_perf[160];
             std::snprintf(ui_perf,
                           sizeof(ui_perf),
-                          "UI Perf @%lluF: render=%uus blit=%uus",
+                          "UI Perf @%lluF (%s): gpu_bg=%uus cpu_ui=%uus blit=%uus",
                           static_cast<unsigned long long>(ui_frame_counter),
-                          static_cast<unsigned>(t_ui1 - t_ui0),
+                          gpu_bg_ok ? "RDNA2" : "CPU",
+                          static_cast<unsigned>(t_bg1 - t_ui0),
+                          static_cast<unsigned>(t_ui1 - t_bg1),
                           static_cast<unsigned>(t_ui2 - t_ui1));
             p5psp::platform::log_info(ui_perf);
         }
