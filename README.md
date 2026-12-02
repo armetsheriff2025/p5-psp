@@ -4,7 +4,7 @@
 
 It targets two platforms from a single core codebase:
 1. **PlayStation 5 (Firmware 13.60 jailbreak)** — standalone home-screen title (`PPSA99201`), deployable via FTP to `/data/homebrew/PPSA99201/` (`kstuff-ng` / `etaHEN` / `ShadowMountPlus`) and packageable as `.ffpfsc`.
-2. **macOS / Linux Host** — fast local unit testing (`36/36` tests), retail game headless benchmarking, and visual frame-dump verification.
+2. **macOS / Linux Host** — fast local unit testing (`38/38` tests), retail game headless benchmarking, and visual frame-dump verification.
 
 ---
 
@@ -46,9 +46,10 @@ Pick up directly from here to eliminate the remaining Mission 1 choppiness and e
    - **Done (`M1`) — Zen 2 AVX2 SIMD Rasterizer Kernels:** `#if defined(__AVX2__)` 8-pixel clear rects, 4-pixel standard/additive bloom sprites, and 8-pixel early-Z rejection for 3D spans in `src/core/gpu/psp_ge.cpp`.
    - **Done (`M1`) — Parallel `1.5×` (`720×408`) & Parallel `1×` (`480×272`) Deferred Modes:** Implemented via `PspGe::set_hd_scale(num, den)` + parallel 16-strip RDNA2 tiled blitters (`HD 1.5X` is now the PS5 default; cycle `HD 1.5X -> HD 2X -> 1X PARALLEL` with `Circle` in launcher or `L3` in-game). Ready to measure on PS5 hardware.
    - **Next (`M5`) — PS5 RDNA2 GPU Hardware GE Backend:** Probe `libSceGLSlimVSH.so` / `libSceAgc.so` on FW 13.60 to unlock native `1080p`/`4K` (`< 1 ms` frames).
-2. **P1 — Save Data Persistence (`sceUtilitySavedata`)**
-   - **Current state:** `sceUtilitySavedata*` is only a dialog state-machine stub in `src/core/hle/psp_hle.cpp` — every load/list query reports `NO_DATA` (`0x80110307`) and save requests are acknowledged without writing anything, so progress is lost on exit.
-   - Persist `ms0:/PSP/SAVEDATA/` to writable PS5 storage (`/download0/PSP/SAVEDATA/` or `/data/homebrew/PPSA99201/memstick/PSP/SAVEDATA/`) so games can save progress across launches.
+2. **Done (`M2`) — Save Data Persistence (`sceUtilitySavedata`), Host-Backed `ms0:` & Per-Game Configs**
+   - Atomic `/download0` storage (`write_file_atomic` via temp + `sceKernelFsync` + `sceKernelRename`), host-backed `ms0:/` file & directory I/O with path-traversal protection, full `sceUtilitySavedata` lifecycle (`LOAD`, `SAVE`, `AUTOLOAD`, `AUTOSAVE`, `LIST*`, `FILES`, `SIZES`, `DELETE`), versioned CRC32-validated per-game configs (`config/<DISC_ID>.cfg`), and launcher **L1 Export / R1 Import** backup to `/mnt/usb0/P5PSP_BACKUP/` (or memstick fallback).
+3. **Next (`M3`) — DualSense Pro Controls & In-Game Touchpad Overlay**
+   - Right-stick camera remapping, audio-driven DualSense haptics/lightbar, and an in-game Touchpad quick pause overlay.
 3. **P2 — Media & Broader Retail Compatibility**
    - Add `sceMpeg` (PSM/H.264 FMV video decode) and `sceMp3` stubs/decoders, plus test additional retail PSP ISOs/CSOs and log any unresolved NIDs.
 
@@ -64,7 +65,7 @@ cmake --build build
 ./build/p5psp_tests
 ctest --test-dir build --output-on-failure
 ```
-Current suite: **36/36 tests passing** (`p5psp_unit_tests` + `p5psp_ps5_param_validation`).
+Current suite: **38/38 tests passing** (`p5psp_unit_tests` + `p5psp_ps5_param_validation`).
 
 ### 2. PS5 Cross-Build & Packaging (requires OrbStack Ubuntu VM + `.deps/ps5-payload-sdk`)
 ```bash
@@ -113,6 +114,7 @@ See [docs/PS5_NETWORK_SETUP.md](docs/PS5_NETWORK_SETUP.md) for the full PS5 FW 1
 - **Square:** Toggle default display zoom (`4X Fullscreen 1920×1080` vs `3X Centered 1440×816 + HUD`).
 - **Circle:** Cycle render mode (`HD 1.5X 720×408` → `HD 2X 960×544` → `1X PARALLEL 480×272`).
 - **Triangle:** Rescan game directories.
+- **L1 / R1:** Export / Import persistent saves & per-game configs (`/mnt/usb0/P5PSP_BACKUP/` or memstick fallback).
 
 ### In-Game Controls
 - **DualSense → PSP:** Standard mapping (D-Pad, Left Stick, Cross/Circle/Square/Triangle, L1/R1, Options → Start, Create/Touchpad → Select).

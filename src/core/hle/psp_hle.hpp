@@ -12,6 +12,7 @@
 #include "core/loader/elf_loader.hpp"
 #include "core/loader/iso_loader.hpp"
 #include "core/memory/psp_memory.hpp"
+#include "platform/pal.hpp"
 
 namespace p5psp::hle {
 
@@ -175,6 +176,8 @@ private:
     struct OpenFile {
         bool used = false;
         bool is_iso = false;
+        bool is_host_file = false;
+        bool is_host_dir = false;
         bool async_pending = false;
         bool async_close_on_wait = false;
         bool is_block_device = false;
@@ -182,6 +185,10 @@ private:
         uint32_t pgd_base_offset = 0u;
         core::KirkEngine::PgdHeaderInfo pgd{};
         core::IsoFileLocation iso_loc{};
+        platform::FileStream host_fs{};
+        uint32_t host_open_flags = 0u;
+        uint32_t dir_index = 0u;
+        char host_path[256]{};
         uint32_t cursor = 0u;
         int64_t async_result = 0;
     };
@@ -237,6 +244,7 @@ private:
     void wake_mbx_waiters(core::PspMemory& mem, int32_t mbx_uid) noexcept;
     void wake_thread_end_waiters(int32_t finished_uid) noexcept;
     bool init_pgd_on_file(OpenFile& f, const uint8_t* optional_key, uint32_t base_offset) noexcept;
+    void handle_savedata_update(core::PspMemory& mem) noexcept;
     bool read_raw_iso_slice(const core::IsoFileLocation& loc,
                             uint32_t file_offset,
                             uint8_t* dst,

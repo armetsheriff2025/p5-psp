@@ -73,6 +73,14 @@ struct FileStream {
     uint64_t size = 0u;
 };
 
+enum FileOpenFlag : uint32_t {
+    kFileOpenRead   = 0x01u,
+    kFileOpenWrite  = 0x02u,
+    kFileOpenCreate = 0x04u,
+    kFileOpenTrunc  = 0x08u,
+    kFileOpenAppend = 0x10u,
+};
+
 /// Return runtime capabilities for the active host (macOS/Linux) or PS5 Prospero target.
 [[nodiscard]] PlatformCapabilities query_capabilities() noexcept;
 
@@ -175,8 +183,43 @@ void shutdown_worker_pool() noexcept;
                                          uint8_t* dst,
                                          size_t len) noexcept;
 
-/// Close a stream opened by open_file_stream().
+/// Close a stream opened by open_file_stream() or open_rw_file_stream().
 void close_file_stream(FileStream& fs) noexcept;
+
+/// Return writable persistent storage root ("/download0" on PS5; default "./p5psp_data" on host).
+[[nodiscard]] const char* persistent_root_dir() noexcept;
+
+/// Override persistent storage root directory (used by host tests / CLI).
+void set_persistent_root_dir(const char* dir) noexcept;
+
+/// Create dir_path and any missing parent directories.
+bool make_directory_recursive(const char* dir_path) noexcept;
+
+/// Query whether path exists, whether it is a directory, and its byte size (if regular file).
+[[nodiscard]] bool file_stat(const char* path,
+                             uint64_t* out_size = nullptr,
+                             bool* out_is_dir = nullptr) noexcept;
+
+/// Atomically write data[0..size) to path via <path>.tmp + fsync + rename (creating parent dirs).
+bool write_file_atomic(const char* path, const uint8_t* data, size_t size) noexcept;
+
+/// Delete a regular file, remove an empty directory, or rename a file/directory.
+bool delete_file(const char* path) noexcept;
+bool remove_directory(const char* path) noexcept;
+bool rename_file(const char* old_path, const char* new_path) noexcept;
+
+/// Open a persistent read/write file handle using FileOpenFlag bits (for ms0: HLE file I/O).
+[[nodiscard]] FileStream open_rw_file_stream(const char* path, uint32_t open_flags) noexcept;
+
+/// Write len bytes at offset into a stream opened by open_rw_file_stream(); updates fs.size on growth.
+[[nodiscard]] size_t write_file_stream_at(FileStream& fs,
+                                          uint64_t offset,
+                                          const uint8_t* src,
+                                          size_t len) noexcept;
+
+/// Recursively copy files/subdirectories from src_dir into dst_dir (bounded depth, zero heap).
+/// Returns number of files successfully copied.
+size_t copy_directory_tree(const char* src_dir, const char* dst_dir, uint32_t max_depth = 6u) noexcept;
 
 /// Check whether a filename ends with a PSP runnable/disc extension (.iso/.cso/.pbp/.elf/.prx).
 [[nodiscard]] bool is_psp_game_filename(const char* name) noexcept;

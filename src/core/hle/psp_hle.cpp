@@ -64,6 +64,81 @@ const char* strip_disc_prefix(const char* path) noexcept {
     return p;
 }
 
+[[nodiscard]] bool is_ms0_path(const char* path) noexcept {
+    if (!path) {
+        return false;
+    }
+    auto eq_ci = [](const char* a, const char* b, size_t n) noexcept -> bool {
+        for (size_t i = 0u; i < n; ++i) {
+            char ca = a[i];
+            char cb = b[i];
+            if (ca >= 'A' && ca <= 'Z') ca = static_cast<char>(ca + ('a' - 'A'));
+            if (cb >= 'A' && cb <= 'Z') cb = static_cast<char>(cb + ('a' - 'A'));
+            if (ca != cb) return false;
+        }
+        return true;
+    };
+    return (std::strlen(path) >= 4u && eq_ci(path, "ms0:", 4u)) ||
+           (std::strlen(path) >= 7u && eq_ci(path, "fatms0:", 7u));
+}
+
+/// Sanitize a guest ms0:/... path into <persistent_root>/memstick/<rel>, rejecting any ".." traversal.
+[[nodiscard]] bool resolve_ms0_host_path(const char* guest_path, char* out_host, size_t out_cap) noexcept {
+    if (!is_ms0_path(guest_path) || !out_host || out_cap < 32u) {
+        return false;
+    }
+    const char* p = std::strchr(guest_path, ':');
+    if (!p) {
+        return false;
+    }
+    ++p;
+    while (*p == '/' || *p == '\\') {
+        ++p;
+    }
+
+    char clean[200]{};
+    size_t clen = 0u;
+    size_t seg_start = 0u;
+    for (size_t i = 0u; ; ++i) {
+        const char ch = p[i];
+        const bool is_sep = (ch == '/' || ch == '\\' || ch == '\0');
+        if (is_sep) {
+            const size_t seg_len = clen - seg_start;
+            if (seg_len == 2u && clean[seg_start] == '.' && clean[seg_start + 1u] == '.') {
+                return false;  // Reject directory traversal.
+            }
+            if (seg_len == 1u && clean[seg_start] == '.') {
+                clen = seg_start;
+            }
+            if (ch == '\0') {
+                break;
+            }
+            if (clen > 0u && clean[clen - 1u] != '/') {
+                if (clen + 1u >= sizeof(clean)) {
+                    return false;
+                }
+                clean[clen++] = '/';
+            }
+            seg_start = clen;
+        } else {
+            if (clen + 1u >= sizeof(clean)) {
+                return false;
+            }
+            clean[clen++] = ch;
+        }
+    }
+    while (clen > 0u && clean[clen - 1u] == '/') {
+        --clen;
+    }
+    clean[clen] = '\0';
+
+    const char* root = platform::persistent_root_dir();
+    const int n = (clen > 0u)
+                      ? std::snprintf(out_host, out_cap, "%s/memstick/%s", root, clean)
+                      : std::snprintf(out_host, out_cap, "%s/memstick", root);
+    return n > 0 && static_cast<size_t>(n) < out_cap;
+}
+
 }  // namespace
 
 CtrlSnapshot map_pad_to_psp_ctrl(const platform::PadState& pad) noexcept {
@@ -94,6 +169,11 @@ void PspHleKernel::reset(core::PspMemory& mem) noexcept {
     mem_blocks_.fill(MemBlock{});
     threads_.fill(HleThread{});
     syncs_.fill(SyncObject{});
+    for (auto& f : files_) {
+        if (f.used && f.is_host_file) {
+            platform::close_file_stream(f.host_fs);
+        }
+    }
     files_.fill(OpenFile{});
     audio_channels_.fill(AudioChannel{});
     audio_mix_bus_.fill(0);
@@ -1676,6 +1756,52 @@ bool PspHleKernel::dispatch_nid(core::AllegrexState& st,
             return done;
         };
 
+        auto read_host_bytes = [&](OpenFile& f, uint32_t dst_va, uint32_t len) noexcept -> uint32_t {
+            if (!f.is_host_file || f.host_fs.handle < 0 || len == 0u || f.cursor >= f.host_fs.size) {
+                return 0u;
+            }
+            const uint32_t avail = static_cast<uint32_t>(
+                std::min<uint64_t>(f.host_fs.size - f.cursor, 0xFFFFFFFFULL));
+            const uint32_t to_read = std::min(len, avail);
+            uint8_t buf[2048]{};
+            uint32_t done = 0u;
+            while (done < to_read) {
+                const uint32_t chunk = std::min<uint32_t>(to_read - done, sizeof(buf));
+                if (!platform::read_file_stream_at(&f.host_fs, static_cast<uint64_t>(f.cursor) + done, buf, chunk)) {
+                    break;
+                }
+                write_guest_bytes(dst_va + done, buf, chunk);
+                done += chunk;
+            }
+            f.cursor += done;
+            return done;
+        };
+
+        auto write_host_bytes = [&](OpenFile& f, uint32_t src_va, uint32_t len) noexcept -> uint32_t {
+            if (!f.is_host_file || f.host_fs.handle < 0 || len == 0u) {
+                return 0u;
+            }
+            if ((f.host_open_flags & platform::kFileOpenAppend) != 0u) {
+                f.cursor = static_cast<uint32_t>(std::min<uint64_t>(f.host_fs.size, 0xFFFFFFFFULL));
+            }
+            uint8_t buf[2048]{};
+            uint32_t done = 0u;
+            while (done < len) {
+                const uint32_t chunk = std::min<uint32_t>(len - done, sizeof(buf));
+                for (uint32_t i = 0u; i < chunk; ++i) {
+                    buf[i] = mem.is_valid_range(src_va + done + i, 1u) ? mem.read8(src_va + done + i) : 0u;
+                }
+                const size_t w = platform::write_file_stream_at(
+                    f.host_fs, static_cast<uint64_t>(f.cursor) + done, buf, chunk);
+                done += static_cast<uint32_t>(w);
+                if (w < chunk) {
+                    break;
+                }
+            }
+            f.cursor += done;
+            return done;
+        };
+
         switch (nid) {
             case 0x109F50BCu:  // sceIoOpen(file, flags, mode)
             case 0x89AA9906u: {  // sceIoOpenAsync(file, flags, mode)
@@ -1683,6 +1809,39 @@ bool PspHleKernel::dispatch_nid(core::AllegrexState& st,
                 const bool is_encrypt = (a1 & 0x40000000u) != 0u;
                 char path[256]{};
                 read_guest_cstr(mem, a0, path, sizeof(path));
+                char host_path[256]{};
+                if (resolve_ms0_host_path(path, host_path, sizeof(host_path))) {
+                    uint32_t pal_flags = 0u;
+                    if ((a1 & 0x0001u) != 0u) pal_flags |= platform::kFileOpenRead;
+                    if ((a1 & 0x0002u) != 0u) pal_flags |= platform::kFileOpenWrite;
+                    if (pal_flags == 0u) pal_flags = platform::kFileOpenRead;
+                    if ((a1 & 0x0100u) != 0u) pal_flags |= platform::kFileOpenAppend;
+                    if ((a1 & 0x0200u) != 0u) pal_flags |= platform::kFileOpenCreate;
+                    if ((a1 & 0x0400u) != 0u) pal_flags |= platform::kFileOpenTrunc;
+                    platform::FileStream fs = platform::open_rw_file_stream(host_path, pal_flags);
+                    if (fs.handle >= 0) {
+                        for (size_t fd = 3u; fd < kMaxOpenFiles; ++fd) {
+                            if (!files_[fd].used) {
+                                files_[fd] = OpenFile{};
+                                files_[fd].used = true;
+                                files_[fd].is_host_file = true;
+                                files_[fd].host_fs = fs;
+                                files_[fd].host_open_flags = pal_flags;
+                                files_[fd].cursor = ((pal_flags & platform::kFileOpenAppend) != 0u)
+                                                        ? static_cast<uint32_t>(std::min<uint64_t>(fs.size, 0xFFFFFFFFULL))
+                                                        : 0u;
+                                std::snprintf(files_[fd].host_path, sizeof(files_[fd].host_path), "%s", host_path);
+                                files_[fd].async_pending = is_async;
+                                files_[fd].async_result = static_cast<int64_t>(fd);
+                                st.set_reg(2u, static_cast<uint32_t>(fd));
+                                return true;
+                            }
+                        }
+                        platform::close_file_stream(fs);
+                    }
+                    st.set_reg(2u, kPspErrFileNotFound);
+                    return true;
+                }
                 if (disc_iso_ && disc_iso_->is_open() &&
                     (std::strncmp(path, "disc0:", 6u) == 0 || std::strncmp(path, "umd0:", 5u) == 0 ||
                      std::strncmp(path, "PSP_GAME", 8u) == 0 || path[0] == '/')) {
@@ -1725,8 +1884,11 @@ bool PspHleKernel::dispatch_nid(core::AllegrexState& st,
                 return true;
             }
             case 0x810C4BC3u:  // sceIoClose
-                if (a0 >= 3u && a0 < kMaxOpenFiles) {
-                    files_[a0].used = false;
+                if (a0 >= 3u && a0 < kMaxOpenFiles && files_[a0].used) {
+                    if (files_[a0].is_host_file) {
+                        platform::close_file_stream(files_[a0].host_fs);
+                    }
+                    files_[a0] = OpenFile{};
                 }
                 st.set_reg(2u, 0u);
                 return true;
@@ -1740,7 +1902,9 @@ bool PspHleKernel::dispatch_nid(core::AllegrexState& st,
                 return true;
             case 0x6A638D83u: {  // sceIoRead(fd, data, size)
                 if (a0 >= 3u && a0 < kMaxOpenFiles && files_[a0].used) {
-                    const uint32_t done = read_iso_bytes(files_[a0], a1, a2);
+                    const uint32_t done = files_[a0].is_host_file
+                                              ? read_host_bytes(files_[a0], a1, a2)
+                                              : read_iso_bytes(files_[a0], a1, a2);
                     st.set_reg(2u, done);
                     return true;
                 }
@@ -1749,7 +1913,9 @@ bool PspHleKernel::dispatch_nid(core::AllegrexState& st,
             }
             case 0xA0B5A7C2u: {  // sceIoReadAsync(fd, data, size)
                 if (a0 >= 3u && a0 < kMaxOpenFiles && files_[a0].used) {
-                    const uint32_t done = read_iso_bytes(files_[a0], a1, a2);
+                    const uint32_t done = files_[a0].is_host_file
+                                              ? read_host_bytes(files_[a0], a1, a2)
+                                              : read_iso_bytes(files_[a0], a1, a2);
                     files_[a0].async_pending = true;
                     files_[a0].async_result = static_cast<int64_t>(done);
                     st.set_reg(2u, 0u);
@@ -1758,7 +1924,20 @@ bool PspHleKernel::dispatch_nid(core::AllegrexState& st,
                 st.set_reg(2u, kPspErrInvalidUid);
                 return true;
             }
-            case 0x42EC03ACu: {  // sceIoWrite(fd, data, size)
+            case 0x42EC03ACu:    // sceIoWrite(fd, data, size)
+            case 0x0FACAB19u: {  // sceIoWriteAsync(fd, data, size)
+                const bool is_async = (nid == 0x0FACAB19u);
+                if (a0 >= 3u && a0 < kMaxOpenFiles && files_[a0].used && files_[a0].is_host_file) {
+                    const uint32_t done = write_host_bytes(files_[a0], a1, a2);
+                    if (is_async) {
+                        files_[a0].async_pending = true;
+                        files_[a0].async_result = static_cast<int64_t>(done);
+                        st.set_reg(2u, 0u);
+                    } else {
+                        st.set_reg(2u, done);
+                    }
+                    return true;
+                }
                 if ((a0 == 1u || a0 == 2u) && a2 > 0u) {
                     char msg[128]{};
                     const size_t n = std::min<size_t>(a2, sizeof(msg) - 1u);
@@ -1770,7 +1949,7 @@ bool PspHleKernel::dispatch_nid(core::AllegrexState& st,
                     }
                     log_line(msg);
                 }
-                st.set_reg(2u, a2);
+                st.set_reg(2u, is_async ? 0u : a2);
                 return true;
             }
             case 0x68963324u:  // sceIoLseek32(fd, offset, whence)
@@ -1778,7 +1957,9 @@ bool PspHleKernel::dispatch_nid(core::AllegrexState& st,
                 const bool is_async = (nid == 0x1B385D8Fu);
                 if (a0 >= 3u && a0 < kMaxOpenFiles && files_[a0].used) {
                     auto& f = files_[a0];
-                    const uint32_t logical_size = (f.is_pgd && f.pgd.valid) ? f.pgd.data_size : f.iso_loc.size;
+                    const uint32_t logical_size = f.is_host_file
+                                                      ? static_cast<uint32_t>(std::min<uint64_t>(f.host_fs.size, 0xFFFFFFFFULL))
+                                                      : ((f.is_pgd && f.pgd.valid) ? f.pgd.data_size : f.iso_loc.size);
                     const int32_t off = static_cast<int32_t>(a1);
                     int64_t next = f.cursor;
                     if (a2 == 0u) next = off;
@@ -1802,7 +1983,9 @@ bool PspHleKernel::dispatch_nid(core::AllegrexState& st,
                 const bool is_async = (nid == 0x71B19E77u);
                 if (a0 >= 3u && a0 < kMaxOpenFiles && files_[a0].used) {
                     auto& f = files_[a0];
-                    const uint32_t logical_size = (f.is_pgd && f.pgd.valid) ? f.pgd.data_size : f.iso_loc.size;
+                    const uint32_t logical_size = f.is_host_file
+                                                      ? static_cast<uint32_t>(std::min<uint64_t>(f.host_fs.size, 0xFFFFFFFFULL))
+                                                      : ((f.is_pgd && f.pgd.valid) ? f.pgd.data_size : f.iso_loc.size);
                     const int64_t off = static_cast<int64_t>(a2) | (static_cast<int64_t>(static_cast<int32_t>(a3)) << 32);
                     int64_t next = f.cursor;
                     if (t0 == 0u) next = off;
@@ -1837,8 +2020,10 @@ bool PspHleKernel::dispatch_nid(core::AllegrexState& st,
                     }
                     f.async_pending = false;
                     if (f.async_close_on_wait) {
-                        f.used = false;
-                        f.async_close_on_wait = false;
+                        if (f.is_host_file) {
+                            platform::close_file_stream(f.host_fs);
+                        }
+                        f = OpenFile{};
                     }
                     st.set_reg(2u, 0u);
                     return true;
@@ -1849,6 +2034,24 @@ bool PspHleKernel::dispatch_nid(core::AllegrexState& st,
             case 0xACE946E8u: {  // sceIoGetstat(file, SceIoStat* stat)
                 char path[256]{};
                 read_guest_cstr(mem, a0, path, sizeof(path));
+                char host_path[256]{};
+                if (resolve_ms0_host_path(path, host_path, sizeof(host_path))) {
+                    uint64_t fsize = 0u;
+                    bool is_dir = false;
+                    if (platform::file_stat(host_path, &fsize, &is_dir)) {
+                        if (a1 != 0u && mem.is_valid_range(a1, 0x58u)) {
+                            for (uint32_t off = 0u; off < 0x58u; off += 4u) mem.write32(a1 + off, 0u);
+                            mem.write32(a1 + 0x00u, is_dir ? 0x11FFu : 0x21FFu);
+                            mem.write32(a1 + 0x04u, is_dir ? 0x10u : 0x20u);
+                            mem.write32(a1 + 0x08u, static_cast<uint32_t>(fsize & 0xFFFFFFFFULL));
+                            mem.write32(a1 + 0x0Cu, static_cast<uint32_t>(fsize >> 32));
+                        }
+                        st.set_reg(2u, 0u);
+                        return true;
+                    }
+                    st.set_reg(2u, kPspErrFileNotFound);
+                    return true;
+                }
                 if (disc_iso_ && disc_iso_->is_open() &&
                     (std::strncmp(path, "disc0:", 6u) == 0 || std::strncmp(path, "PSP_GAME", 8u) == 0)) {
                     const char* rel = strip_disc_prefix(path);
@@ -1867,6 +2070,94 @@ bool PspHleKernel::dispatch_nid(core::AllegrexState& st,
                     }
                 }
                 st.set_reg(2u, kPspErrFileNotFound);
+                return true;
+            }
+            case 0x06A70004u: {  // sceIoMkdir(dir, mode)
+                char path[256]{};
+                read_guest_cstr(mem, a0, path, sizeof(path));
+                char host_path[256]{};
+                if (resolve_ms0_host_path(path, host_path, sizeof(host_path))) {
+                    st.set_reg(2u, platform::make_directory_recursive(host_path) ? 0u : kPspErrFileNotFound);
+                    return true;
+                }
+                st.set_reg(2u, 0u);
+                return true;
+            }
+            case 0xF27A9C51u: {  // sceIoRemove(file)
+                char path[256]{};
+                read_guest_cstr(mem, a0, path, sizeof(path));
+                char host_path[256]{};
+                if (resolve_ms0_host_path(path, host_path, sizeof(host_path))) {
+                    st.set_reg(2u, platform::delete_file(host_path) ? 0u : kPspErrFileNotFound);
+                    return true;
+                }
+                st.set_reg(2u, kPspErrFileNotFound);
+                return true;
+            }
+            case 0x1117C65Fu: {  // sceIoRmdir(dir)
+                char path[256]{};
+                read_guest_cstr(mem, a0, path, sizeof(path));
+                char host_path[256]{};
+                if (resolve_ms0_host_path(path, host_path, sizeof(host_path))) {
+                    st.set_reg(2u, platform::remove_directory(host_path) ? 0u : kPspErrFileNotFound);
+                    return true;
+                }
+                st.set_reg(2u, kPspErrFileNotFound);
+                return true;
+            }
+            case 0xB29DDF9Cu: {  // sceIoDopen(dirname)
+                char path[256]{};
+                read_guest_cstr(mem, a0, path, sizeof(path));
+                char host_path[256]{};
+                bool is_dir = false;
+                if (resolve_ms0_host_path(path, host_path, sizeof(host_path)) &&
+                    platform::file_stat(host_path, nullptr, &is_dir) && is_dir) {
+                    for (size_t fd = 3u; fd < kMaxOpenFiles; ++fd) {
+                        if (!files_[fd].used) {
+                            files_[fd] = OpenFile{};
+                            files_[fd].used = true;
+                            files_[fd].is_host_dir = true;
+                            files_[fd].dir_index = 0u;
+                            std::snprintf(files_[fd].host_path, sizeof(files_[fd].host_path), "%s", host_path);
+                            st.set_reg(2u, static_cast<uint32_t>(fd));
+                            return true;
+                        }
+                    }
+                }
+                st.set_reg(2u, kPspErrFileNotFound);
+                return true;
+            }
+            case 0xE3EB004Cu: {  // sceIoDread(fd, SceIoDirent* dir)
+                if (a0 >= 3u && a0 < kMaxOpenFiles && files_[a0].used && files_[a0].is_host_dir) {
+                    platform::FileEntry entries[48];
+                    const size_t n = platform::list_directory(files_[a0].host_path, entries, 48u);
+                    if (files_[a0].dir_index < n) {
+                        const auto& e = entries[files_[a0].dir_index++];
+                        if (a1 != 0u && mem.is_valid_range(a1, 0x160u)) {
+                            for (uint32_t off = 0u; off < 0x160u; off += 4u) mem.write32(a1 + off, 0u);
+                            uint64_t fsize = 0u;
+                            bool is_dir = e.is_dir;
+                            (void)platform::file_stat(e.full_path, &fsize, &is_dir);
+                            mem.write32(a1 + 0x00u, is_dir ? 0x11FFu : 0x21FFu);
+                            mem.write32(a1 + 0x04u, is_dir ? 0x10u : 0x20u);
+                            mem.write32(a1 + 0x08u, static_cast<uint32_t>(fsize & 0xFFFFFFFFULL));
+                            mem.write32(a1 + 0x0Cu, static_cast<uint32_t>(fsize >> 32));
+                            write_guest_cstr(mem, a1 + 0x58u, e.name, 256u);
+                        }
+                        st.set_reg(2u, 1u);
+                        return true;
+                    }
+                    st.set_reg(2u, 0u);
+                    return true;
+                }
+                st.set_reg(2u, 0u);
+                return true;
+            }
+            case 0xEB092469u: {  // sceIoDclose(fd)
+                if (a0 >= 3u && a0 < kMaxOpenFiles && files_[a0].used && files_[a0].is_host_dir) {
+                    files_[a0] = OpenFile{};
+                }
+                st.set_reg(2u, 0u);
                 return true;
             }
             case 0x54F5FB11u: {  // sceIoDevctl(dev, cmd, indata, inlen, outdata, outlen)
@@ -1921,7 +2212,21 @@ bool PspHleKernel::dispatch_nid(core::AllegrexState& st,
                 st.set_reg(2u, 0u);
                 return true;
             }
-            case 0x779103A0u:  // sceIoRename
+            case 0x779103A0u: {  // sceIoRename(oldname, newname)
+                char old_guest[256]{};
+                char new_guest[256]{};
+                char old_host[256]{};
+                char new_host[256]{};
+                read_guest_cstr(mem, a0, old_guest, sizeof(old_guest));
+                read_guest_cstr(mem, a1, new_guest, sizeof(new_guest));
+                if (resolve_ms0_host_path(old_guest, old_host, sizeof(old_host)) &&
+                    resolve_ms0_host_path(new_guest, new_host, sizeof(new_host))) {
+                    st.set_reg(2u, platform::rename_file(old_host, new_host) ? 0u : kPspErrFileNotFound);
+                    return true;
+                }
+                st.set_reg(2u, 0u);
+                return true;
+            }
             case 0xB293727Fu:  // sceIoChangeAsyncPriority
             case 0xA12A0514u:  // sceIoSetAsyncCallback
             case 0xE8BC6571u:  // sceIoCancel
@@ -2405,14 +2710,7 @@ bool PspHleKernel::dispatch_nid(core::AllegrexState& st,
                 return true;
             case 0xD4B95FFBu:  // sceUtilitySavedataUpdate
                 if (util_savedata_status_ == 2) {
-                    // Report NO_DATA (0x80110307) on load/list queries so game proceeds cleanly to New Game!
-                    if (util_savedata_param_ != 0u && mem.is_valid_range(util_savedata_param_ + 0x34u, 4u)) {
-                        const uint32_t mode = mem.read32(util_savedata_param_ + 0x30u);
-                        const uint32_t res = (mode == 0u || mode == 2u || mode == 4u || mode == 10u || mode == 12u)
-                                                 ? 0x80110307u
-                                                 : 0u;
-                        mem.write32(util_savedata_param_ + 0x2Cu, res);  // base.result
-                    }
+                    handle_savedata_update(mem);
                     util_savedata_status_ = 3;
                 }
                 st.set_reg(2u, 0u);
@@ -2432,8 +2730,8 @@ bool PspHleKernel::dispatch_nid(core::AllegrexState& st,
                 return true;
             case 0x95FC253Bu:  // sceUtilityMsgDialogUpdate
                 if (util_msgdialog_status_ == 2) {
-                    if (util_msgdialog_param_ != 0u && mem.is_valid_range(util_msgdialog_param_ + 0x30u, 4u)) {
-                        mem.write32(util_msgdialog_param_ + 0x2Cu, 0u);
+                    if (util_msgdialog_param_ != 0u && mem.is_valid_range(util_msgdialog_param_ + 0x20u, 4u)) {
+                        mem.write32(util_msgdialog_param_ + 0x1Cu, 0u);  // base.result
                     }
                     util_msgdialog_status_ = 3;
                 }
@@ -2851,6 +3149,350 @@ bool PspHleKernel::dispatch_nid(core::AllegrexState& st,
     }
 
     return false;
+}
+
+void PspHleKernel::handle_savedata_update(core::PspMemory& mem) noexcept {
+    constexpr uint32_t kErrLoadNoData = 0x80110307u;
+    constexpr uint32_t kErrSaveWrite = 0x80110381u;
+    constexpr uint32_t kErrDeleteNoData = 0x80110347u;
+    constexpr uint32_t kErrSizesNoData = 0x801103C7u;
+    constexpr uint32_t kSfoMetaSize = 0x504u;  // title[128] + savedataTitle[128] + detail[1024] + parental[4]
+    constexpr uint32_t kMaxSaveDataBytes = 4u * 1024u * 1024u;
+
+    const uint32_t p = util_savedata_param_;
+    if (p == 0u || !mem.is_valid_range(p, 0x80u)) {
+        return;
+    }
+
+    const uint32_t param_size = mem.read32(p + 0x00u);
+    const uint32_t mode = mem.read32(p + 0x30u);
+
+    auto sanitize_token = [](const char* src, char* dst, size_t cap) noexcept {
+        size_t o = 0u;
+        for (size_t i = 0u; src[i] != '\0' && o + 1u < cap; ++i) {
+            const char c = src[i];
+            if (c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|') {
+                continue;
+            }
+            if (c == '.' && i + 1u < cap && src[i + 1u] == '.') {
+                continue;
+            }
+            dst[o++] = c;
+        }
+        dst[o] = '\0';
+    };
+
+    char raw_game[14]{};
+    char raw_save[21]{};
+    char raw_file[14]{};
+    read_guest_cstr(mem, p + 0x3Cu, raw_game, sizeof(raw_game));
+    read_guest_cstr(mem, p + 0x4Cu, raw_save, sizeof(raw_save));
+    read_guest_cstr(mem, p + 0x64u, raw_file, sizeof(raw_file));
+
+    char game_name[16]{};
+    char save_name[24]{};
+    char file_name[16]{};
+    sanitize_token(raw_game, game_name, sizeof(game_name));
+    if (game_name[0] == '\0') {
+        std::snprintf(game_name, sizeof(game_name), "P5PSP0000");
+    }
+    if (std::strcmp(raw_save, "<>") != 0) {
+        sanitize_token(raw_save, save_name, sizeof(save_name));
+    }
+    sanitize_token(raw_file, file_name, sizeof(file_name));
+    if (file_name[0] == '\0') {
+        std::snprintf(file_name, sizeof(file_name), "DATA.BIN");
+    }
+
+    const uint32_t save_list_va = mem.read32(p + 0x60u);
+    const uint32_t data_buf_va = mem.read32(p + 0x74u);
+    const uint32_t data_buf_size = mem.read32(p + 0x78u);
+    const uint32_t data_size = mem.read32(p + 0x7Cu);
+
+    const char* root = platform::persistent_root_dir();
+    char savedata_root[256]{};
+    std::snprintf(savedata_root, sizeof(savedata_root), "%s/memstick/PSP/SAVEDATA", root);
+
+    auto build_slot_paths = [&](const char* slot_name,
+                                char* out_dir,
+                                size_t dir_cap,
+                                char* out_data_file,
+                                size_t file_cap,
+                                char* out_meta_file,
+                                size_t meta_cap) noexcept {
+        std::snprintf(out_dir, dir_cap, "%s/%s%s", savedata_root, game_name, slot_name);
+        std::snprintf(out_data_file, file_cap, "%s/%s", out_dir, file_name);
+        std::snprintf(out_meta_file, meta_cap, "%s/PARAM.SFO.meta", out_dir);
+    };
+
+    const bool is_load_mode = (mode == 0u || mode == 2u || mode == 4u || mode == 15u || mode == 16u);
+    const bool is_save_mode = (mode == 1u || mode == 3u || mode == 5u || mode == 13u || mode == 14u || mode == 17u || mode == 18u);
+    const bool is_delete_mode = (mode == 6u || mode == 7u || mode == 9u || mode == 10u || mode == 19u || mode == 20u || mode == 21u);
+
+    // Resolve empty / wildcard "<>" saveName from saveNameList when provided.
+    if (save_name[0] == '\0' && save_list_va != 0u) {
+        char first_candidate[24]{};
+        for (uint32_t idx = 0u; idx < 32u; ++idx) {
+            const uint32_t ent_va = save_list_va + idx * 20u;
+            if (!mem.is_valid_range(ent_va, 20u)) {
+                break;
+            }
+            char raw_ent[21]{};
+            read_guest_cstr(mem, ent_va, raw_ent, sizeof(raw_ent));
+            if (raw_ent[0] == '\0') {
+                break;
+            }
+            char clean_ent[24]{};
+            sanitize_token(raw_ent, clean_ent, sizeof(clean_ent));
+            if (clean_ent[0] == '\0') {
+                continue;
+            }
+            if (first_candidate[0] == '\0') {
+                std::snprintf(first_candidate, sizeof(first_candidate), "%s", clean_ent);
+            }
+            if (is_load_mode || is_delete_mode) {
+                char d[256]{}, f[256]{}, m[256]{};
+                build_slot_paths(clean_ent, d, sizeof(d), f, sizeof(f), m, sizeof(m));
+                if (platform::file_stat(f)) {
+                    std::snprintf(save_name, sizeof(save_name), "%s", clean_ent);
+                    break;
+                }
+            } else {
+                std::snprintf(save_name, sizeof(save_name), "%s", clean_ent);
+                break;
+            }
+        }
+        if (save_name[0] == '\0' && first_candidate[0] != '\0') {
+            std::snprintf(save_name, sizeof(save_name), "%s", first_candidate);
+        }
+    }
+
+    char slot_dir[256]{};
+    char data_file[256]{};
+    char meta_file[256]{};
+    build_slot_paths(save_name, slot_dir, sizeof(slot_dir), data_file, sizeof(data_file), meta_file, sizeof(meta_file));
+
+    auto write_guest_to_host_atomic = [&](const char* host_path, uint32_t guest_va, uint32_t bytes) noexcept -> bool {
+        if (bytes == 0u) {
+            uint8_t zero = 0u;
+            return platform::write_file_atomic(host_path, &zero, 0u);
+        }
+        if (guest_va == 0u || bytes > kMaxSaveDataBytes) {
+            return false;
+        }
+        const uint8_t* direct = mem.translate(guest_va, bytes);
+        if (direct) {
+            return platform::write_file_atomic(host_path, direct, bytes);
+        }
+        auto tmp = platform::allocate_guest_memory(bytes);
+        if (!tmp.data) {
+            return false;
+        }
+        auto* dst = static_cast<uint8_t*>(tmp.data);
+        for (uint32_t i = 0u; i < bytes; ++i) {
+            dst[i] = mem.is_valid_range(guest_va + i, 1u) ? mem.read8(guest_va + i) : 0u;
+        }
+        const bool ok = platform::write_file_atomic(host_path, dst, bytes);
+        platform::free_guest_memory(tmp);
+        return ok;
+    };
+
+    auto read_host_to_guest = [&](const char* host_path, uint32_t guest_va, uint32_t max_bytes, uint32_t& out_read) noexcept -> bool {
+        out_read = 0u;
+        uint64_t fsize = 0u;
+        bool is_dir = false;
+        if (!platform::file_stat(host_path, &fsize, &is_dir) || is_dir) {
+            return false;
+        }
+        const uint32_t to_read = static_cast<uint32_t>(
+            std::min<uint64_t>(fsize, std::min<uint32_t>(max_bytes, kMaxSaveDataBytes)));
+        if (to_read == 0u) {
+            return true;
+        }
+        if (guest_va == 0u) {
+            return false;
+        }
+        platform::FileStream fs = platform::open_file_stream(host_path);
+        if (fs.handle < 0) {
+            return false;
+        }
+        uint8_t buf[2048]{};
+        uint32_t done = 0u;
+        while (done < to_read) {
+            const uint32_t chunk = std::min<uint32_t>(to_read - done, sizeof(buf));
+            if (!platform::read_file_stream_at(&fs, done, buf, chunk)) {
+                platform::close_file_stream(fs);
+                return false;
+            }
+            if (uint8_t* direct = mem.translate(guest_va + done, chunk)) {
+                std::memcpy(direct, buf, chunk);
+            } else {
+                for (uint32_t i = 0u; i < chunk; ++i) {
+                    if (mem.is_valid_range(guest_va + done + i, 1u)) {
+                        mem.write8(guest_va + done + i, buf[i]);
+                    }
+                }
+            }
+            done += chunk;
+        }
+        platform::close_file_stream(fs);
+        out_read = done;
+        return true;
+    };
+
+    uint32_t result = 0u;
+
+    if (is_save_mode) {
+        (void)platform::make_directory_recursive(slot_dir);
+        const uint32_t write_len = (data_buf_size > 0u) ? std::min(data_size, data_buf_size) : data_size;
+        if (!write_guest_to_host_atomic(data_file, data_buf_va, write_len)) {
+            result = kErrSaveWrite;
+        } else {
+            if (mem.is_valid_range(p + 0x80u, kSfoMetaSize)) {
+                (void)write_guest_to_host_atomic(meta_file, p + 0x80u, kSfoMetaSize);
+            }
+            // Optional ICON0.PNG at +0x584 (buf, bufSize, size)
+            if (param_size >= 0x594u && mem.is_valid_range(p + 0x584u, 12u)) {
+                const uint32_t icon_va = mem.read32(p + 0x584u);
+                const uint32_t icon_sz = mem.read32(p + 0x58Cu);
+                if (icon_va != 0u && icon_sz > 0u && icon_sz <= 512u * 1024u) {
+                    char icon_file[256]{};
+                    std::snprintf(icon_file, sizeof(icon_file), "%s/ICON0.PNG", slot_dir);
+                    (void)write_guest_to_host_atomic(icon_file, icon_va, icon_sz);
+                }
+            }
+            write_guest_cstr(mem, p + 0x4Cu, save_name, 20u);
+            char msg[192]{};
+            std::snprintf(msg, sizeof(msg), "SaveData SAVE mode=%u %s%s/%s (%u B)", mode, game_name, save_name, file_name, write_len);
+            log_line(msg);
+        }
+    } else if (is_load_mode) {
+        uint32_t got = 0u;
+        if (!read_host_to_guest(data_file, data_buf_va, data_buf_size, got)) {
+            result = kErrLoadNoData;
+        } else {
+            mem.write32(p + 0x7Cu, got);  // dataSize
+            uint32_t meta_got = 0u;
+            if (mem.is_valid_range(p + 0x80u, kSfoMetaSize)) {
+                (void)read_host_to_guest(meta_file, p + 0x80u, kSfoMetaSize, meta_got);
+            }
+            write_guest_cstr(mem, p + 0x4Cu, save_name, 20u);
+            char msg[192]{};
+            std::snprintf(msg, sizeof(msg), "SaveData LOAD mode=%u %s%s/%s (%u B)", mode, game_name, save_name, file_name, got);
+            log_line(msg);
+        }
+    } else if (is_delete_mode) {
+        const bool existed = platform::delete_file(data_file);
+        if (mode != 19u && mode != 20u) {  // Full slot delete also removes meta/icon/dir
+            (void)platform::delete_file(meta_file);
+            char icon_file[256]{};
+            std::snprintf(icon_file, sizeof(icon_file), "%s/ICON0.PNG", slot_dir);
+            (void)platform::delete_file(icon_file);
+            (void)platform::remove_directory(slot_dir);
+        }
+        result = existed ? 0u : kErrDeleteNoData;
+    } else if (mode == 8u || mode == 22u) {  // SIZES / GETSIZE
+        if (param_size >= 0x5D4u && mem.is_valid_range(p + 0x5D0u, 4u)) {
+            const uint32_t ms_free_va = mem.read32(p + 0x5D0u);
+            if (ms_free_va != 0u && mem.is_valid_range(ms_free_va, 20u)) {
+                mem.write32(ms_free_va + 0x00u, 32768u);    // clusterSize
+                mem.write32(ms_free_va + 0x04u, 4096u);     // freeClusters (128 MiB)
+                mem.write32(ms_free_va + 0x08u, 131072u);   // freeSpaceKB
+                write_guest_cstr(mem, ms_free_va + 0x0Cu, "128 MB", 8u);
+            }
+        }
+        uint64_t fsize = 0u;
+        bool is_dir = false;
+        const bool exists = platform::file_stat(data_file, &fsize, &is_dir) && !is_dir;
+        if (param_size >= 0x5D8u && mem.is_valid_range(p + 0x5D4u, 4u)) {
+            const uint32_t ms_data_va = mem.read32(p + 0x5D4u);
+            if (ms_data_va != 0u && mem.is_valid_range(ms_data_va + 0x24u, 20u)) {
+                const uint32_t kb = exists ? static_cast<uint32_t>((fsize + 1023u) / 1024u) : 0u;
+                const uint32_t cl = exists ? static_cast<uint32_t>((fsize + 32767u) / 32768u) : 0u;
+                mem.write32(ms_data_va + 0x24u, cl);
+                mem.write32(ms_data_va + 0x28u, kb);
+            }
+        }
+        if (param_size >= 0x5DCu && mem.is_valid_range(p + 0x5D8u, 4u)) {
+            const uint32_t util_data_va = mem.read32(p + 0x5D8u);
+            if (util_data_va != 0u && mem.is_valid_range(util_data_va, 24u)) {
+                mem.write32(util_data_va + 0x00u, 4u);    // usedClusters
+                mem.write32(util_data_va + 0x04u, 128u);  // usedSpaceKB
+                write_guest_cstr(mem, util_data_va + 0x08u, "128 KB", 8u);
+            }
+        }
+        result = (mode == 22u && !exists) ? kErrSizesNoData : 0u;
+    } else if (mode == 11u) {  // LIST (enumerate save slots matching gameName)
+        if (param_size >= 0x5F8u && mem.is_valid_range(p + 0x5F4u, 4u)) {
+            const uint32_t id_list_va = mem.read32(p + 0x5F4u);
+            if (id_list_va != 0u && mem.is_valid_range(id_list_va, 12u)) {
+                const uint32_t max_cnt = mem.read32(id_list_va + 0x00u);
+                const uint32_t entries_va = mem.read32(id_list_va + 0x08u);
+                platform::FileEntry dirs[32];
+                const size_t found = platform::list_directory(savedata_root, dirs, 32u);
+                const size_t glen = std::strlen(game_name);
+                uint32_t out_cnt = 0u;
+                for (size_t i = 0u; i < found && out_cnt < max_cnt; ++i) {
+                    if (!dirs[i].is_dir || std::strncmp(dirs[i].name, game_name, glen) != 0) {
+                        continue;
+                    }
+                    if (entries_va != 0u) {
+                        // PspUtilitySavedataIdListEntry is 0x4C bytes (st_mode@0, ctime@4, atime@14, mtime@24, name[20]@34)
+                        const uint32_t ev = entries_va + out_cnt * 0x4Cu;
+                        if (mem.is_valid_range(ev, 0x4Cu)) {
+                            for (uint32_t o = 0u; o < 0x4Cu; o += 4u) mem.write32(ev + o, 0u);
+                            mem.write32(ev + 0x00u, 0x11FFu);
+                            write_guest_cstr(mem, ev + 0x34u, dirs[i].name + glen, 20u);
+                        }
+                    }
+                    ++out_cnt;
+                }
+                mem.write32(id_list_va + 0x04u, out_cnt);
+            }
+        }
+        result = 0u;
+    } else if (mode == 12u) {  // FILES (list files inside a save slot)
+        bool is_dir = false;
+        if (!platform::file_stat(slot_dir, nullptr, &is_dir) || !is_dir) {
+            result = kErrLoadNoData;
+        } else {
+            if (param_size >= 0x5FCu && mem.is_valid_range(p + 0x5F8u, 4u)) {
+                const uint32_t fl_va = mem.read32(p + 0x5F8u);
+                if (fl_va != 0u && mem.is_valid_range(fl_va, 36u)) {
+                    const uint32_t max_sec = mem.read32(fl_va + 0x00u);
+                    const uint32_t sec_va = mem.read32(fl_va + 0x18u);
+                    platform::FileEntry files[32];
+                    const size_t found = platform::list_directory(slot_dir, files, 32u);
+                    uint32_t out_cnt = 0u;
+                    for (size_t i = 0u; i < found && out_cnt < max_sec; ++i) {
+                        if (files[i].is_dir || std::strcmp(files[i].name, "PARAM.SFO.meta") == 0) {
+                            continue;
+                        }
+                        if (sec_va != 0u) {
+                            // PspUtilitySavedataFileListEntry is 0x50 bytes: mode@0, pad@4, size64@8, name[16]@0x40
+                            const uint32_t ev = sec_va + out_cnt * 0x50u;
+                            if (mem.is_valid_range(ev, 0x50u)) {
+                                for (uint32_t o = 0u; o < 0x50u; o += 4u) mem.write32(ev + o, 0u);
+                                uint64_t fsz = 0u;
+                                (void)platform::file_stat(files[i].full_path, &fsz);
+                                mem.write32(ev + 0x00u, 0x21FFu);
+                                mem.write32(ev + 0x08u, static_cast<uint32_t>(fsz & 0xFFFFFFFFULL));
+                                mem.write32(ev + 0x0Cu, static_cast<uint32_t>(fsz >> 32));
+                                write_guest_cstr(mem, ev + 0x40u, files[i].name, 16u);
+                            }
+                        }
+                        ++out_cnt;
+                    }
+                    mem.write32(fl_va + 0x0Cu, out_cnt);
+                    mem.write32(fl_va + 0x10u, 0u);
+                    mem.write32(fl_va + 0x14u, 0u);
+                }
+            }
+            result = 0u;
+        }
+    }
+
+    mem.write32(p + 0x1Cu, result);  // pspUtilityDialogCommon::result
 }
 
 }  // namespace p5psp::hle

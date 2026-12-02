@@ -10,6 +10,7 @@ option(P5PSP_BUILD_TESTS "Build clean-room unit and integration tests" ON)
 option(P5PSP_TARGET_PS5 "Build for PlayStation 5 (Prospero) target" OFF)
 
 add_library(p5psp_core STATIC
+    src/core/config/game_config.cpp
     src/core/memory/psp_memory.cpp
     src/core/cpu/allegrex.cpp
     src/core/cpu/vfpu.cpp

@@ -1,6 +1,7 @@
 #include "test_harness.hpp"
 #include "core/audio/psp_atrac3plus.hpp"
 #include "core/audio/psp_sas.hpp"
+#include "core/config/game_config.hpp"
 #include "core/cpu/allegrex.hpp"
 #include "core/crypto/kirk_engine.hpp"
 #include "core/gpu/psp_ge.hpp"
@@ -14,6 +15,7 @@
 #include <array>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -1639,4 +1641,271 @@ P5_TEST(ge_hd_15x_and_1x_parallel_scales_and_trx_save_restore) {
     }
 
     p5psp::platform::shutdown_worker_pool();
+}
+
+P5_TEST(pal_persistent_fs_atomic_write_and_game_config_backup) {
+    namespace fs = std::filesystem;
+    const fs::path base = fs::temp_directory_path() / "p5psp_m2_cfg_test";
+    std::error_code ec;
+    fs::remove_all(base, ec);
+    const fs::path root_a = base / "root_a";
+    const fs::path backup_dir = base / "backup";
+    const fs::path root_b = base / "root_b";
+
+    const std::string prev_root = p5psp::platform::persistent_root_dir();
+    p5psp::platform::set_persistent_root_dir(root_a.c_str());
+
+    // 1. Atomic write + stat + read + overwrite
+    const std::string test_file = (root_a / "memstick" / "PSP" / "SAVEDATA" / "TEST0001" / "DATA.BIN").string();
+    const uint8_t payload1[12] = {'P', '5', 'P', 'S', 'P', '_', 'S', 'A', 'V', 'E', '0', '1'};
+    P5_EXPECT_TRUE(p5psp::platform::write_file_atomic(test_file.c_str(), payload1, sizeof(payload1)));
+    uint64_t fsz = 0u;
+    bool is_dir = true;
+    P5_EXPECT_TRUE(p5psp::platform::file_stat(test_file.c_str(), &fsz, &is_dir));
+    P5_EXPECT_EQ(fsz, 12u);
+    P5_EXPECT_TRUE(!is_dir);
+
+    // 2. GameConfig save + load + CRC validation
+    p5psp::core::GameConfig cfg{};
+    cfg.render_mode = 1u;
+    cfg.fullscreen_zoom = 1u;
+    cfg.right_stick_mode = 2u;
+    cfg.rumble_strength = 85u;
+    P5_EXPECT_TRUE(p5psp::core::save_game_config("ULUS10582", cfg));
+
+    p5psp::core::GameConfig loaded{};
+    P5_EXPECT_TRUE(p5psp::core::load_game_config("ulus10582", loaded));
+    P5_EXPECT_EQ(loaded.render_mode, 1u);
+    P5_EXPECT_EQ(loaded.fullscreen_zoom, 1u);
+    P5_EXPECT_EQ(loaded.right_stick_mode, 2u);
+    P5_EXPECT_EQ(loaded.rumble_strength, 85u);
+
+    // 3. Export from root_a -> backup_dir, then import into fresh root_b!
+    char dest_used[256]{};
+    const size_t exported = p5psp::core::export_persistent_backup(backup_dir.c_str(), dest_used, sizeof(dest_used));
+    P5_EXPECT_EQ(exported, 2u);  // DATA.BIN + ULUS10582.cfg
+
+    p5psp::platform::set_persistent_root_dir(root_b.c_str());
+    p5psp::core::GameConfig missing{};
+    P5_EXPECT_TRUE(!p5psp::core::load_game_config("ULUS10582", missing));
+
+    const size_t imported = p5psp::core::import_persistent_backup(backup_dir.c_str());
+    P5_EXPECT_EQ(imported, 2u);
+    p5psp::core::GameConfig restored{};
+    P5_EXPECT_TRUE(p5psp::core::load_game_config("ULUS10582", restored));
+    P5_EXPECT_EQ(restored.render_mode, 1u);
+    P5_EXPECT_EQ(restored.rumble_strength, 85u);
+
+    // 4. Corrupt one byte of the saved config -> CRC check must reject!
+    const std::string cfg_path = (root_b / "config" / "ULUS10582.cfg").string();
+    uint8_t raw_cfg[sizeof(p5psp::core::GameConfig)]{};
+    P5_EXPECT_EQ(p5psp::platform::read_file_bytes(cfg_path.c_str(), raw_cfg, sizeof(raw_cfg)), sizeof(raw_cfg));
+    raw_cfg[10] ^= 0xFFu;
+    P5_EXPECT_TRUE(p5psp::platform::write_file_atomic(cfg_path.c_str(), raw_cfg, sizeof(raw_cfg)));
+    p5psp::core::GameConfig corrupt{};
+    P5_EXPECT_TRUE(!p5psp::core::load_game_config("ULUS10582", corrupt));
+
+    p5psp::platform::set_persistent_root_dir(prev_root.c_str());
+    fs::remove_all(base, ec);
+}
+
+P5_TEST(hle_ms0_file_io_and_utility_savedata_roundtrip) {
+    namespace fs = std::filesystem;
+    const fs::path root = fs::temp_directory_path() / "p5psp_m2_hle_test";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+
+    const std::string prev_root = p5psp::platform::persistent_root_dir();
+    p5psp::platform::set_persistent_root_dir(root.c_str());
+
+    PspMemory mem;
+    AllegrexCpu cpu(mem);
+    auto hle = std::make_unique<PspHleKernel>();
+
+    // Build a synthetic ELF importing IoFileMgrForUser + sceUtility NIDs so we can invoke syscalls directly.
+    constexpr uint32_t kIoNids[] = {
+        0x109F50BCu,  // [0] sceIoOpen
+        0x42EC03ACu,  // [1] sceIoWrite
+        0x6A638D83u,  // [2] sceIoRead
+        0x68963324u,  // [3] sceIoLseek32
+        0x810C4BC3u,  // [4] sceIoClose
+        0xACE946E8u,  // [5] sceIoGetstat
+        0x06A70004u,  // [6] sceIoMkdir
+        0xF27A9C51u,  // [7] sceIoRemove
+        0xB29DDF9Cu,  // [8] sceIoDopen
+        0xE3EB004Cu,  // [9] sceIoDread
+        0xEB092469u,  // [10] sceIoDclose
+    };
+    constexpr uint32_t kUtilNids[] = {
+        0x50C4CD57u,  // [11] sceUtilitySavedataInitStart
+        0xD4B95FFBu,  // [12] sceUtilitySavedataUpdate
+        0x9790B33Cu,  // [13] sceUtilitySavedataShutdownStart
+        0x8874DBE0u,  // [14] sceUtilitySavedataGetStatus
+    };
+
+    constexpr uint32_t kNidBase = 0x08810000u;
+    constexpr uint32_t kStubBase = 0x08811000u;
+    for (uint32_t i = 0u; i < 11u; ++i) {
+        mem.write32(kNidBase + i * 4u, kIoNids[i]);
+    }
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        mem.write32(kNidBase + 0x100u + i * 4u, kUtilNids[i]);
+    }
+
+    p5psp::core::LoadedElfInfo elf{};
+    elf.status = ElfLoadStatus::Ok;
+    elf.entry_pc = 0x08804000u;
+    elf.gp_value = 0x08808000u;
+    elf.load_base = 0x08804000u;
+    elf.image_end = 0x08820000u;
+    elf.library_count = 2u;
+    std::snprintf(elf.libraries[0].name, sizeof(elf.libraries[0].name), "IoFileMgrForUser");
+    elf.libraries[0].nid_table_addr = kNidBase;
+    elf.libraries[0].func_table_addr = kStubBase;
+    elf.libraries[0].func_count = 11u;
+    std::snprintf(elf.libraries[1].name, sizeof(elf.libraries[1].name), "sceUtility");
+    elf.libraries[1].nid_table_addr = kNidBase + 0x100u;
+    elf.libraries[1].func_table_addr = kStubBase + 0x100u;
+    elf.libraries[1].func_count = 4u;
+
+    P5_EXPECT_TRUE(hle->start_program(mem, cpu, elf));
+
+    auto call_sys = [&](uint32_t idx, uint32_t a0 = 0u, uint32_t a1 = 0u, uint32_t a2 = 0u, uint32_t a3 = 0u) -> uint32_t {
+        auto& st = cpu.state();
+        st.set_reg(4u, a0);
+        st.set_reg(5u, a1);
+        st.set_reg(6u, a2);
+        st.set_reg(7u, a3);
+        PspHleKernel::syscall_trampoline(st, mem, PspHleKernel::kSyscallBase + idx, hle.get());
+        return st.reg(2u);
+    };
+    auto write_str = [&](uint32_t va, const char* s) {
+        for (size_t i = 0u; ; ++i) {
+            mem.write8(va + static_cast<uint32_t>(i), static_cast<uint8_t>(s[i]));
+            if (s[i] == '\0') break;
+        }
+    };
+
+    // 1. ms0: traversal escape must be rejected!
+    constexpr uint32_t kScratch = 0x08900000u;
+    write_str(kScratch, "ms0:/../outside.txt");
+    P5_EXPECT_EQ(call_sys(0u, kScratch, 0x0202u, 0777u), 0x80010002u);
+
+    // 2. ms0: mkdir + open/write/close + stat + open/lseek/read/close + dopen/dread/dclose + remove
+    write_str(kScratch, "ms0:/PSP/TESTDIR");
+    P5_EXPECT_EQ(call_sys(6u, kScratch, 0777u), 0u);
+    write_str(kScratch, "ms0:/PSP/TESTDIR/hello.bin");
+    const uint32_t wfd = call_sys(0u, kScratch, 0x0602u, 0777u);  // WRONLY|CREAT|TRUNC
+    P5_EXPECT_TRUE(wfd >= 3u && wfd < 32u);
+    write_str(kScratch + 0x100u, "HELLO_PS5_MS0");
+    P5_EXPECT_EQ(call_sys(1u, wfd, kScratch + 0x100u, 13u), 13u);
+    P5_EXPECT_EQ(call_sys(4u, wfd), 0u);
+
+    P5_EXPECT_EQ(call_sys(5u, kScratch, kScratch + 0x200u), 0u);  // sceIoGetstat
+    P5_EXPECT_EQ(mem.read32(kScratch + 0x208u), 13u);
+
+    const uint32_t rfd = call_sys(0u, kScratch, 0x0001u, 0u);  // RDONLY
+    P5_EXPECT_TRUE(rfd >= 3u && rfd < 32u);
+    P5_EXPECT_EQ(call_sys(3u, rfd, 6u, 0u), 6u);  // SEEK_SET 6 -> "PS5_MS0"
+    P5_EXPECT_EQ(call_sys(2u, rfd, kScratch + 0x300u, 7u), 7u);
+    char got_str[16]{};
+    for (uint32_t i = 0u; i < 7u; ++i) got_str[i] = static_cast<char>(mem.read8(kScratch + 0x300u + i));
+    P5_EXPECT_TRUE(std::strcmp(got_str, "PS5_MS0") == 0);
+    P5_EXPECT_EQ(call_sys(4u, rfd), 0u);
+
+    write_str(kScratch + 0x400u, "ms0:/PSP/TESTDIR");
+    const uint32_t dfd = call_sys(8u, kScratch + 0x400u);
+    P5_EXPECT_TRUE(dfd >= 3u && dfd < 32u);
+    P5_EXPECT_EQ(call_sys(9u, dfd, kScratch + 0x500u), 1u);
+    char ent_name[32]{};
+    for (uint32_t i = 0u; i < 16u; ++i) ent_name[i] = static_cast<char>(mem.read8(kScratch + 0x558u + i));
+    P5_EXPECT_TRUE(std::strcmp(ent_name, "hello.bin") == 0);
+    P5_EXPECT_EQ(call_sys(10u, dfd), 0u);
+    P5_EXPECT_EQ(call_sys(7u, kScratch), 0u);  // sceIoRemove
+
+    // 3. sceUtilitySavedata full lifecycle: AUTOLOAD(miss) -> AUTOSAVE -> AUTOLOAD(hit via list) -> LIST -> FILES -> SIZES -> DELETE
+    constexpr uint32_t kParam = 0x08910000u;
+    constexpr uint32_t kSaveList = 0x08911000u;
+    constexpr uint32_t kDataBuf = 0x08912000u;
+    constexpr uint32_t kIdList = 0x08913000u;
+    constexpr uint32_t kIdEntries = 0x08913100u;
+    constexpr uint32_t kFileList = 0x08914000u;
+    constexpr uint32_t kFileEntries = 0x08914100u;
+    constexpr uint32_t kMsFree = 0x08915000u;
+
+    auto run_savedata = [&](uint32_t mode) -> uint32_t {
+        mem.write32(kParam + 0x00u, 0x600u);  // param_size
+        mem.write32(kParam + 0x1Cu, 0x12345678u);  // sentinel result
+        mem.write32(kParam + 0x30u, mode);
+        P5_EXPECT_EQ(call_sys(11u, kParam), 0u);      // InitStart
+        P5_EXPECT_EQ(call_sys(14u), 2u);              // GetStatus == VISIBLE
+        P5_EXPECT_EQ(call_sys(12u, 1u), 0u);          // Update
+        P5_EXPECT_EQ(call_sys(14u), 3u);              // GetStatus == FINISHED
+        const uint32_t res = mem.read32(kParam + 0x1Cu);
+        P5_EXPECT_EQ(call_sys(13u), 0u);              // ShutdownStart
+        P5_EXPECT_EQ(call_sys(14u), 0u);              // GetStatus == NONE
+        return res;
+    };
+
+    for (uint32_t off = 0u; off < 0x600u; off += 4u) mem.write32(kParam + off, 0u);
+    write_str(kParam + 0x3Cu, "ULUS10582");
+    write_str(kParam + 0x4Cu, "DATA00");
+    write_str(kParam + 0x64u, "DATA.BIN");
+    mem.write32(kParam + 0x74u, kDataBuf);
+    mem.write32(kParam + 0x78u, 1024u);
+    mem.write32(kParam + 0x7Cu, 16u);
+    write_str(kParam + 0x80u, "Naruto Impact Save");
+    write_str(kDataBuf, "SHINOBI_DATA_99!");
+
+    // Load before save -> NO_DATA (0x80110307)
+    P5_EXPECT_EQ(run_savedata(2u), 0x80110307u);
+
+    // Save (AUTOSAVE = 3) -> OK (0)
+    P5_EXPECT_EQ(run_savedata(3u), 0u);
+
+    // Clear buffer, switch to wildcard "<>" + saveNameList, then AUTOLOAD -> restores exact bytes + title!
+    for (uint32_t i = 0u; i < 32u; ++i) mem.write8(kDataBuf + i, 0u);
+    write_str(kParam + 0x80u, "");
+    write_str(kParam + 0x4Cu, "<>");
+    write_str(kSaveList + 0u, "DATA01");
+    write_str(kSaveList + 20u, "DATA00");
+    write_str(kSaveList + 40u, "");
+    mem.write32(kParam + 0x60u, kSaveList);
+    mem.write32(kParam + 0x7Cu, 0u);
+    P5_EXPECT_EQ(run_savedata(2u), 0u);
+    P5_EXPECT_EQ(mem.read32(kParam + 0x7Cu), 16u);
+    char loaded_save[20]{};
+    for (uint32_t i = 0u; i < 16u; ++i) loaded_save[i] = static_cast<char>(mem.read8(kDataBuf + i));
+    P5_EXPECT_TRUE(std::strcmp(loaded_save, "SHINOBI_DATA_99!") == 0);
+    char loaded_title[32]{};
+    for (uint32_t i = 0u; i < 24u; ++i) loaded_title[i] = static_cast<char>(mem.read8(kParam + 0x80u + i));
+    P5_EXPECT_TRUE(std::strcmp(loaded_title, "Naruto Impact Save") == 0);
+
+    // LIST (mode=11)
+    mem.write32(kIdList + 0x00u, 8u);
+    mem.write32(kIdList + 0x04u, 0u);
+    mem.write32(kIdList + 0x08u, kIdEntries);
+    mem.write32(kParam + 0x5F4u, kIdList);
+    P5_EXPECT_EQ(run_savedata(11u), 0u);
+    P5_EXPECT_EQ(mem.read32(kIdList + 0x04u), 1u);
+
+    // FILES (mode=12)
+    mem.write32(kFileList + 0x00u, 8u);
+    mem.write32(kFileList + 0x18u, kFileEntries);
+    mem.write32(kParam + 0x5F8u, kFileList);
+    P5_EXPECT_EQ(run_savedata(12u), 0u);
+    P5_EXPECT_EQ(mem.read32(kFileList + 0x0Cu), 1u);
+
+    // SIZES (mode=8)
+    mem.write32(kParam + 0x5D0u, kMsFree);
+    P5_EXPECT_EQ(run_savedata(8u), 0u);
+    P5_EXPECT_EQ(mem.read32(kMsFree + 0x08u), 131072u);
+
+    // DELETE (mode=7) -> subsequent AUTOLOAD returns NO_DATA
+    P5_EXPECT_EQ(run_savedata(7u), 0u);
+    P5_EXPECT_EQ(run_savedata(2u), 0x80110307u);
+
+    hle->reset(mem);
+    p5psp::platform::set_persistent_root_dir(prev_root.c_str());
+    fs::remove_all(root, ec);
 }

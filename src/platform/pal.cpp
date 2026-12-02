@@ -27,9 +27,15 @@ int32_t sceKernelMunmap(void* address, size_t length);
 
 int32_t sceKernelOpen(const char* path, int flags, int mode);
 int64_t sceKernelRead(int fd, void* buf, size_t nbytes);
+int64_t sceKernelWrite(int fd, const void* buf, size_t nbytes);
 int64_t sceKernelLseek(int fd, int64_t offset, int whence);
 int32_t sceKernelClose(int fd);
+int32_t sceKernelFsync(int fd);
 int32_t sceKernelGetdents(int fd, char* buf, int nbytes);
+int32_t sceKernelMkdir(const char* path, int mode);
+int32_t sceKernelRmdir(const char* path);
+int32_t sceKernelUnlink(const char* path);
+int32_t sceKernelRename(const char* from, const char* to);
 
 struct Ps5PadTouch {
     uint16_t x;
@@ -131,9 +137,11 @@ int32_t sceKernelJitCreateSharedMemory(int32_t flags,
 #include <chrono>
 #include <condition_variable>
 #include <dirent.h>
+#include <fcntl.h>
 #include <mutex>
 #include <sys/stat.h>
 #include <thread>
+#include <unistd.h>
 #endif
 
 namespace p5psp::platform {
@@ -209,6 +217,11 @@ constexpr int kMemTypeOnion = 0;           // Fallback WB Onion
 constexpr int kProtCpuRw = 0x03;           // CPU Read | CPU Write
 
 constexpr int kKernelOrdOnly = 0x0000;
+constexpr int kKernelOwrOnly = 0x0001;
+constexpr int kKernelOrdWr = 0x0002;
+constexpr int kKernelOappend = 0x0008;
+constexpr int kKernelOcreat = 0x0200;
+constexpr int kKernelOtrunc = 0x0400;
 constexpr int kKernelOdirectory = 0x00020000;
 constexpr int kSeekEnd = 2;
 constexpr int kSeekSet = 0;
@@ -1018,6 +1031,362 @@ void close_file_stream(FileStream& fs) noexcept {
 #endif
     }
     fs = FileStream{};
+}
+
+namespace {
+
+#ifdef P5PSP_PLATFORM_PS5
+char g_persistent_root[256] = "/download0";
+#else
+char g_persistent_root[256] = "./p5psp_data";
+#endif
+
+void ensure_parent_dirs(const char* file_path) noexcept {
+    if (!file_path) {
+        return;
+    }
+    const char* last_slash = nullptr;
+    for (const char* p = file_path; *p != '\0'; ++p) {
+        if (*p == '/') {
+            last_slash = p;
+        }
+    }
+    if (!last_slash || last_slash == file_path) {
+        return;
+    }
+    char parent[256]{};
+    const size_t len = static_cast<size_t>(last_slash - file_path);
+    if (len == 0u || len >= sizeof(parent)) {
+        return;
+    }
+    std::memcpy(parent, file_path, len);
+    parent[len] = '\0';
+    (void)make_directory_recursive(parent);
+}
+
+}  // namespace
+
+const char* persistent_root_dir() noexcept {
+    return g_persistent_root;
+}
+
+void set_persistent_root_dir(const char* dir) noexcept {
+    if (!dir || dir[0] == '\0') {
+        return;
+    }
+    copy_cstr(g_persistent_root, sizeof(g_persistent_root), dir);
+    // Strip trailing slashes (except root "/").
+    size_t len = std::strlen(g_persistent_root);
+    while (len > 1u && g_persistent_root[len - 1u] == '/') {
+        g_persistent_root[--len] = '\0';
+    }
+}
+
+bool make_directory_recursive(const char* dir_path) noexcept {
+    if (!dir_path || dir_path[0] == '\0') {
+        return false;
+    }
+    char cur[256]{};
+    copy_cstr(cur, sizeof(cur), dir_path);
+    const size_t len = std::strlen(cur);
+    if (len == 0u) {
+        return false;
+    }
+    for (size_t i = 1u; i <= len; ++i) {
+        if (cur[i] == '/' || cur[i] == '\0') {
+            const char saved = cur[i];
+            cur[i] = '\0';
+            if (cur[0] != '\0' && std::strcmp(cur, "/") != 0) {
+#ifdef P5PSP_PLATFORM_PS5
+                (void)sceKernelMkdir(cur, 0777);
+#else
+                (void)::mkdir(cur, 0755);
+#endif
+            }
+            cur[i] = saved;
+        }
+    }
+    bool is_dir = false;
+    return file_stat(dir_path, nullptr, &is_dir) && is_dir;
+}
+
+bool file_stat(const char* path, uint64_t* out_size, bool* out_is_dir) noexcept {
+    if (out_size) *out_size = 0u;
+    if (out_is_dir) *out_is_dir = false;
+    if (!path || path[0] == '\0') {
+        return false;
+    }
+#ifdef P5PSP_PLATFORM_PS5
+    const int32_t dfd = sceKernelOpen(path, kKernelOrdOnly | kKernelOdirectory, 0);
+    if (dfd >= 0) {
+        (void)sceKernelClose(dfd);
+        if (out_is_dir) *out_is_dir = true;
+        return true;
+    }
+    const int32_t fd = sceKernelOpen(path, kKernelOrdOnly, 0);
+    if (fd < 0) {
+        return false;
+    }
+    const int64_t end_pos = sceKernelLseek(fd, 0, kSeekEnd);
+    (void)sceKernelClose(fd);
+    if (end_pos < 0) {
+        return false;
+    }
+    if (out_size) *out_size = static_cast<uint64_t>(end_pos);
+    return true;
+#else
+    struct stat st{};
+    if (::stat(path, &st) != 0) {
+        return false;
+    }
+    const bool is_dir = S_ISDIR(st.st_mode);
+    if (out_is_dir) *out_is_dir = is_dir;
+    if (out_size) *out_size = is_dir ? 0u : static_cast<uint64_t>(st.st_size);
+    return true;
+#endif
+}
+
+bool write_file_atomic(const char* path, const uint8_t* data, size_t size) noexcept {
+    if (!path || path[0] == '\0' || (!data && size > 0u)) {
+        return false;
+    }
+    ensure_parent_dirs(path);
+    char tmp_path[272]{};
+    const int n = std::snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path);
+    if (n <= 0 || static_cast<size_t>(n) >= sizeof(tmp_path)) {
+        return false;
+    }
+
+#ifdef P5PSP_PLATFORM_PS5
+    const int32_t fd = sceKernelOpen(tmp_path, kKernelOwrOnly | kKernelOcreat | kKernelOtrunc, 0666);
+    if (fd < 0) {
+        return false;
+    }
+    size_t done = 0u;
+    while (done < size) {
+        const int64_t w = sceKernelWrite(fd, data + done, size - done);
+        if (w <= 0) {
+            (void)sceKernelClose(fd);
+            (void)sceKernelUnlink(tmp_path);
+            return false;
+        }
+        done += static_cast<size_t>(w);
+    }
+    (void)sceKernelFsync(fd);
+    (void)sceKernelClose(fd);
+    if (sceKernelRename(tmp_path, path) != 0) {
+        (void)sceKernelUnlink(tmp_path);
+        return false;
+    }
+    return true;
+#else
+    const int fd = ::open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) {
+        return false;
+    }
+    size_t done = 0u;
+    while (done < size) {
+        const ssize_t w = ::write(fd, data + done, size - done);
+        if (w <= 0) {
+            (void)::close(fd);
+            (void)::unlink(tmp_path);
+            return false;
+        }
+        done += static_cast<size_t>(w);
+    }
+    (void)::fsync(fd);
+    (void)::close(fd);
+    if (::rename(tmp_path, path) != 0) {
+        (void)::unlink(tmp_path);
+        return false;
+    }
+    return true;
+#endif
+}
+
+bool delete_file(const char* path) noexcept {
+    if (!path || path[0] == '\0') {
+        return false;
+    }
+#ifdef P5PSP_PLATFORM_PS5
+    return sceKernelUnlink(path) == 0;
+#else
+    return ::unlink(path) == 0;
+#endif
+}
+
+bool remove_directory(const char* path) noexcept {
+    if (!path || path[0] == '\0') {
+        return false;
+    }
+#ifdef P5PSP_PLATFORM_PS5
+    return sceKernelRmdir(path) == 0;
+#else
+    return ::rmdir(path) == 0;
+#endif
+}
+
+bool rename_file(const char* old_path, const char* new_path) noexcept {
+    if (!old_path || !new_path || old_path[0] == '\0' || new_path[0] == '\0') {
+        return false;
+    }
+    ensure_parent_dirs(new_path);
+#ifdef P5PSP_PLATFORM_PS5
+    return sceKernelRename(old_path, new_path) == 0;
+#else
+    return ::rename(old_path, new_path) == 0;
+#endif
+}
+
+FileStream open_rw_file_stream(const char* path, uint32_t open_flags) noexcept {
+    FileStream fs{};
+    if (!path || path[0] == '\0') {
+        return fs;
+    }
+    const bool want_r = (open_flags & kFileOpenRead) != 0u;
+    const bool want_w = (open_flags & kFileOpenWrite) != 0u;
+    if (want_w && (open_flags & kFileOpenCreate) != 0u) {
+        ensure_parent_dirs(path);
+    }
+
+#ifdef P5PSP_PLATFORM_PS5
+    int kflags = (want_r && want_w) ? kKernelOrdWr : (want_w ? kKernelOwrOnly : kKernelOrdOnly);
+    if ((open_flags & kFileOpenCreate) != 0u) kflags |= kKernelOcreat;
+    if ((open_flags & kFileOpenTrunc) != 0u) kflags |= kKernelOtrunc;
+    if ((open_flags & kFileOpenAppend) != 0u) kflags |= kKernelOappend;
+    const int32_t fd = sceKernelOpen(path, kflags, 0666);
+    if (fd < 0) {
+        return fs;
+    }
+    const int64_t end_pos = sceKernelLseek(fd, 0, kSeekEnd);
+    (void)sceKernelLseek(fd, 0, kSeekSet);
+    fs.handle = static_cast<intptr_t>(fd);
+    fs.size = (end_pos > 0) ? static_cast<uint64_t>(end_pos) : 0u;
+    return fs;
+#else
+    int pflags = (want_r && want_w) ? O_RDWR : (want_w ? O_WRONLY : O_RDONLY);
+    if ((open_flags & kFileOpenCreate) != 0u) pflags |= O_CREAT;
+    if ((open_flags & kFileOpenTrunc) != 0u) pflags |= O_TRUNC;
+    if ((open_flags & kFileOpenAppend) != 0u) pflags |= O_APPEND;
+    const int fd = ::open(path, pflags, 0644);
+    if (fd < 0) {
+        return fs;
+    }
+    const char* fmode = (want_r && want_w) ? "r+b" : (want_w ? "wb" : "rb");
+    // Note: fdopen("wb") does not truncate an already-opened fd.
+    std::FILE* fh = ::fdopen(fd, fmode);
+    if (!fh) {
+        (void)::close(fd);
+        return fs;
+    }
+    if (std::fseek(fh, 0, SEEK_END) == 0) {
+        const long end_pos = std::ftell(fh);
+        fs.size = (end_pos > 0) ? static_cast<uint64_t>(end_pos) : 0u;
+        (void)std::fseek(fh, 0, SEEK_SET);
+    }
+    fs.handle = reinterpret_cast<intptr_t>(fh);
+    return fs;
+#endif
+}
+
+size_t write_file_stream_at(FileStream& fs, uint64_t offset, const uint8_t* src, size_t len) noexcept {
+    if (fs.handle < 0 || (!src && len > 0u)) {
+        return 0u;
+    }
+    if (len == 0u) {
+        return 0u;
+    }
+#ifdef P5PSP_PLATFORM_PS5
+    const int32_t fd = static_cast<int32_t>(fs.handle);
+    if (sceKernelLseek(fd, static_cast<int64_t>(offset), kSeekSet) < 0) {
+        return 0u;
+    }
+    size_t done = 0u;
+    while (done < len) {
+        const int64_t w = sceKernelWrite(fd, src + done, len - done);
+        if (w <= 0) {
+            break;
+        }
+        done += static_cast<size_t>(w);
+    }
+    if (offset + done > fs.size) {
+        fs.size = offset + done;
+    }
+    return done;
+#else
+    auto* fh = reinterpret_cast<std::FILE*>(fs.handle);
+    if (std::fseek(fh, static_cast<long>(offset), SEEK_SET) != 0) {
+        return 0u;
+    }
+    const size_t done = std::fwrite(src, 1u, len, fh);
+    (void)std::fflush(fh);
+    if (offset + done > fs.size) {
+        fs.size = offset + done;
+    }
+    return done;
+#endif
+}
+
+size_t copy_directory_tree(const char* src_dir, const char* dst_dir, uint32_t max_depth) noexcept {
+    if (!src_dir || !dst_dir || max_depth == 0u) {
+        return 0u;
+    }
+    bool src_is_dir = false;
+    if (!file_stat(src_dir, nullptr, &src_is_dir) || !src_is_dir) {
+        return 0u;
+    }
+    if (!make_directory_recursive(dst_dir)) {
+        return 0u;
+    }
+
+    FileEntry entries[32];
+    const size_t count = list_directory(src_dir, entries, sizeof(entries) / sizeof(entries[0]));
+    size_t copied = 0u;
+    uint8_t buf[4096];
+
+    for (size_t i = 0u; i < count; ++i) {
+        char dst_path[FileEntry::kMaxPathLen]{};
+        join_path(dst_path, sizeof(dst_path), dst_dir, entries[i].name);
+        if (entries[i].is_dir) {
+            copied += copy_directory_tree(entries[i].full_path, dst_path, max_depth - 1u);
+            continue;
+        }
+        FileStream in = open_file_stream(entries[i].full_path);
+        if (in.handle < 0) {
+            continue;
+        }
+        char tmp_path[272]{};
+        const int n = std::snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", dst_path);
+        if (n <= 0 || static_cast<size_t>(n) >= sizeof(tmp_path)) {
+            close_file_stream(in);
+            continue;
+        }
+        FileStream out = open_rw_file_stream(tmp_path, kFileOpenWrite | kFileOpenCreate | kFileOpenTrunc);
+        if (out.handle < 0) {
+            close_file_stream(in);
+            continue;
+        }
+        uint64_t off = 0u;
+        bool ok = true;
+        while (off < in.size) {
+            const size_t chunk = static_cast<size_t>(
+                (in.size - off < sizeof(buf)) ? (in.size - off) : sizeof(buf));
+            if (!read_file_stream_at(&in, off, buf, chunk) ||
+                write_file_stream_at(out, off, buf, chunk) != chunk) {
+                ok = false;
+                break;
+            }
+            off += chunk;
+        }
+        close_file_stream(in);
+        close_file_stream(out);
+        if (ok && rename_file(tmp_path, dst_path)) {
+            ++copied;
+        } else {
+            (void)delete_file(tmp_path);
+        }
+    }
+    return copied;
 }
 
 void log_info(const char* message) noexcept {

@@ -185,6 +185,7 @@ build_inside_linux() {
     echo "==> [compile] Compiling P5PSP standalone PS5 title objects..."
     "$clangxx_bin" "${target_flags[@]}" -c "$native_dir/app_crt.cpp" -o "$obj_dir/app_crt.o"
     "$clangxx_bin" "${target_flags[@]}" -c "$native_dir/app_cpp_runtime.cpp" -o "$obj_dir/app_cpp_runtime.o"
+    "$clangxx_bin" "${target_flags[@]}" -c "$ROOT_DIR/src/core/config/game_config.cpp" -o "$obj_dir/game_config.o"
     "$clangxx_bin" "${target_flags[@]}" -c "$ROOT_DIR/src/core/memory/psp_memory.cpp" -o "$obj_dir/psp_memory.o"
     "$clangxx_bin" "${target_flags[@]}" -c "$ROOT_DIR/src/core/cpu/allegrex.cpp" -o "$obj_dir/allegrex.o"
     "$clangxx_bin" "${target_flags[@]}" -c "$ROOT_DIR/src/core/cpu/vfpu.cpp" -o "$obj_dir/vfpu.o"
@@ -211,6 +212,7 @@ build_inside_linux() {
         -o "$work_dir/llvm-pie.elf" \
         "$obj_dir/app_crt.o" \
         "$obj_dir/app_cpp_runtime.o" \
+        "$obj_dir/game_config.o" \
         "$obj_dir/psp_memory.o" \
         "$obj_dir/allegrex.o" \
         "$obj_dir/vfpu.o" \

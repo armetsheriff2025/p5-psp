@@ -7,6 +7,7 @@
 #include <cstring>
 #include <string_view>
 
+#include "core/config/game_config.hpp"
 #include "core/cpu/allegrex.hpp"
 #include "core/gpu/psp_ge.hpp"
 #include "core/hle/psp_hle.hpp"
@@ -1192,6 +1193,8 @@ void run_live_hle_loop(int video,
                        p5psp::core::PspMemory& mem,
                        p5psp::core::AllegrexCpu& cpu,
                        const char* title,
+                       const char* disc_id,
+                       p5psp::core::GameConfig& game_cfg,
                        bool& fullscreen_4x,
                        RenderMode& render_mode,
                        char* out_status,
@@ -1236,12 +1239,16 @@ void run_live_hle_loop(int video,
 
         if (r3_now && !prev_r3 && !l3_now) {
             fullscreen_4x = !fullscreen_4x;
+            game_cfg.fullscreen_zoom = fullscreen_4x ? 1u : 0u;
+            (void)p5psp::core::save_game_config(disc_id, game_cfg);
             chrome_dirty = 0x03u;
             footer_dirty = 0x03u;
         }
         if (l3_now && !prev_l3 && !r3_now) {
             render_mode = next_render_mode(render_mode);
             apply_render_mode(g_hle.ge_mut(), render_mode);
+            game_cfg.render_mode = static_cast<std::uint8_t>(render_mode);
+            (void)p5psp::core::save_game_config(disc_id, game_cfg);
             footer_dirty = 0x03u;
             notify(render_mode_toast(render_mode));
         }
@@ -1456,6 +1463,7 @@ bool launch_selected_game(int video,
     p5psp::core::IsoImage iso;
     p5psp::core::LoadedElfInfo loaded{};
     char display_title[64]{};
+    char disc_id[32]{};
     std::snprintf(display_title, sizeof(display_title), "%s", game.title);
     const char* guest_arg = "ms0:/PSP/GAME/EBOOT/EBOOT.PBP";
     bool has_iso = false;
@@ -1493,9 +1501,13 @@ bool launch_selected_game(int video,
             std::array<std::uint8_t, 4096u> sfo_buf{};
             if (iso.read_file(sfo_loc, sfo_buf.data(), sfo_loc.size) == sfo_loc.size) {
                 p5psp::core::SfoMetadata sfo{};
-                if (p5psp::core::parse_param_sfo(sfo_buf.data(), sfo_loc.size, sfo) &&
-                    sfo.valid && sfo.title[0] != '\0') {
-                    std::snprintf(display_title, sizeof(display_title), "%s", sfo.title);
+                if (p5psp::core::parse_param_sfo(sfo_buf.data(), sfo_loc.size, sfo) && sfo.valid) {
+                    if (sfo.title[0] != '\0') {
+                        std::snprintf(display_title, sizeof(display_title), "%s", sfo.title);
+                    }
+                    if (sfo.disc_id[0] != '\0') {
+                        std::snprintf(disc_id, sizeof(disc_id), "%s", sfo.disc_id);
+                    }
                 }
             }
         }
@@ -1580,8 +1592,13 @@ bool launch_selected_game(int video,
         const std::uint8_t* elf_ptr = bytes;
         std::size_t elf_size = got;
         if (p5psp::core::parse_pbp(bytes, got, pbp)) {
-            if (pbp.sfo.valid && pbp.sfo.title[0] != '\0') {
-                std::snprintf(display_title, sizeof(display_title), "%s", pbp.sfo.title);
+            if (pbp.sfo.valid) {
+                if (pbp.sfo.title[0] != '\0') {
+                    std::snprintf(display_title, sizeof(display_title), "%s", pbp.sfo.title);
+                }
+                if (pbp.sfo.disc_id[0] != '\0') {
+                    std::snprintf(disc_id, sizeof(disc_id), "%s", pbp.sfo.disc_id);
+                }
             }
             if (pbp.data_psp.offset + pbp.data_psp.size <= got) {
                 elf_ptr = bytes + pbp.data_psp.offset;
@@ -1620,11 +1637,34 @@ bool launch_selected_game(int video,
         return false;
     }
 
+    if (disc_id[0] == '\0') {
+        p5psp::core::sanitize_config_key(display_title, disc_id, sizeof(disc_id));
+    }
+    p5psp::core::GameConfig game_cfg{};
+    bool game_zoom = fullscreen_4x;
+    RenderMode game_mode = render_mode;
+    if (p5psp::core::load_game_config(disc_id, game_cfg)) {
+        game_zoom = (game_cfg.fullscreen_zoom != 0u);
+        game_mode = static_cast<RenderMode>(game_cfg.render_mode);
+        char cfg_log[128];
+        std::snprintf(cfg_log,
+                      sizeof(cfg_log),
+                      "GameConfig loaded: %s (zoom=%s res=%s)",
+                      disc_id,
+                      game_zoom ? "4X" : "3X",
+                      render_mode_tag(game_mode));
+        p5psp::platform::log_info(cfg_log);
+    } else {
+        game_cfg.fullscreen_zoom = game_zoom ? 1u : 0u;
+        game_cfg.render_mode = static_cast<std::uint8_t>(game_mode);
+    }
+
     char launch_log[160];
     std::snprintf(launch_log,
                   sizeof(launch_log),
-                  "Launching %s (mod=%s entry=0x%08x gp=0x%08x imports=%u)",
+                  "Launching %s [%s] (mod=%s entry=0x%08x gp=0x%08x imports=%u)",
                   display_title,
+                  disc_id,
                   loaded.mod_name,
                   loaded.entry_pc,
                   loaded.gp_value,
@@ -1639,8 +1679,10 @@ bool launch_selected_game(int video,
                       mem,
                       cpu,
                       display_title,
-                      fullscreen_4x,
-                      render_mode,
+                      disc_id,
+                      game_cfg,
+                      game_zoom,
+                      game_mode,
                       out_status,
                       out_cap);
 
@@ -1733,7 +1775,7 @@ void draw_dynamic_dashboard(std::uint32_t* pixels,
     char footer[128];
     std::snprintf(footer,
                   sizeof(footer),
-                  "UP/DN:SEL  X:LAUNCH  SQ:ZOOM  O:RES  TRI:RESCAN  BEAT:%llu",
+                  "X:PLAY  SQ:ZOOM  O:RES  TRI:SCAN  L1:EXPORT  R1:IMPORT  B:%llu",
                   static_cast<unsigned long long>(frame_counter / 60u));
     draw_text(pixels, 115, 920, footer, 4, accent);
 }
@@ -2004,6 +2046,22 @@ int main() {
                           sizeof(action_line),
                           "RENDER MODE SET TO: %s",
                           render_mode_menu_label(render_mode));
+            dirty_mask = 0x03u;
+        }
+        if ((newly_pressed & p5psp::platform::kPadL1) != 0u) {
+            char dst[160]{};
+            const std::size_t n = p5psp::core::export_persistent_backup(nullptr, dst, sizeof(dst));
+            std::snprintf(action_line, sizeof(action_line), "EXPORTED %zu SAVE/CFG FILES -> %s", n, dst);
+            p5psp::platform::log_info(action_line);
+            notify(action_line);
+            dirty_mask = 0x03u;
+        }
+        if ((newly_pressed & p5psp::platform::kPadR1) != 0u) {
+            char src[160]{};
+            const std::size_t n = p5psp::core::import_persistent_backup(nullptr, src, sizeof(src));
+            std::snprintf(action_line, sizeof(action_line), "IMPORTED %zu SAVE/CFG FILES <- %s", n, src);
+            p5psp::platform::log_info(action_line);
+            notify(action_line);
             dirty_mask = 0x03u;
         }
         if ((newly_pressed & p5psp::platform::kPadTriangle) != 0u) {
