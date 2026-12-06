@@ -222,6 +222,7 @@ int run_file_headless(const char* path, int frames, const char* dump_ppm) {
                 std::printf("     0x%08X: 0x%08X\n", va, mem.read32(va));
             }
         }
+        hle.dump_diagnostics();
         dump_ppm = nullptr;
     }
 

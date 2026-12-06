@@ -25,12 +25,12 @@ function makeHelloPayload(mac, nick, discId, title) {
   return encodePacket(Opcode.HELLO, p);
 }
 
-function makeJoinPayload(discId, title, roomId = 0, maxPlayers = 4) {
+function makeJoinPayload(discId, title, roomId = 0, maxPlayers = 4, allowCheats = false) {
   const p = Buffer.alloc(69);
   writeCString(p, 0, 16, discId);
   writeCString(p, 16, 48, title);
   p.writeUInt32LE(roomId, 64);
-  p.writeUInt8(maxPlayers, 68);
+  p.writeUInt8((maxPlayers & 0x7f) | (allowCheats ? 0x80 : 0), 68);
   return encodePacket(Opcode.JOIN_OR_HOST_ROOM, p);
 }
 
@@ -64,55 +64,98 @@ function nextPacket(socket) {
   });
 }
 
-test('P5PSP Hub Server: REST API, room hosting, peer matching, Ad-Hoc relay & Discord link', async () => {
+test('P5PSP Hub Server: Discord membership gate, platform link, Ad-Hoc relay & clean public status', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'p5psp-hub-test-'));
   const hub = createP5PspHubServer({
     httpPort: 0,
     hubPort: 0,
     apiSecret: 'test-secret',
     dataDir: tmpDir,
+    requireDiscordGate: true,
+    disableWebAccounts: true,
   });
   const { httpPort, hubPort } = await hub.start();
 
   try {
-    // 1. Connect PS5 Player A & send HELLO
+    // 1. Public website login/accounts/global chat must be blocked (403)!
+    const blockedWeb = await fetch(`http://127.0.0.1:${httpPort}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ username: 'test', password: 'pw' }),
+    });
+    assert.equal(blockedWeb.status, 403);
+
+    const blockedGlobal = await fetch(`http://127.0.0.1:${httpPort}/api/chat?channel=global`, {
+      headers: { 'x-p5psp-secret': 'test-secret' },
+    });
+    assert.equal(blockedGlobal.status, 403);
+
+    // 2. Public /api/status must NOT leak downloads, hubPort, IPs, or internal counters!
+    const pubStatus = await (await fetch(`http://127.0.0.1:${httpPort}/api/status`)).json();
+    assert.equal(pubStatus.downloads, undefined);
+    assert.equal(pubStatus.hubPort, undefined);
+    assert.equal(pubStatus.publicDomain, undefined);
+
+    // 3. Connect PS5 Player A (unlinked) -> hosting room MUST be rejected until Discord-linked!
     const sockA = net.createConnection({ port: hubPort, host: '127.0.0.1' });
     await new Promise((r) => sockA.once('connect', r));
     const ackAProm = nextPacket(sockA);
     sockA.write(makeHelloPayload('02:50:55:00:00:01', 'Armet_PS5', 'ULUS10582', 'Naruto Shippuden'));
     const ackA = await ackAProm;
     assert.equal(ackA.hdr.opcode, Opcode.HELLO_ACK);
-    const linkCode = ackA.payload.subarray(12, 20).toString('utf8').replace(/\0.*$/, '');
-    assert.equal(linkCode.length, 6);
+    const linkCodeA = ackA.payload.subarray(12, 20).toString('utf8').replace(/\0.*$/, '');
+    assert.equal(linkCodeA.length, 6);
 
-    // 2. Player A hosts Naruto room
+    const rejectProm = nextPacket(sockA);
+    sockA.write(makeJoinPayload('ULUS10582', 'Naruto Shippuden', 0, 4, true));
+    const rejectPkt = await rejectProm;
+    assert.equal(rejectPkt.hdr.opcode, Opcode.AUTH_RESULT);
+    assert.equal(rejectPkt.payload.readUInt8(0), 2); // Error: Join Discord & run /link-ps5!
+
+    // 4. Link Player A via Discord /link-ps5 (PS5 platform) -> live AUTH_RESULT pushed & now allowed to host!
+    const authAProm = nextPacket(sockA);
+    const linkA = await fetch(`http://127.0.0.1:${httpPort}/api/discord/link`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-p5psp-secret': 'test-secret' },
+      body: JSON.stringify({ code: linkCodeA, platform: 'PS5', discordUserId: '111111', discordTag: 'armet' }),
+    });
+    assert.equal(linkA.status, 200);
+    const linkAJson = await linkA.json();
+    assert.equal(linkAJson.pushedLive, true);
+    assert.equal(linkAJson.linked.platform, 'PS5');
+    const authAPkt = await authAProm;
+    assert.equal(authAPkt.hdr.opcode, Opcode.AUTH_RESULT);
+    assert.equal(authAPkt.payload.readUInt8(0), 1);
+
+    // Wait briefly for SOCIAL_STATE packet to drain, then host room with Cheats Allowed!
+    await new Promise((r) => setTimeout(r, 30));
     const joinAProm = nextPacket(sockA);
-    sockA.write(makeJoinPayload('ULUS10582', 'Naruto Shippuden: Impact', 0, 4));
+    sockA.write(makeJoinPayload('ULUS10582', 'Naruto Shippuden: Impact', 0, 4, true));
     const joinA = await joinAProm;
     assert.equal(joinA.hdr.opcode, Opcode.ROOM_JOINED);
     const roomId = joinA.payload.readUInt32LE(0);
     assert.equal(roomId, 1);
 
-    // 3. Verify HTTP /api/lobbies sees the live room immediately!
-    const lobbiesRes = await fetch(`http://127.0.0.1:${httpPort}/api/lobbies`);
-    const lobbies = await lobbiesRes.json();
-    assert.equal(lobbies.rooms.length, 1);
-    assert.equal(lobbies.rooms[0].discId, 'ULUS10582');
-    assert.equal(lobbies.rooms[0].hostNick, 'Armet_PS5');
-
-    // 4. Connect Player B -> auto-joins same room -> Player A relays an Ad-Hoc packet to Player B!
+    // 5. Connect & link Player B -> joins room -> Ad-Hoc packet relayed!
     const sockB = net.createConnection({ port: hubPort, host: '127.0.0.1' });
     await new Promise((r) => sockB.once('connect', r));
     const ackBProm = nextPacket(sockB);
     sockB.write(makeHelloPayload('02:50:55:00:00:02', 'Sasuke_PS5', 'ULUS10582', 'Naruto Shippuden'));
-    await ackBProm;
+    const ackB = await ackBProm;
+    const linkCodeB = ackB.payload.subarray(12, 20).toString('utf8').replace(/\0.*$/, '');
+    await fetch(`http://127.0.0.1:${httpPort}/api/discord/link`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-p5psp-secret': 'test-secret' },
+      body: JSON.stringify({ code: linkCodeB, platform: 'PS5', discordUserId: '222222', discordTag: 'sasuke' }),
+    });
+    await new Promise((r) => setTimeout(r, 30));
 
     const joinBProm = nextPacket(sockB);
     const updateAProm = nextPacket(sockA);
-    sockB.write(makeJoinPayload('ULUS10582', 'Naruto Shippuden: Impact', 0, 4));
+    sockB.write(makeJoinPayload('ULUS10582', 'Naruto Shippuden: Impact', 0, 4, false));
     const joinB = await joinBProm;
     await updateAProm;
-    assert.equal(joinB.payload.readUInt8(4), 2); // 2 peers in room!
+    assert.equal(joinB.payload.readUInt8(4), 2);
 
     const relayProm = nextPacket(sockB);
     sockA.write(makeAdhocPayload(roomId, '02:50:55:00:00:01', 'FF:FF:FF:FF:FF:FF', 'RASENGAN_SYNC'));
@@ -120,147 +163,20 @@ test('P5PSP Hub Server: REST API, room hosting, peer matching, Ad-Hoc relay & Di
     assert.equal(relayed.hdr.opcode, Opcode.ADHOC_DATA);
     assert.equal(relayed.payload.subarray(22).toString('utf8'), 'RASENGAN_SYNC');
 
-    // 5. Verify Discord Profile Linking & Mod Logs API!
-    const linkRes = await fetch(`http://127.0.0.1:${httpPort}/api/discord/link`, {
+    // 6. Player B leaves Discord server -> immediately unverified & removed from active room!
+    const leaveRes = await fetch(`http://127.0.0.1:${httpPort}/api/admin/discord-membership`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-p5psp-secret': 'test-secret' },
-      body: JSON.stringify({ code: linkCode, discordUserId: '123456789', discordTag: 'armet#0001' }),
+      body: JSON.stringify({ discordUserId: '222222', inServer: false }),
     });
-    assert.equal(linkRes.status, 200);
-    const linkJson = await linkRes.json();
-    assert.equal(linkJson.linked.nickname, 'Armet_PS5');
+    assert.equal(leaveRes.status, 200);
+    const adminOverview = await (await fetch(`http://127.0.0.1:${httpPort}/api/admin/overview`, {
+      headers: { 'x-p5psp-secret': 'test-secret' },
+    })).json();
+    assert.equal(adminOverview.rooms[0].playerCount, 1);
 
     sockA.destroy();
     sockB.destroy();
-  } finally {
-    await hub.stop();
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-  }
-});
-
-test('P5PSP User Accounts: register, login, binary P5NH auth, web 1-click console link & friends', async () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'p5psp-acct-test-'));
-  const hub = createP5PspHubServer({
-    httpPort: 0,
-    hubPort: 0,
-    apiSecret: 'test-secret',
-    dataDir: tmpDir,
-  });
-  const { httpPort, hubPort } = await hub.start();
-
-  try {
-    // 1. Register account via REST API
-    const regRes = await fetch(`http://127.0.0.1:${httpPort}/api/auth/register`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ username: 'ArmetPS5', password: 'secret123', displayName: 'Armet' }),
-    });
-    assert.equal(regRes.status, 201);
-    const regJson = await regRes.json();
-    assert.equal(regJson.account.username, 'ArmetPS5');
-    assert.equal(regJson.account.role, 'admin');
-    const webToken = regJson.token;
-
-    // 2. Connect a PS5 console as guest -> get 6-char Link Code
-    const sock = net.createConnection({ port: hubPort, host: '127.0.0.1' });
-    await new Promise((r) => sock.once('connect', r));
-    const ackProm = nextPacket(sock);
-    sock.write(makeHelloPayload('02:50:55:AA:BB:CC', 'Guest_PS5', 'ULUS10582', 'Naruto'));
-    const ack = await ackProm;
-    const linkCode = ack.payload.subarray(12, 20).toString('utf8').replace(/\0.*$/, '');
-    assert.equal(linkCode.length, 6);
-
-    // 3. Claim Link Code from Website -> verify live AUTH_RESULT pushed over TCP to PS5!
-    const pushProm = nextPacket(sock);
-    const linkRes = await fetch(`http://127.0.0.1:${httpPort}/api/auth/link-console`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', authorization: `Bearer ${webToken}` },
-      body: JSON.stringify({ code: linkCode }),
-    });
-    assert.equal(linkRes.status, 200);
-    const linkJson = await linkRes.json();
-    assert.equal(linkJson.pushedLive, true);
-
-    const authPkt = await pushProm;
-    assert.equal(authPkt.hdr.opcode, Opcode.AUTH_RESULT);
-    assert.equal(authPkt.payload.readUInt8(0), 1); // SignedIn!
-    const pushedUser = authPkt.payload.subarray(8, 32).toString('utf8').replace(/\0.*$/, '');
-    assert.equal(pushedUser, 'ArmetPS5');
-
-    // 4. Verify /api/auth/me reports PS5 online & playing Naruto!
-    const meRes = await fetch(`http://127.0.0.1:${httpPort}/api/auth/me`, {
-      headers: { authorization: `Bearer ${webToken}` },
-    });
-    assert.equal(meRes.status, 200);
-    const meJson = await meRes.json();
-    assert.equal(meJson.account.online, true);
-    assert.equal(meJson.account.playingGame, 'Naruto');
-
-    // 5. Register second player via binary P5NH AUTH_REGISTER directly from PS5!
-    const sock2 = net.createConnection({ port: hubPort, host: '127.0.0.1' });
-    await new Promise((r) => sock2.once('connect', r));
-    const ack2Prom = nextPacket(sock2);
-    sock2.write(makeHelloPayload('02:50:55:DD:EE:FF', 'Player2', 'UCUS98737', 'God of War'));
-    await ack2Prom;
-
-    const regPayload = Buffer.alloc(80);
-    writeCString(regPayload, 0, 24, 'KratosPS5');
-    writeCString(regPayload, 24, 32, 'sparta99');
-    writeCString(regPayload, 56, 24, 'Kratos');
-    const auth2Prom = nextPacket(sock2);
-    sock2.write(encodePacket(Opcode.AUTH_REGISTER, regPayload));
-    const auth2 = await auth2Prom;
-    assert.equal(auth2.hdr.opcode, Opcode.AUTH_RESULT);
-    assert.equal(auth2.payload.readUInt8(0), 1);
-
-    // 6. Real 2-way Friend Request -> Accept -> Mutual Profile Inspection -> Chat!
-    const frReq = await fetch(`http://127.0.0.1:${httpPort}/api/auth/friends/request`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', authorization: `Bearer ${webToken}` },
-      body: JSON.stringify({ username: 'KratosPS5' }),
-    });
-    assert.equal(frReq.status, 200);
-    assert.equal((await frReq.json()).action, 'requested');
-
-    // Kratos logs in on web and accepts Armet's friend request
-    const kLogin = await fetch(`http://127.0.0.1:${httpPort}/api/auth/login`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ username: 'KratosPS5', password: 'sparta99' }),
-    });
-    const kToken = (await kLogin.json()).token;
-    const accRes = await fetch(`http://127.0.0.1:${httpPort}/api/auth/friends/accept`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', authorization: `Bearer ${kToken}` },
-      body: JSON.stringify({ username: 'ArmetPS5' }),
-    });
-    assert.equal(accRes.status, 200);
-    assert.equal((await accRes.json()).action, 'accepted');
-
-    // View Kratos's full profile as Armet -> verify relation=friends & live game
-    const profRes = await fetch(`http://127.0.0.1:${httpPort}/api/accounts/profile/KratosPS5`, {
-      headers: { authorization: `Bearer ${webToken}` },
-    });
-    assert.equal(profRes.status, 200);
-    const profJson = await profRes.json();
-    assert.equal(profJson.account.relation, 'friends');
-    assert.equal(profJson.account.online, true);
-    assert.equal(profJson.account.playingGame, 'God of War');
-
-    // Send Global Social Chat -> verify persisted & broadcast
-    const chatRes = await fetch(`http://127.0.0.1:${httpPort}/api/chat`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', authorization: `Bearer ${webToken}` },
-      body: JSON.stringify({ channel: 'global', text: 'Who wants to play Mortal Kombat?' }),
-    });
-    assert.equal(chatRes.status, 201);
-    const histRes = await fetch(`http://127.0.0.1:${httpPort}/api/chat?channel=global`);
-    const histJson = await histRes.json();
-    assert.equal(histJson.messages.length, 1);
-    assert.equal(histJson.messages[0].sender, 'ArmetPS5');
-
-    sock.destroy();
-    sock2.destroy();
   } finally {
     await hub.stop();
     fs.rmSync(tmpDir, { recursive: true, force: true });

@@ -937,6 +937,11 @@ ShellStepResult UiShell::update_60hz(const platform::PadState& pad, UiSoundscape
                     if (osk_buf_[0] != '\0') {
                         res.action = ShellActionKind::HubSendChat;
                         std::snprintf(res.chat_text, sizeof(res.chat_text), "%s", osk_buf_);
+                        if (hub_state_.active_room_id == 0u && social_cursor_ < hub_state_.social_count &&
+                            hub_state_.social_entries[social_cursor_].status != 3u) {
+                            std::snprintf(res.social_target, sizeof(res.social_target), "%s",
+                                          hub_state_.social_entries[social_cursor_].username);
+                        }
                     }
                     osk_account_mode_ = 0u;
                     osk_open_ = false;
@@ -1612,9 +1617,13 @@ ShellStepResult UiShell::update_60hz(const platform::PadState& pad, UiSoundscape
                         play_sfx(UiSound::OverlayOpen);
                     }
                 } else if (p_r2) {
-                    if (!hub_state_.connected) {
-                        show_toast("HUB OFFLINE", "Connect to P5PSP Online Hub to chat", theme::kAccentRose);
+                    const bool has_friend_target = (sc > 0u && hub_state_.social_entries[social_cursor_].status != 3u);
+                    if (!hub_state_.connected || !hub_state_.account_signed_in) {
+                        show_toast("DISCORD LINK REQUIRED", "Run /link-ps5 in P5PSP Discord first", theme::kAccentRose);
                         play_sfx(UiSound::Error);
+                    } else if (hub_state_.active_room_id == 0u && !has_friend_target) {
+                        show_toast("SELECT FRIEND OR ROOM", "Global chat disabled - DM a friend or join a room", theme::kAccentAmber);
+                        play_sfx(UiSound::Bump);
                     } else {
                         osk_buf_[0] = '\0';
                         osk_row_ = 1u;
@@ -1622,7 +1631,7 @@ ShellStepResult UiShell::update_60hz(const platform::PadState& pad, UiSoundscape
                         osk_upper_ = false;
                         osk_search_mode_ = false;
                         osk_hub_mode_ = false;
-                        osk_account_mode_ = 6u;  // Send Chat Message
+                        osk_account_mode_ = 6u;  // Send Room Chat or Friend DM
                         osk_open_ = true;
                         play_sfx(UiSound::OverlayOpen);
                     }
@@ -2818,10 +2827,10 @@ void UiShell::draw_multiplayer_hub(UiCanvas& canvas, const UiFontAtlas& font) co
             if (hub_state_.social_entries[i].status == 3u) ++req_cnt;
         }
         if (hub_state_.account_signed_in) {
-            std::snprintf(social_sub, sizeof(social_sub), "%u friend(s) online  |  %zu request(s)  |  Live global & room chat",
+            std::snprintf(social_sub, sizeof(social_sub), "%u friend(s) online  |  %zu request(s)  |  Friend DMs & Room Chat",
                           static_cast<unsigned>(hub_state_.account_friends_online), req_cnt);
         } else {
-            std::snprintf(social_sub, sizeof(social_sub), "Sign in to manage Friends, Requests & Live Community Chat");
+            std::snprintf(social_sub, sizeof(social_sub), "Link in P5PSP Discord (/link-ps5) for Friends, DMs & Room Chat");
         }
         char online_sub[96];
         if (hub_state_.connected) {
@@ -2909,12 +2918,10 @@ void UiShell::draw_multiplayer_hub(UiCanvas& canvas, const UiFontAtlas& font) co
                           static_cast<unsigned>(hub_state_.account_friends_online));
         } else if (diag_.net_connected) {
             if (diag_.net_is_wifi) {
-                std::snprintf(status_sub, sizeof(status_sub), "Online  -  Wi-Fi (%u%%)  |  Sign in or link at http://%s",
-                              static_cast<unsigned>(diag_.net_signal_percent),
-                              hub_state_.hub_host[0] ? hub_state_.hub_host : "192.168.12.171");
+                std::snprintf(status_sub, sizeof(status_sub), "Online  -  Wi-Fi (%u%%)  |  Join P5PSP Discord & run /link-ps5",
+                              static_cast<unsigned>(diag_.net_signal_percent));
             } else {
-                std::snprintf(status_sub, sizeof(status_sub), "Online  -  Wired LAN  |  Sign in or link at http://%s",
-                              hub_state_.hub_host[0] ? hub_state_.hub_host : "192.168.12.171");
+                std::snprintf(status_sub, sizeof(status_sub), "Online  -  Wired LAN  |  Join P5PSP Discord & run /link-ps5");
             }
         } else {
             std::snprintf(status_sub, sizeof(status_sub), "Offline  -  No Active Network Link");
@@ -2965,14 +2972,13 @@ void UiShell::draw_multiplayer_hub(UiCanvas& canvas, const UiFontAtlas& font) co
         kv(py + 420, "Console IP / Virtual MAC",
            diag_.net_ip[0] ? diag_.net_ip : (hub_state_.local_mac[0] ? hub_state_.local_mac : "02:50:55:13:60:01"),
            diag_.net_connected ? theme::kAccentEmerald : theme::kTextMuted);
-        char link_val[80];
+        char link_val[96];
         if (hub_state_.discord_link_code[0] != '\0') {
-            std::snprintf(link_val, sizeof(link_val), "%s  (Web http://%s or Discord /link-ps5)",
+            std::snprintf(link_val, sizeof(link_val), "%s  (Run /link-ps5 %s in P5PSP Discord)",
                           hub_state_.discord_link_code,
-                          hub_state_.hub_host[0] ? hub_state_.hub_host : "192.168.12.171");
+                          hub_state_.discord_link_code);
         } else {
-            std::snprintf(link_val, sizeof(link_val), "Connect to Online Hub (%s) to generate",
-                          hub_state_.hub_host[0] ? hub_state_.hub_host : "192.168.12.171");
+            std::snprintf(link_val, sizeof(link_val), "Connect to Online Hub to generate Discord Link Code");
         }
         kv(py + 490, "Console Link Code", link_val,
            hub_state_.discord_link_code[0] ? theme::kAccentBlueSoft : theme::kTextSecondary);
@@ -2986,7 +2992,7 @@ void UiShell::draw_multiplayer_hub(UiCanvas& canvas, const UiFontAtlas& font) co
         const int32_t right_w = 592;
 
         font.draw_text(canvas, left_x, py + 102, "Friends & Incoming Requests", FontSize::BodyBold, theme::kAccentBlueSoft);
-        font.draw_text(canvas, right_x, py + 102, "Live Global & Room Chat", FontSize::BodyBold, theme::kAccentBlueSoft);
+        font.draw_text(canvas, right_x, py + 102, "Room Chat & Friend Direct Messages", FontSize::BodyBold, theme::kAccentBlueSoft);
 
         if (!hub_state_.account_signed_in) {
             canvas.fill_rounded_rect(left_x, py + 144, left_w, 540, 16, rgba(255, 255, 255, 6));
@@ -3037,8 +3043,8 @@ void UiShell::draw_multiplayer_hub(UiCanvas& canvas, const UiFontAtlas& font) co
         canvas.fill_rounded_rect(right_x, py + 144, right_w, 540, 16, rgba(9, 12, 18, 200));
         canvas.stroke_rounded_rect(right_x, py + 144, right_w, 540, 16, 1, theme::kGlassBorder);
         if (hub_state_.chat_count == 0u) {
-            font.draw_text(canvas, right_x + 28, py + 188, "No chat messages yet.", FontSize::BodyBold, theme::kTextSecondary);
-            font.draw_text(canvas, right_x + 28, py + 226, "Press R2 to send a message to Global / Room Chat!", FontSize::Caption, theme::kTextMuted);
+            font.draw_text(canvas, right_x + 28, py + 188, "No direct or room messages yet.", FontSize::BodyBold, theme::kTextSecondary);
+            font.draw_text(canvas, right_x + 28, py + 226, "Select a friend or join a room, then press R2 to send a message.", FontSize::Caption, theme::kTextMuted);
         } else {
             const size_t cvis = hub_state_.chat_count < 6u ? hub_state_.chat_count : 6u;
             for (size_t ci = 0u; ci < cvis; ++ci) {
@@ -3522,7 +3528,7 @@ void UiShell::draw_osk_modal(UiCanvas& canvas, const UiFontAtlas& font) const no
     } else if (osk_account_mode_ == 5u) {
         osk_title = "Add Friend  -  Enter @username";
     } else if (osk_account_mode_ == 6u) {
-        osk_title = "Send Live Chat Message (_ = Space)";
+        osk_title = hub_state_.active_room_id ? "Send Room Chat (_ = Space)" : "Send Friend DM (_ = Space)";
     } else {
         osk_title = "Edit Nickname";
     }

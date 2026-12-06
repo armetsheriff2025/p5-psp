@@ -183,13 +183,47 @@ async function broadcastNewLobbyToDiscord(room) {
   }
 }
 
+async function syncGuildMembersToHub() {
+  const memberIds = [];
+  for (const guild of client.guilds.cache.values()) {
+    try {
+      const members = await guild.members.fetch();
+      for (const m of members.values()) memberIds.push(m.id);
+    } catch (err) {
+      console.warn(`[P5PSP Bot] Member sync fetch failed for ${guild.id}: ${err.message}`);
+    }
+  }
+  if (memberIds.length > 0) {
+    await hubApi('/api/admin/discord-members', {
+      method: 'POST',
+      body: { memberIds },
+    }).catch((err) => console.warn(`[P5PSP Bot] Hub member sync failed: ${err.message}`));
+  }
+}
+
 client.once('ready', async () => {
   console.log(`[P5PSP Bot] Logged in as ${client.user.tag} (in ${client.guilds.cache.size} server(s))`);
   await registerCommands().catch((err) => console.error('[P5PSP Bot] Slash command registration failed:', err.message));
   for (const guild of client.guilds.cache.values()) {
     await autoProvisionGuild(guild);
   }
+  await syncGuildMembersToHub();
+  setInterval(() => { void syncGuildMembersToHub(); }, 5 * 60 * 1000).unref();
   void startHubSseListener();
+});
+
+client.on('guildMemberRemove', async (member) => {
+  await hubApi('/api/admin/discord-membership', {
+    method: 'POST',
+    body: { discordUserId: member.id, inServer: false },
+  }).catch(() => {});
+});
+
+client.on('guildMemberAdd', async (member) => {
+  await hubApi('/api/admin/discord-membership', {
+    method: 'POST',
+    body: { discordUserId: member.id, inServer: true },
+  }).catch(() => {});
 });
 
 client.on('guildCreate', async (guild) => {

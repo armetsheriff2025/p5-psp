@@ -23,8 +23,19 @@ export const SLASH_COMMANDS = [
 
   new SlashCommandBuilder()
     .setName('link-ps5')
-    .setDescription('Link your PS5 console using the 6-char code from Network -> Player Profile')
-    .addStringOption((opt) => opt.setName('code').setDescription('6-character Link Code shown on your PS5').setRequired(true)),
+    .setDescription('Link & verify your console account (required for Online Multiplayer & Friends)')
+    .addStringOption((opt) => opt.setName('code').setDescription('6-character Link Code shown in P5PSP -> Network -> Player Profile').setRequired(true))
+    .addStringOption((opt) =>
+      opt.setName('platform')
+        .setDescription('Platform you are playing P5PSP on')
+        .setRequired(false)
+        .addChoices(
+          { name: 'PlayStation 5 (PS5)', value: 'PS5' },
+          { name: 'Linux / Steam Deck', value: 'Linux' },
+          { name: 'Windows PC', value: 'Windows' },
+          { name: 'macOS', value: 'macOS' }
+        )
+    ),
 
   new SlashCommandBuilder()
     .setName('profile')
@@ -174,17 +185,17 @@ export async function handleSlashCommand(interaction, { hubApi, autoMod }) {
 
   if (commandName === 'status') {
     await interaction.deferReply();
-    const s = await hubApi('/api/status');
+    const s = await hubApi('/api/admin/overview');
     const embed = new EmbedBuilder()
       .setTitle('P5PSP Online Hub Telemetry')
       .setColor(0x34d399)
       .addFields(
         { name: 'Online Consoles', value: String(s.onlinePlayers ?? 0), inline: true },
         { name: 'Active Rooms', value: String(s.activeRooms ?? 0), inline: true },
-        { name: 'Ad-Hoc Port', value: `TCP/UDP ${s.hubPort ?? 27312}`, inline: true },
+        { name: 'Verified Accounts', value: String(s.verifiedAccounts ?? 0), inline: true },
         { name: 'Relayed Packets', value: String(s.totalRelayedPackets ?? 0), inline: true },
-        { name: 'Linked PS5s', value: String(s.linkedDiscordUsers ?? 0), inline: true },
-        { name: 'Downloads', value: String(s.downloads ?? 0), inline: true }
+        { name: 'Linked Discord Users', value: String(s.linkedDiscordUsers ?? 0), inline: true },
+        { name: 'Discord Gate', value: s.requireDiscordGate ? 'Enforced' : 'Open', inline: true }
       )
       .setFooter({ text: `Uptime: ${s.uptimeSec ?? 0}s | Protocol P5NH v1` })
       .setTimestamp();
@@ -213,12 +224,17 @@ export async function handleSlashCommand(interaction, { hubApi, autoMod }) {
 
   if (commandName === 'link-ps5') {
     await interaction.deferReply({ ephemeral: true });
+    if (!guild) {
+      return interaction.editReply('You must run `/link-ps5` inside the official **P5PSP Discord server** to verify your account.');
+    }
     const code = interaction.options.getString('code', true).trim().toUpperCase();
+    const platform = interaction.options.getString('platform') || 'PS5';
     try {
       const res = await hubApi('/api/discord/link', {
         method: 'POST',
         body: {
           code,
+          platform,
           discordUserId: interaction.user.id,
           discordTag: interaction.user.tag,
         },
@@ -231,7 +247,7 @@ export async function handleSlashCommand(interaction, { hubApi, autoMod }) {
         }
       }
       return interaction.editReply(
-        `PS5 console linked! Profile **${res.linked.nickname}**${res.linked.username ? ` (\`@${res.linked.username}\`)` : ''} (\`${res.linked.mac}\`) is now connected to your Discord account and the **PS5 Player** role has been granted.`
+        `Console linked & verified on **${res.linked.platform}**! Profile **${res.linked.nickname}**${res.linked.username ? ` (\`@${res.linked.username}\`)` : ''} is now active${res.pushedLive ? ' and signed in live on your console' : ''}. Stay in the Discord server to keep Online Multiplayer & Friends unlocked.`
       );
     } catch (err) {
       return interaction.editReply(`Link failed: ${err.message}. Check your 6-char code in **P5PSP -> Network -> Player Profile**.`);

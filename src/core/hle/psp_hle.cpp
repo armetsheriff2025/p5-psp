@@ -993,13 +993,14 @@ void PspHleKernel::syscall_trampoline(core::AllegrexState& state,
     }
 }
 
-void PspHleKernel::invoke_guest_callback(core::AllegrexState& st,
-                                         core::PspMemory& mem,
-                                         uint32_t func_pc,
-                                         uint32_t arg0,
-                                         uint32_t arg1) noexcept {
+uint32_t PspHleKernel::invoke_guest_callback(core::AllegrexState& st,
+                                             core::PspMemory& mem,
+                                             uint32_t func_pc,
+                                             uint32_t arg0,
+                                             uint32_t arg1,
+                                             uint32_t arg2) noexcept {
     if (!active_cpu_ || in_callback_ || func_pc == 0u || !mem.is_valid_range(func_pc, 4u)) {
-        return;
+        return 0u;
     }
     const core::AllegrexState saved_state = st;
     const bool saved_yield = yield_requested_;
@@ -1015,20 +1016,22 @@ void PspHleKernel::invoke_guest_callback(core::AllegrexState& st,
     st.halted = false;
     st.set_reg(4u, arg0);
     st.set_reg(5u, arg1);
-    st.set_reg(6u, 0u);
+    st.set_reg(6u, arg2);
     st.set_reg(29u, cb_sp);
     st.set_reg(31u, kCallbackReturnTrampoline);
 
-    constexpr uint32_t kMaxCallbackSteps = 16384u;
+    constexpr uint32_t kMaxCallbackSteps = 32768u;
     for (uint32_t step = 0u; step < kMaxCallbackSteps && !callback_done_ && !st.halted; ++step) {
         (void)active_cpu_->step();
     }
 
+    const uint32_t ret_v0 = st.reg(2u);
     in_callback_ = false;
     callback_done_ = false;
     st = saved_state;
     yield_requested_ = saved_yield;
     stop_slice_ = saved_stop;
+    return ret_v0;
 }
 
 void PspHleKernel::handle_syscall(core::AllegrexState& st, core::PspMemory& mem, uint32_t code) noexcept {
@@ -1059,6 +1062,11 @@ void PspHleKernel::handle_syscall(core::AllegrexState& st, core::PspMemory& mem,
         return;
     }
     BoundImport& imp = bound_imports_[slot];
+    const uint32_t call_pc = st.reg(31u);
+    const uint32_t call_a0 = st.reg(4u);
+    const uint32_t call_a1 = st.reg(5u);
+    const uint32_t call_a2 = st.reg(6u);
+    const int32_t call_tid = threads_[current_thread_idx_].uid;
     if (!dispatch_nid(st, mem, imp.library, imp.nid, imp.warn_logged)) {
         if (!imp.warn_logged) {
             imp.warn_logged = true;
@@ -1069,7 +1077,38 @@ void PspHleKernel::handle_syscall(core::AllegrexState& st, core::PspMemory& mem,
         }
         st.set_reg(2u, 0u);
     }
+    auto& te = trace_ring_[trace_head_ % kTraceCap];
+    te.lib = imp.library;
+    te.nid = imp.nid;
+    te.a0 = call_a0;
+    te.a1 = call_a1;
+    te.a2 = call_a2;
+    te.v0 = st.reg(2u);
+    te.pc = call_pc;
+    te.tid = call_tid;
+    ++trace_head_;
+    if (trace_count_ < kTraceCap) ++trace_count_;
     stop_slice_ = exit_requested_ || yield_requested_;
+}
+
+void PspHleKernel::dump_diagnostics() const noexcept {
+    std::printf("  --- HLE THREADS ---\n");
+    for (size_t i = 0u; i < threads_.size(); ++i) {
+        const auto& t = threads_[i];
+        if (t.status == ThreadStatus::Unused) continue;
+        std::printf("    T[%02zu] uid=%d name=%-20s st=%d prio=%d pc=0x%08X ra=0x%08X wait_uid=%d wake=%llu\n",
+                    i, t.uid, t.name, static_cast<int>(t.status), t.priority,
+                    t.saved_state.pc, t.saved_state.reg(31u), t.wait_uid,
+                    static_cast<unsigned long long>(t.wakeup_vblank));
+    }
+    std::printf("  --- LAST %u HLE SYSCALLS ---\n", static_cast<unsigned>(trace_count_));
+    const uint32_t start = (trace_head_ > trace_count_) ? (trace_head_ - trace_count_) : 0u;
+    for (uint32_t i = start; i < trace_head_; ++i) {
+        const auto& te = trace_ring_[i % kTraceCap];
+        std::printf("    [%02u] tid=%d %-22s!0x%08X(a0=0x%X, a1=0x%X, a2=0x%X) -> v0=0x%08X @ra=0x%08X\n",
+                    static_cast<unsigned>(i - start), te.tid, te.lib ? te.lib : "?",
+                    te.nid, te.a0, te.a1, te.a2, te.v0, te.pc);
+    }
 }
 
 bool PspHleKernel::dispatch_nid(core::AllegrexState& st,
@@ -1172,6 +1211,7 @@ bool PspHleKernel::dispatch_nid(core::AllegrexState& st,
             case 0x3A622550u:  // sceCtrlPeekBufferPositive
             case 0x60B81F86u:  // sceCtrlReadBufferNegative
             case 0xC152080Au: {  // sceCtrlPeekBufferNegative
+                const bool is_blocking_read = (nid == 0x1F803938u || nid == 0x60B81F86u);
                 const bool negative = (nid == 0x60B81F86u || nid == 0xC152080Au);
                 const uint32_t count = a1 == 0u ? 1u : std::min(a1, 64u);
                 const uint32_t buttons = negative ? ~ctrl_.buttons : ctrl_.buttons;
@@ -1188,6 +1228,14 @@ bool PspHleKernel::dispatch_nid(core::AllegrexState& st,
                     mem.write8(base + 10u, 0u);
                     mem.write8(base + 11u, 0u);
                     mem.write32(base + 12u, 0u);
+                }
+                if (is_blocking_read) {
+                    auto& cur = threads_[current_thread_idx_];
+                    if (cur.last_ctrl_read_vblank == display_.vblank_count) {
+                        cur.status = ThreadStatus::WaitingVblank;
+                        yield_requested_ = true;
+                    }
+                    cur.last_ctrl_read_vblank = display_.vblank_count;
                 }
                 st.set_reg(2u, count);
                 return true;
@@ -1280,6 +1328,53 @@ bool PspHleKernel::dispatch_nid(core::AllegrexState& st,
             case 0x3FC9AE6Au:  // sceKernelDevkitVersion
                 st.set_reg(2u, 0x06060110u);
                 return true;
+            case 0xFE707FDFu: {  // sceKernelAllocMemoryBlock(name, type, size, opt)
+                const uint32_t ptr = alloc_user_mem(mem, a2, 64u);
+                if (ptr == 0u) {
+                    st.set_reg(2u, kPspErrNoFreeMem);
+                    return true;
+                }
+                for (auto& blk : mem_blocks_) {
+                    if (!blk.used) {
+                        blk.used = true;
+                        blk.uid = next_uid_++;
+                        blk.addr = ptr;
+                        blk.size = a2;
+                        st.set_reg(2u, static_cast<uint32_t>(blk.uid));
+                        return true;
+                    }
+                }
+                st.set_reg(2u, kPspErrNoFreeMem);
+                return true;
+            }
+            case 0xDB83A952u: {  // sceKernelGetMemoryBlockAddr(uid, void** out_addr)
+                for (const auto& blk : mem_blocks_) {
+                    if (blk.used && blk.uid == static_cast<int32_t>(a0)) {
+                        if (a1 != 0u && mem.is_valid_range(a1, 4u)) {
+                            mem.write32(a1, blk.addr);
+                        }
+                        st.set_reg(2u, 0u);
+                        return true;
+                    }
+                }
+                st.set_reg(2u, kPspErrInvalidUid);
+                return true;
+            }
+            case 0x50F61D8Au: {  // sceKernelFreeMemoryBlock(uid)
+                for (auto& blk : mem_blocks_) {
+                    if (blk.used && blk.uid == static_cast<int32_t>(a0)) {
+                        const uint32_t blk_end = blk.addr + align_up_u32(blk.size, 64u);
+                        blk.used = false;
+                        if (blk_end == heap_cursor_) {
+                            heap_cursor_ = blk.addr;
+                        }
+                        st.set_reg(2u, 0u);
+                        return true;
+                    }
+                }
+                st.set_reg(2u, kPspErrInvalidUid);
+                return true;
+            }
             case 0x7591C7DBu:  // sceKernelSetCompiledSdkVersion
             case 0x342061E5u:  // sceKernelSetCompiledSdkVersion370
             case 0x315AD3A0u:  // sceKernelSetCompiledSdkVersion380_390
@@ -1291,7 +1386,6 @@ bool PspHleKernel::dispatch_nid(core::AllegrexState& st,
             case 0x1B4217BCu:  // sceKernelSetCompiledSdkVersion603_605
             case 0x358CA1BBu:  // sceKernelSetCompiledSdkVersion606
             case 0xF77D77CBu:  // sceKernelSetCompilerVersion
-            case 0xFE707FDFu:  // sceKernelAllocMemoryBlock
                 st.set_reg(2u, 0u);
                 return true;
             case 0x13A5ABEFu: {  // sceKernelPrintf
@@ -1546,6 +1640,51 @@ bool PspHleKernel::dispatch_nid(core::AllegrexState& st,
             case 0x94AA61EEu:  // sceKernelGetThreadCurrentPriority
                 st.set_reg(2u, static_cast<uint32_t>(threads_[current_thread_idx_].priority));
                 return true;
+            case 0xBA6B92E2u: {  // sceKernelSysClock2USec(SceKernelSysClock* clock, u32* low, u32* high)
+                uint64_t ticks = 0u;
+                if (a0 != 0u && mem.is_valid_range(a0, 8u)) {
+                    ticks = static_cast<uint64_t>(mem.read32(a0)) | (static_cast<uint64_t>(mem.read32(a0 + 4u)) << 32);
+                }
+                if (a1 != 0u && mem.is_valid_range(a1, 4u)) {
+                    mem.write32(a1, static_cast<uint32_t>(ticks / 1000000ULL));
+                }
+                if (a2 != 0u && mem.is_valid_range(a2, 4u)) {
+                    mem.write32(a2, static_cast<uint32_t>(ticks % 1000000ULL));
+                }
+                st.set_reg(2u, 0u);
+                return true;
+            }
+            case 0x9944F31Fu: {  // sceKernelSuspendThread(thid)
+                const int32_t tid = static_cast<int32_t>(a0);
+                for (auto& th : threads_) {
+                    if (th.uid == tid && th.status != ThreadStatus::Unused && th.status != ThreadStatus::Finished) {
+                        th.status = ThreadStatus::Sleeping;
+                        st.set_reg(2u, 0u);
+                        return true;
+                    }
+                }
+                st.set_reg(2u, kPspErrInvalidUid);
+                return true;
+            }
+            case 0x75156E8Fu: {  // sceKernelResumeThread(thid)
+                const int32_t tid = static_cast<int32_t>(a0);
+                for (auto& th : threads_) {
+                    if (th.uid == tid && th.status == ThreadStatus::Sleeping) {
+                        th.status = ThreadStatus::Ready;
+                        st.set_reg(2u, 0u);
+                        return true;
+                    }
+                }
+                st.set_reg(2u, 0u);
+                return true;
+            }
+            case 0x6652B8CAu:  // sceKernelSetAlarm(clock, handler, common)
+            case 0xB2C25152u:  // sceKernelSetSysClockAlarm
+                st.set_reg(2u, static_cast<uint32_t>(next_uid_++));
+                return true;
+            case 0x7E65B999u:  // sceKernelCancelAlarm
+                st.set_reg(2u, 0u);
+                return true;
             case 0xD6DA4BA1u:  // sceKernelCreateSema(name, attr, initVal, maxVal, opt)
                 for (auto& s : syncs_) {
                     if (!s.used) {
@@ -1691,6 +1830,30 @@ bool PspHleKernel::dispatch_nid(core::AllegrexState& st,
                 }
                 st.set_reg(2u, kPspErrInvalidUid);
                 return true;
+            case 0xA66B0120u: {  // sceKernelReferEventFlagStatus(evfid, SceKernelEventFlagInfo* info)
+                for (const auto& s : syncs_) {
+                    if (s.used && s.uid == static_cast<int32_t>(a0)) {
+                        if (a1 != 0u && mem.is_valid_range(a1, 56u)) {
+                            mem.write32(a1 + 0u, 56u);
+                            for (size_t i = 0u; i < 32u; ++i) {
+                                mem.write8(a1 + 4u + static_cast<uint32_t>(i), static_cast<uint8_t>(s.name[i]));
+                            }
+                            mem.write32(a1 + 36u, s.attr);
+                            mem.write32(a1 + 40u, s.bits);
+                            mem.write32(a1 + 44u, s.bits);
+                            uint32_t waiters = 0u;
+                            for (const auto& th : threads_) {
+                                if (th.status == ThreadStatus::WaitingEventFlag && th.wait_uid == s.uid) ++waiters;
+                            }
+                            mem.write32(a1 + 48u, waiters);
+                        }
+                        st.set_reg(2u, 0u);
+                        return true;
+                    }
+                }
+                st.set_reg(2u, kPspErrInvalidUid);
+                return true;
+            }
             case 0x402FCF22u:  // sceKernelWaitEventFlag(evfid, bits, wait, outBits, timeout)
             case 0x328C546Au:  // sceKernelWaitEventFlagCB
             case 0x30FD48F0u: {  // sceKernelPollEventFlag
@@ -2524,13 +2687,27 @@ bool PspHleKernel::dispatch_nid(core::AllegrexState& st,
             const bool has_device = (std::strchr(raw, ':') != nullptr);
             if (has_device || io_cwd_[0] == '\0') {
                 std::snprintf(out, cap, "%s", raw);
-                return;
+            } else {
+                const char* tail = raw;
+                while (tail[0] == '/' || tail[0] == '\\') ++tail;
+                const size_t cwd_len = std::strlen(io_cwd_);
+                const bool need_slash = (cwd_len > 0u && io_cwd_[cwd_len - 1u] != '/' && io_cwd_[cwd_len - 1u] != ':');
+                std::snprintf(out, cap, "%s%s%s", io_cwd_, need_slash ? "/" : "", tail);
             }
-            const char* tail = raw;
-            while (tail[0] == '/' || tail[0] == '\\') ++tail;
-            const size_t cwd_len = std::strlen(io_cwd_);
-            const bool need_slash = (cwd_len > 0u && io_cwd_[cwd_len - 1u] != '/' && io_cwd_[cwd_len - 1u] != ':');
-            std::snprintf(out, cap, "%s%s%s", io_cwd_, need_slash ? "/" : "", tail);
+            for (size_t i = 0u; out[i] != '\0'; ++i) {
+                if (out[i] == '\\') out[i] = '/';
+            }
+        };
+        auto starts_with_ci_local = [](const char* s, const char* pref) noexcept -> bool {
+            for (size_t i = 0u; pref[i] != '\0'; ++i) {
+                char a = s[i];
+                char b = pref[i];
+                if (a == '\0') return false;
+                if (a >= 'A' && a <= 'Z') a = static_cast<char>(a + ('a' - 'A'));
+                if (b >= 'A' && b <= 'Z') b = static_cast<char>(b + ('a' - 'A'));
+                if (a != b) return false;
+            }
+            return true;
         };
 
         switch (nid) {
@@ -2587,12 +2764,12 @@ bool PspHleKernel::dispatch_nid(core::AllegrexState& st,
                     return true;
                 }
                 if (disc_iso_ && disc_iso_->is_open() &&
-                    (std::strncmp(path, "disc0:", 6u) == 0 || std::strncmp(path, "umd0:", 5u) == 0 ||
-                     std::strncmp(path, "PSP_GAME", 8u) == 0 || path[0] == '/')) {
+                    (starts_with_ci_local(path, "disc0:") || starts_with_ci_local(path, "umd0:") ||
+                     starts_with_ci_local(path, "umd:") || starts_with_ci_local(path, "PSP_GAME") || path[0] == '/')) {
                     const char* rel = strip_disc_prefix(path);
                     core::IsoFileLocation loc{};
                     bool block_dev = false;
-                    if (rel[0] == '\0' && std::strncmp(path, "umd0:", 5u) == 0) {
+                    if (rel[0] == '\0' && (starts_with_ci_local(path, "umd0:") || starts_with_ci_local(path, "umd:"))) {
                         loc.found = true;
                         loc.is_dir = false;
                         loc.extent_lba = 0u;
@@ -3149,7 +3326,6 @@ bool PspHleKernel::dispatch_nid(core::AllegrexState& st,
         switch (nid) {
             case 0x682A619Bu:  // sceMpegInit
             case 0x874624D6u:  // sceMpegFinish
-            case 0x37295ED8u:  // sceMpegRingbufferConstruct
             case 0x13407F13u:  // sceMpegRingbufferDestruct
             case 0xD8C5F121u:  // sceMpegCreate
             case 0x606A4649u:  // sceMpegDelete
@@ -3161,10 +3337,33 @@ bool PspHleKernel::dispatch_nid(core::AllegrexState& st,
             case 0x0E3C2E9Du:  // sceMpegAvcDecode
             case 0x740FCCD1u:  // sceMpegAvcDecodeStop
             case 0x800C44DFu:  // sceMpegAtracDecode
-            case 0xB240A59Eu:  // sceMpegRingbufferPut
             case 0xCEB870B1u:  // sceMpegFreeAvcEsBuf
                 st.set_reg(2u, 0u);
                 return true;
+            case 0x37295ED8u: {  // sceMpegRingbufferConstruct(rb, packets, data, size, cb, cb_arg)
+                const uint32_t cb_arg = st.reg(9u);
+                if (a0 != 0u && mem.is_valid_range(a0, 44u)) {
+                    mem.write32(a0 + 0x00u, a1);        // iPackets
+                    mem.write32(a0 + 0x04u, 0u);        // iReadPackets
+                    mem.write32(a0 + 0x08u, 0u);        // iWritePackets
+                    mem.write32(a0 + 0x0Cu, 0u);        // iUnk0
+                    mem.write32(a0 + 0x10u, 2048u);     // iPacketSize
+                    mem.write32(a0 + 0x14u, a2);        // pData
+                    mem.write32(a0 + 0x18u, t0);        // Callback
+                    mem.write32(a0 + 0x1Cu, cb_arg);    // pCBparam
+                    mem.write32(a0 + 0x20u, a2 + a3);   // pDataUpperBound
+                    mem.write32(a0 + 0x24u, 0u);        // iSemaID
+                    mem.write32(a0 + 0x28u, 0u);        // pMpeg
+                }
+                st.set_reg(2u, 0u);
+                return true;
+            }
+            case 0xB240A59Eu: {  // sceMpegRingbufferPut(rb, num_packets, available)
+                // Clean EOF skip (0 packets put) until M7.2 H.264/PMF decoder is implemented so games
+                // advance immediately past intro FMVs to playable menus (e.g. Manhunt 2).
+                st.set_reg(2u, 0u);
+                return true;
+            }
             case 0xA780CF7Eu:  // sceMpegMallocAvcEsBuf (must return non-null handle)
                 st.set_reg(2u, static_cast<uint32_t>(next_uid_++));
                 return true;
@@ -3174,9 +3373,15 @@ bool PspHleKernel::dispatch_nid(core::AllegrexState& st,
             case 0xD7A29F46u:  // sceMpegRingbufferQueryMemSize(packets)
                 st.set_reg(2u, (a0 > 0u ? a0 : 16u) * 2048u);
                 return true;
-            case 0xB5F6DC87u:  // sceMpegRingbufferAvailableSize
-                st.set_reg(2u, 16u);
+            case 0xB5F6DC87u: {  // sceMpegRingbufferAvailableSize
+                uint32_t avail = 16u;
+                if (a0 != 0u && mem.is_valid_range(a0, 4u)) {
+                    const uint32_t pkts = mem.read32(a0 + 0x00u);
+                    if (pkts > 0u && pkts <= 4096u) avail = pkts;
+                }
+                st.set_reg(2u, avail);
                 return true;
+            }
             case 0x42560F23u:  // sceMpegRegistStream
                 st.set_reg(2u, 1u);
                 return true;
@@ -3210,9 +3415,23 @@ bool PspHleKernel::dispatch_nid(core::AllegrexState& st,
                 }
                 st.set_reg(2u, 0u);
                 return true;
+            case 0x211A057Cu: {  // sceMpegAvcQueryYCbCrSize(mpeg, mode, width, height, result_ptr)
+                const uint32_t w = (a2 > 0u && a2 <= 1024u) ? ((a2 + 15u) & ~15u) : 480u;
+                const uint32_t h = (a3 > 0u && a3 <= 1024u) ? ((a3 + 15u) & ~15u) : 272u;
+                const uint32_t sz = (w * h * 3u) / 2u + 0x1000u;
+                if (t0 != 0u && mem.is_valid_range(t0, 4u)) {
+                    mem.write32(t0, sz);
+                }
+                st.set_reg(2u, 0u);
+                return true;
+            }
+            case 0xF8DCB679u:  // sceMpegQueryAtracEsSize(mpeg, esSize_out, outSize_out)
+                if (a1 != 0u && mem.is_valid_range(a1, 4u)) mem.write32(a1, 0x0800u);
+                if (a2 != 0u && mem.is_valid_range(a2, 4u)) mem.write32(a2, 0x2000u);
+                st.set_reg(2u, 0u);
+                return true;
             case 0xFE246728u:  // sceMpegGetAvcAu
             case 0xE1CE83A7u:  // sceMpegGetAtracAu
-            case 0xF8DCB679u:  // sceMpegQueryAtracEsSize
                 st.set_reg(2u, 0x80618001u);  // Clean EOF/no-data skip until M7.2 FMV decoder
                 return true;
             default:
@@ -3362,6 +3581,14 @@ bool PspHleKernel::dispatch_nid(core::AllegrexState& st,
             case 0x6B4A146Cu:  // sceUmdGetDriveStat
                 st.set_reg(2u, (disc_iso_ && disc_iso_->is_open()) ? 0x32u : 0x01u);
                 return true;
+            case 0x340B7686u: {  // sceUmdGetDiscInfo(pspUmdInfo* info)
+                if (a0 != 0u && mem.is_valid_range(a0, 8u)) {
+                    mem.write32(a0 + 0u, 8u);
+                    mem.write32(a0 + 4u, 0x10u);  // PSP_UMD_TYPE_GAME
+                }
+                st.set_reg(2u, 0u);
+                return true;
+            }
             case 0xC6183D47u:  // sceUmdActivate
             case 0xE83742BAu:  // sceUmdDeactivate
             case 0x8EF08FCEu:  // sceUmdWaitDriveStat
@@ -3369,6 +3596,58 @@ bool PspHleKernel::dispatch_nid(core::AllegrexState& st,
             case 0x4A9E5E29u:  // sceUmdWaitDriveStatCB
             case 0xAEE7404Du:  // sceUmdRegisterUMDCallBack
             case 0xBD2BDE07u:  // sceUmdUnRegisterUMDCallBack
+            case 0x87533940u:  // sceUmdReplaceProhibit
+            case 0xCBE9F02Au:  // sceUmdReplacePermit
+                st.set_reg(2u, 0u);
+                return true;
+        }
+    }
+
+    if (std::strcmp(lib, "sceMp3") == 0) {
+        switch (nid) {
+            case 0x07EC321Au:  // sceMp3ReserveMp3Handle
+                st.set_reg(2u, 0u);  // Handle 0
+                return true;
+            case 0x8F450998u:  // sceMp3GetSamplingRate
+                st.set_reg(2u, 44100u);
+                return true;
+            case 0x7F696782u:  // sceMp3GetMp3ChannelNum
+                st.set_reg(2u, 2u);
+                return true;
+            case 0x87677E40u:  // sceMp3GetBitRate
+                st.set_reg(2u, 128u);
+                return true;
+            case 0x87C263D1u:  // sceMp3GetMaxOutputSample
+                st.set_reg(2u, 1152u);
+                return true;
+            case 0xAE6D2027u:  // sceMp3GetVersion
+                st.set_reg(2u, 1u);
+                return true;
+            case 0xA703FE0Fu:  // sceMp3GetInfoToAddStreamData(handle, dst_out, towrite_out, srcpos_out)
+                if (a1 != 0u && mem.is_valid_range(a1, 4u)) mem.write32(a1, 0u);
+                if (a2 != 0u && mem.is_valid_range(a2, 4u)) mem.write32(a2, 0u);
+                if (a3 != 0u && mem.is_valid_range(a3, 4u)) mem.write32(a3, 0u);
+                st.set_reg(2u, 0u);
+                return true;
+            case 0xD021C0FBu:  // sceMp3Decode(handle, dst_out)
+                if (a1 != 0u && mem.is_valid_range(a1, 4u)) mem.write32(a1, 0u);
+                st.set_reg(2u, 0u);
+                return true;
+            default:  // InitResource (0x35750070), TermResource, Release, Init, CheckStreamDataNeeded, etc.
+                st.set_reg(2u, 0u);
+                return true;
+        }
+    }
+
+    if (std::strcmp(lib, "sceHprm") == 0) {
+        switch (nid) {
+            case 0x1910B327u:  // sceHprmPeekCurrentKey(u32* key)
+            case 0x2BCEC83Eu:  // sceHprmPeekLatch(u32* latch)
+            case 0x40D2F9F0u:  // sceHprmReadLatch(u32* latch)
+                if (a0 != 0u && mem.is_valid_range(a0, 4u)) mem.write32(a0, 0u);
+                st.set_reg(2u, 0u);
+                return true;
+            default:  // sceHprmIsHeadphoneExist (0x7E69EDA4), IsRemoteExist, IsMicrophoneExist, etc.
                 st.set_reg(2u, 0u);
                 return true;
         }
@@ -3586,8 +3865,19 @@ bool PspHleKernel::dispatch_nid(core::AllegrexState& st,
                 st.set_reg(2u, 0u);
                 return true;
             }
+            case 0x42842C77u:  // sceRtcConvertUtcToLocalTime(const u64* tickUTC, u64* tickLocal)
+            case 0x34885E0Du: {  // sceRtcConvertLocalTimeToUTC(const u64* tickLocal, u64* tickUTC)
+                if (a0 != 0u && a1 != 0u && mem.is_valid_range(a0, 8u) && mem.is_valid_range(a1, 8u)) {
+                    const uint32_t lo = mem.read32(a0 + 0u);
+                    const uint32_t hi = mem.read32(a0 + 4u);
+                    mem.write32(a1 + 0u, lo);
+                    mem.write32(a1 + 4u, hi);
+                }
+                st.set_reg(2u, 0u);
+                return true;
+            }
             case 0xE7C27D1Bu:  // sceRtcGetCurrentClockLocalTime(ScePspDateTime*)
-            case 0x42842C77u: {  // sceRtcGetCurrentClock(ScePspDateTime*, int tz)
+            case 0x4CFA57B0u: {  // sceRtcGetCurrentClock(ScePspDateTime*, int tz)
                 if (a0 != 0u && mem.is_valid_range(a0, 16u)) {
                     const uint32_t sec_total = static_cast<uint32_t>(display_.vblank_count / 60u);
                     mem.write16(a0 + 0u, 2026u);

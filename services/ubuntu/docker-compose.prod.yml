@@ -50,6 +50,8 @@ services:
       HUB_PORT: "27312"
       BIND_HOST: "0.0.0.0"
       HUB_API_SECRET: "${HUB_API_SECRET:-p5psp-dev-secret}"
+      REQUIRE_DISCORD_LINK: "${REQUIRE_DISCORD_LINK:-true}"
+      DISABLE_WEB_ACCOUNTS: "${DISABLE_WEB_ACCOUNTS:-true}"
       PUBLIC_DOMAIN: "${PUBLIC_DOMAIN:-p5psp.net}"
       DISCORD_INVITE_URL: "${DISCORD_INVITE_URL:-https://discord.gg/5FVvcs3NYj}"
       DISCORD_LOBBY_WEBHOOK_URL: "${DISCORD_LOBBY_WEBHOOK_URL:-}"
@@ -94,6 +96,8 @@ services:
       DISCORD_GUILD_ID: "${DISCORD_GUILD_ID:-}"
       HUB_URL: "http://hub-server:8080"
       HUB_API_SECRET: "${HUB_API_SECRET:-p5psp-dev-secret}"
+      REQUIRE_DISCORD_LINK: "${REQUIRE_DISCORD_LINK:-true}"
+      DISABLE_WEB_ACCOUNTS: "${DISABLE_WEB_ACCOUNTS:-true}"
       PUBLIC_DOMAIN: "${PUBLIC_DOMAIN:-p5psp.net}"
       AUTOMOD_BLOCKED_WORDS: "${AUTOMOD_BLOCKED_WORDS:-}"
     deploy:
@@ -105,6 +109,38 @@ services:
       options:
         max-size: "25m"
         max-file: "5"
+    networks:
+      - p5psp-net
+
+  admin-dashboard:
+    build:
+      context: ../admin-dashboard
+      dockerfile: Dockerfile
+    container_name: p5psp-admin
+    restart: unless-stopped
+    depends_on:
+      hub-server:
+        condition: service_healthy
+    ports:
+      - "${ADMIN_PORT:-9090}:9090/tcp"
+    environment:
+      ADMIN_PORT: "9090"
+      ADMIN_USER: "${ADMIN_USER:-admin}"
+      ADMIN_DASHBOARD_PASSWORD: "${ADMIN_DASHBOARD_PASSWORD:-${HUB_API_SECRET:-p5psp-dev-secret}}"
+      HUB_URL: "http://hub-server:8080"
+      HUB_API_SECRET: "${HUB_API_SECRET:-p5psp-dev-secret}"
+      HOST_NAME: "p5psp-ubuntu"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     networks:
       - p5psp-net
 

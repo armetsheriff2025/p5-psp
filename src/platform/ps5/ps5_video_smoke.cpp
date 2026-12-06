@@ -3258,7 +3258,7 @@ int main() {
             const char* cur_did = (g_art_cache && sel < game_count && sel < LauncherArtCache::kMaxGames &&
                                    g_art_cache->meta[sel].disc_id[0] != '\0')
                                       ? g_art_cache->meta[sel].disc_id
-                                      : "P5BREW";
+                                      : "PSP";
             const char* cur_title = (sel < game_count && games[sel].title[0] != '\0') ? games[sel].title : "P5PSP";
             g_adhoc_hub.set_identity(g_os->shell.settings().player_nickname, cur_did, cur_title);
             g_adhoc_hub.poll_tick(ui_loop_now_us);
@@ -3477,11 +3477,15 @@ int main() {
         } else if (step.action == p5psp::ui::ShellActionKind::HubSocialSync) {
             g_adhoc_hub.request_social_sync();
         } else if (step.action == p5psp::ui::ShellActionKind::HubSendChat) {
-            const std::uint8_t ch_type = (g_adhoc_hub.current_room_id() != 0u) ? 1u : 0u;
-            if (g_adhoc_hub.send_chat(ch_type, "", step.chat_text)) {
-                g_os->shell.show_toast("CHAT SENT", step.chat_text, p5psp::ui::theme::kAccentPsBlue);
+            const bool in_room = (g_adhoc_hub.current_room_id() != 0u);
+            const std::uint8_t ch_type = in_room ? 1u : 2u;  // 1=Room Chat, 2=Friend DM (Global Chat disabled)
+            const char* target = in_room ? "" : step.social_target;
+            if (!in_room && target[0] == '\0') {
+                g_os->shell.show_toast("SELECT FRIEND OR ROOM", "Global chat is disabled", p5psp::ui::theme::kAccentAmber);
+            } else if (g_adhoc_hub.send_chat(ch_type, target, step.chat_text)) {
+                g_os->shell.show_toast(in_room ? "ROOM CHAT SENT" : "DM SENT", step.chat_text, p5psp::ui::theme::kAccentPsBlue);
             } else {
-                g_os->shell.show_toast("CHAT FAILED", "Connect to P5PSP Online Hub first", p5psp::ui::theme::kAccentRose);
+                g_os->shell.show_toast("CHAT FAILED", "Verify account in Discord (/link-ps5) first", p5psp::ui::theme::kAccentRose);
             }
         } else if (step.action == p5psp::ui::ShellActionKind::HubFriendAction) {
             if (g_adhoc_hub.send_friend_action(step.friend_action, step.social_target)) {

@@ -2135,3 +2135,146 @@ P5_TEST(audio_cubic_src_soft_clip_limiter_and_stereo_wide) {
     P5_EXPECT_TRUE(wide_l > cubic_l + 3000);
     P5_EXPECT_TRUE(wide_r < cubic_r - 3000);
 }
+
+P5_TEST(hle_retail_compat_nids_and_rtc_safety) {
+    PspMemory mem(p5psp::core::RamModel::Psp2000_64MB);
+    AllegrexCpu cpu(mem);
+    auto hle = std::make_unique<PspHleKernel>();
+
+    constexpr uint32_t kNidBase = 0x08810000u;
+    constexpr uint32_t kStubBase = 0x08812000u;
+
+    // 1) sceRtc: ConvertUtcToLocalTime (0x42842C77) must copy 8 bytes ONLY (never smash adjacent stack!)
+    mem.write32(kNidBase + 0u, 0x42842C77u);   // sceRtcConvertUtcToLocalTime
+    mem.write32(kNidBase + 4u, 0x4CFA57B0u);   // sceRtcGetCurrentClock
+    // 2) sceMpeg: QueryAtracEsSize + AvcQueryYCbCrSize
+    mem.write32(kNidBase + 8u, 0xF8DCB679u);   // sceMpegQueryAtracEsSize
+    mem.write32(kNidBase + 12u, 0x211A057Cu);  // sceMpegAvcQueryYCbCrSize
+    // 3) SysMemUserForUser: AllocMemoryBlock / GetMemoryBlockAddr / FreeMemoryBlock
+    mem.write32(kNidBase + 16u, 0xFE707FDFu);  // sceKernelAllocMemoryBlock
+    mem.write32(kNidBase + 20u, 0xDB83A952u);  // sceKernelGetMemoryBlockAddr
+    mem.write32(kNidBase + 24u, 0x50F61D8Au);  // sceKernelFreeMemoryBlock
+    // 4) sceUmdUser / sceMp3 / sceHprm
+    mem.write32(kNidBase + 28u, 0x340B7686u);  // sceUmdGetDiscInfo
+    mem.write32(kNidBase + 32u, 0x87533940u);  // sceUmdReplaceProhibit
+    mem.write32(kNidBase + 36u, 0x8F450998u);  // sceMp3GetSamplingRate
+    mem.write32(kNidBase + 40u, 0x7E69EDA4u);  // sceHprmIsHeadphoneExist
+
+    p5psp::core::LoadedElfInfo elf{};
+    elf.status = ElfLoadStatus::Ok;
+    elf.entry_pc = 0x08804000u;
+    elf.gp_value = 0x08808000u;
+    elf.load_base = 0x08804000u;
+    elf.image_end = 0x08820000u;
+    elf.library_count = 6u;
+
+    std::snprintf(elf.libraries[0].name, sizeof(elf.libraries[0].name), "sceRtc");
+    elf.libraries[0].nid_table_addr = kNidBase + 0u;
+    elf.libraries[0].func_table_addr = kStubBase + 0u;
+    elf.libraries[0].func_count = 2u;
+
+    std::snprintf(elf.libraries[1].name, sizeof(elf.libraries[1].name), "sceMpeg");
+    elf.libraries[1].nid_table_addr = kNidBase + 8u;
+    elf.libraries[1].func_table_addr = kStubBase + 16u;
+    elf.libraries[1].func_count = 2u;
+
+    std::snprintf(elf.libraries[2].name, sizeof(elf.libraries[2].name), "SysMemUserForUser");
+    elf.libraries[2].nid_table_addr = kNidBase + 16u;
+    elf.libraries[2].func_table_addr = kStubBase + 32u;
+    elf.libraries[2].func_count = 3u;
+
+    std::snprintf(elf.libraries[3].name, sizeof(elf.libraries[3].name), "sceUmdUser");
+    elf.libraries[3].nid_table_addr = kNidBase + 28u;
+    elf.libraries[3].func_table_addr = kStubBase + 56u;
+    elf.libraries[3].func_count = 2u;
+
+    std::snprintf(elf.libraries[4].name, sizeof(elf.libraries[4].name), "sceMp3");
+    elf.libraries[4].nid_table_addr = kNidBase + 36u;
+    elf.libraries[4].func_table_addr = kStubBase + 72u;
+    elf.libraries[4].func_count = 1u;
+
+    std::snprintf(elf.libraries[5].name, sizeof(elf.libraries[5].name), "sceHprm");
+    elf.libraries[5].nid_table_addr = kNidBase + 40u;
+    elf.libraries[5].func_table_addr = kStubBase + 80u;
+    elf.libraries[5].func_count = 1u;
+
+    P5_EXPECT_TRUE(hle->start_program(mem, cpu, elf));
+    auto sc_at = [&](uint32_t idx) noexcept -> uint32_t {
+        return (mem.read32(kStubBase + idx * 8u + 4u) >> 6) & 0xFFFFFu;
+    };
+
+    auto& st = cpu.state();
+
+    // Verify sceRtcConvertUtcToLocalTime(tickUTC, tickLocal) copies 8 bytes and preserves canary at +8
+    constexpr uint32_t kUtcTick = 0x08900000u;
+    constexpr uint32_t kLocalTick = 0x08900010u;
+    mem.write32(kUtcTick + 0u, 0x12345678u);
+    mem.write32(kUtcTick + 4u, 0x0000ABCDu);
+    mem.write32(kLocalTick + 8u, 0xDEADBEEFu);
+    st.set_reg(4u, kUtcTick);
+    st.set_reg(5u, kLocalTick);
+    PspHleKernel::syscall_trampoline(st, mem, sc_at(0u), hle.get());
+    P5_EXPECT_EQ(st.reg(2u), 0u);
+    P5_EXPECT_EQ(mem.read32(kLocalTick + 0u), 0x12345678u);
+    P5_EXPECT_EQ(mem.read32(kLocalTick + 4u), 0x0000ABCDu);
+    P5_EXPECT_EQ(mem.read32(kLocalTick + 8u), 0xDEADBEEFu);
+
+    // Verify sceMpegQueryAtracEsSize + sceMpegAvcQueryYCbCrSize
+    constexpr uint32_t kOutA = 0x08900100u;
+    constexpr uint32_t kOutB = 0x08900104u;
+    st.set_reg(4u, 0x100u);
+    st.set_reg(5u, kOutA);
+    st.set_reg(6u, kOutB);
+    PspHleKernel::syscall_trampoline(st, mem, sc_at(2u), hle.get());
+    P5_EXPECT_EQ(st.reg(2u), 0u);
+    P5_EXPECT_TRUE(mem.read32(kOutA) > 0u);
+    P5_EXPECT_TRUE(mem.read32(kOutB) > 0u);
+
+    constexpr uint32_t kYuvOut = 0x08900108u;
+    st.set_reg(4u, 0x100u);
+    st.set_reg(5u, 1u);
+    st.set_reg(6u, 480u);
+    st.set_reg(7u, 272u);
+    st.set_reg(8u, kYuvOut);
+    PspHleKernel::syscall_trampoline(st, mem, sc_at(3u), hle.get());
+    P5_EXPECT_EQ(st.reg(2u), 0u);
+    P5_EXPECT_TRUE(mem.read32(kYuvOut) >= 480u * 272u);
+
+    // Verify sceKernelAllocMemoryBlock + GetMemoryBlockAddr + FreeMemoryBlock
+    constexpr uint32_t kName = 0x08900200u;
+    constexpr uint32_t kAddrOut = 0x08900220u;
+    mem.write32(kName, 0x424D454Du);  // "MEMB"
+    mem.write8(kName + 4u, 0u);
+    st.set_reg(4u, kName);
+    st.set_reg(5u, 0u);
+    st.set_reg(6u, 0x10000u);
+    st.set_reg(7u, 0u);
+    PspHleKernel::syscall_trampoline(st, mem, sc_at(4u), hle.get());
+    const uint32_t blk_uid = st.reg(2u);
+    P5_EXPECT_TRUE(static_cast<int32_t>(blk_uid) > 0);
+    st.set_reg(4u, blk_uid);
+    st.set_reg(5u, kAddrOut);
+    PspHleKernel::syscall_trampoline(st, mem, sc_at(5u), hle.get());
+    P5_EXPECT_EQ(st.reg(2u), 0u);
+    P5_EXPECT_TRUE(mem.read32(kAddrOut) >= 0x08A00000u);
+    st.set_reg(4u, blk_uid);
+    PspHleKernel::syscall_trampoline(st, mem, sc_at(6u), hle.get());
+    P5_EXPECT_EQ(st.reg(2u), 0u);
+
+    // Verify sceUmdGetDiscInfo, sceUmdReplaceProhibit, sceMp3GetSamplingRate, sceHprmIsHeadphoneExist
+    constexpr uint32_t kUmdInfo = 0x08900240u;
+    st.set_reg(4u, kUmdInfo);
+    PspHleKernel::syscall_trampoline(st, mem, sc_at(7u), hle.get());
+    P5_EXPECT_EQ(st.reg(2u), 0u);
+    P5_EXPECT_EQ(mem.read32(kUmdInfo + 4u), 0x10u);
+
+    PspHleKernel::syscall_trampoline(st, mem, sc_at(8u), hle.get());
+    P5_EXPECT_EQ(st.reg(2u), 0u);
+    PspHleKernel::syscall_trampoline(st, mem, sc_at(9u), hle.get());
+    P5_EXPECT_EQ(st.reg(2u), 44100u);
+    PspHleKernel::syscall_trampoline(st, mem, sc_at(10u), hle.get());
+    P5_EXPECT_EQ(st.reg(2u), 0u);
+
+    P5_EXPECT_EQ(hle->unresolved_nid_count(), 0u);
+    P5_EXPECT_EQ(mem.bus_fault_count(), 0u);
+}

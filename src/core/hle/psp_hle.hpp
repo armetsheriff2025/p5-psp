@@ -48,6 +48,7 @@ struct HleThread {
     uint32_t wait_out_ptr = 0u;
     uint32_t wait_timeout_ptr = 0u;
     bool waited_vblank_since_setbuf = true;
+    uint64_t last_ctrl_read_vblank = ~0ULL;
     core::AllegrexState saved_state{};
     char name[32]{};
 };
@@ -216,6 +217,7 @@ public:
     [[nodiscard]] uint32_t last_frame_cycles() const noexcept { return last_frame_cycles_; }
     [[nodiscard]] uint64_t total_cycles() const noexcept { return total_cycles_; }
     [[nodiscard]] uint64_t audio_frames_emitted() const noexcept { return audio_frames_emitted_; }
+    void dump_diagnostics() const noexcept;
 
     /// Snapshot/restore full HLE kernel state (preserving host/PS5 runtime pointers & open file handles).
     [[nodiscard]] static constexpr size_t snapshot_byte_size() noexcept { return sizeof(PspHleKernel); }
@@ -338,11 +340,12 @@ private:
     };
 
     void handle_syscall(core::AllegrexState& st, core::PspMemory& mem, uint32_t code) noexcept;
-    void invoke_guest_callback(core::AllegrexState& st,
-                               core::PspMemory& mem,
-                               uint32_t func_pc,
-                               uint32_t arg0,
-                               uint32_t arg1) noexcept;
+    uint32_t invoke_guest_callback(core::AllegrexState& st,
+                                   core::PspMemory& mem,
+                                   uint32_t func_pc,
+                                   uint32_t arg0,
+                                   uint32_t arg1,
+                                   uint32_t arg2 = 0u) noexcept;
     bool dispatch_nid(core::AllegrexState& st,
                       core::PspMemory& mem,
                       const char* lib,
@@ -456,6 +459,20 @@ private:
     uint64_t frame_start_cycles_ = 0u;
     bool vblank_waited_this_frame_ = false;
     uint64_t total_cycles_ = 0u;
+    struct SyscallTraceEntry {
+        const char* lib = nullptr;
+        uint32_t nid = 0u;
+        uint32_t a0 = 0u;
+        uint32_t a1 = 0u;
+        uint32_t a2 = 0u;
+        uint32_t v0 = 0u;
+        uint32_t pc = 0u;
+        int32_t tid = 0;
+    };
+    static constexpr size_t kTraceCap = 48u;
+    SyscallTraceEntry trace_ring_[kTraceCap]{};
+    uint32_t trace_head_ = 0u;
+    uint32_t trace_count_ = 0u;
 };
 
 }  // namespace p5psp::hle

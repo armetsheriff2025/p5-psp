@@ -1,0 +1,9 @@
+{
+  "name": "p5psp-admin-dashboard",
+  "version": "1.0.0",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "start": "node src/server.js"
+  }
+}

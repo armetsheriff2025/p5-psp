@@ -9,7 +9,7 @@ const DEFAULT_COMPAT = [
     region: 'USA',
     status: 'Playable',
     fps: '30–60 FPS (HD 4X)',
-    notes: 'Boots cleanly on PS5 RDNA2 HD 4X. Active core pass fixing HUD bar refresh & savedata dialog.',
+    notes: '0 unresolved NIDs, 0 bus faults in Retail Harness. RDNA2 HD 4X rendering verified.',
     multiplayer: 'Ad-Hoc Tag Missions',
     updatedAt: '2026-12-06',
   },
@@ -19,43 +19,165 @@ const DEFAULT_COMPAT = [
     region: 'USA',
     status: 'In-Game',
     fps: '30–60 FPS (HD 4X)',
-    notes: 'Full PIC1/SND0 launcher integration and RDNA2 GE compute pipeline verified on FW 13.60.',
+    notes: '0 unresolved NIDs, 0 bus faults. Advances cleanly through SCE/Santa Monica boot into menus.',
     multiplayer: 'Single-Player',
     updatedAt: '2026-12-06',
   },
   {
-    discId: 'P5BREW',
-    title: 'P5BREW Neon Pong (Bundled Homebrew)',
-    region: 'BREW',
-    status: 'Perfect',
+    discId: 'UCUS98653',
+    title: 'God of War: Chains of Olympus',
+    region: 'USA',
+    status: 'In-Game',
+    fps: '30–60 FPS (HD 4X)',
+    notes: '0 unresolved NIDs, 0 bus faults in Retail Harness.',
+    multiplayer: 'Single-Player',
+    updatedAt: '2026-12-06',
+  },
+  {
+    discId: 'ULUS10102',
+    title: 'Mortal Kombat: Unchained',
+    region: 'USA',
+    status: 'Playable',
+    fps: '30–60 FPS (HD 4X)',
+    notes: '0 unresolved NIDs, 0 bus faults. Chained RDNA2 compute rasterizer + 60Hz CWCheats.',
+    multiplayer: 'Ad-Hoc Versus',
+    updatedAt: '2026-12-06',
+  },
+  {
+    discId: 'UCUS98632',
+    title: 'Gran Turismo',
+    region: 'USA',
+    status: 'In-Game',
     fps: '60 FPS (HD 4X)',
-    notes: 'Bundled clean-room ELF32+VFPU verification title running locked 60 FPS.',
-    multiplayer: 'Local 2P',
+    notes: '0 unresolved NIDs, 0 bus faults. Fixed sceKernelAllocMemoryBlock + VBlank ctrl pacing + sceMp3/sceHprm.',
+    multiplayer: '4P Ad-Hoc Racing',
     updatedAt: '2026-12-06',
   },
   {
-    discId: 'ULUS10391',
-    title: 'Monster Hunter Freedom Unite',
+    discId: 'ULUS10280',
+    title: 'Manhunt 2',
     region: 'USA',
-    status: 'Target',
-    fps: '30 FPS Target',
-    notes: 'Primary Ad-Hoc Online Hub flagship target for 4-player PS5 hunting rooms.',
-    multiplayer: '4P Ad-Hoc Online Hub',
+    status: 'In-Game',
+    fps: '30–60 FPS (HD 4X)',
+    notes: '0 unresolved NIDs, 0 bus faults. Fixed sceMpegQueryAtracEsSize + AvcQueryYCbCrSize launch exit.',
+    multiplayer: 'Single-Player',
     updatedAt: '2026-12-06',
   },
   {
-    discId: 'ULUS10566',
-    title: 'Dragon Ball Z: Tenkaichi Tag Team',
+    discId: 'ULUS10480',
+    title: 'Prince of Persia: The Forgotten Sands',
     region: 'USA',
-    status: 'Target',
-    fps: '60 FPS Target',
-    notes: '2v2 Ad-Hoc multiplayer target with low-latency UDP packet relay.',
-    multiplayer: '4P Ad-Hoc Online Hub',
+    status: 'In-Game',
+    fps: '30–60 FPS (HD 4X)',
+    notes: '0 unresolved NIDs, 0 bus faults. Fixed sceRtcConvertUtcToLocalTime stack overwrite.',
+    multiplayer: 'Single-Player',
+    updatedAt: '2026-12-06',
+  },
+  {
+    discId: 'ULUS10023',
+    title: 'Dead to Rights: Reckoning',
+    region: 'USA',
+    status: 'In-Game',
+    fps: '30–60 FPS (HD 4X)',
+    notes: '0 unresolved NIDs, 0 bus faults in Retail Harness.',
+    multiplayer: 'Ad-Hoc Deathmatch',
+    updatedAt: '2026-12-06',
+  },
+  {
+    discId: 'ULUS10210',
+    title: 'Ghost Rider',
+    region: 'USA',
+    status: 'In-Game',
+    fps: '30–60 FPS (HD 4X)',
+    notes: '0 unresolved NIDs, 0 bus faults in Retail Harness.',
+    multiplayer: 'Ad-Hoc Race',
+    updatedAt: '2026-12-06',
+  },
+  {
+    discId: 'ULUS10317',
+    title: 'Spider-Man 3',
+    region: 'USA',
+    status: 'In-Game',
+    fps: '30–60 FPS (HD 4X)',
+    notes: '0 unresolved NIDs, 0 bus faults in Retail Harness.',
+    multiplayer: 'Single-Player',
+    updatedAt: '2026-12-06',
+  },
+  {
+    discId: 'ULUS10386',
+    title: 'Spider-Man: Web of Shadows',
+    region: 'USA',
+    status: 'In-Game',
+    fps: '30–60 FPS (HD 4X)',
+    notes: '0 unresolved NIDs, 0 bus faults in Retail Harness.',
+    multiplayer: 'Single-Player',
+    updatedAt: '2026-12-06',
+  },
+  {
+    discId: 'ULUS10218',
+    title: 'Call of Duty: Roads to Victory',
+    region: 'USA',
+    status: 'Boots',
+    fps: 'Intro FMV',
+    notes: '0 unresolved NIDs, 0 bus faults. Waiting on M7.2 H.264/PMF intro movie decoder.',
+    multiplayer: '6P Ad-Hoc',
+    updatedAt: '2026-12-06',
+  },
+  {
+    discId: 'ULES00789',
+    title: 'Dragon Ball Z: Shin Budokai 2',
+    region: 'EUR',
+    status: 'Boots',
+    fps: 'Booting',
+    notes: '0 unresolved NIDs, 0 bus faults. Investigating CRI Wave Out thread pacing.',
+    multiplayer: '2P Ad-Hoc Versus',
+    updatedAt: '2026-12-06',
+  },
+  {
+    discId: 'ULUS10160',
+    title: 'Grand Theft Auto: Vice City Stories',
+    region: 'USA',
+    status: 'Boots',
+    fps: 'Investigating',
+    notes: '0 unresolved NIDs. Case-insensitive UMD path normalization fixed; investigating memory bus faults.',
+    multiplayer: '6P Ad-Hoc',
+    updatedAt: '2026-12-06',
+  },
+  {
+    discId: 'ULUS10469',
+    title: "Dante's Inferno",
+    region: 'USA',
+    status: 'Boots',
+    fps: 'Investigating',
+    notes: '0 unresolved NIDs. Engine + FMOD audio threads initialize cleanly; investigating bus faults.',
+    multiplayer: 'Single-Player',
+    updatedAt: '2026-12-06',
+  },
+  {
+    discId: 'ULUS10455',
+    title: "Assassin's Creed: Bloodlines",
+    region: 'USA',
+    status: 'Boots',
+    fps: 'Investigating',
+    notes: '0 unresolved NIDs. Renders initial pixels; investigating memory faults.',
+    multiplayer: 'Single-Player',
     updatedAt: '2026-12-06',
   },
 ];
 
 const DEFAULT_RELEASES = [
+  {
+    version: 'v0.9.5-ps5',
+    date: '2026-12-06',
+    firmware: 'PS5 FW 13.60 (ShadowMountPlus / etaHEN / kstuff-ng)',
+    format: 'PPSA99201.ffpfsc',
+    highlights: [
+      'Retail HLE upgrade: 16/16 titles 0 unresolved NIDs, 11/16 rendering (Manhunt 2, Prince of Persia, Gran Turismo, GoW, MK, Naruto)',
+      'Discord server membership & platform-verified account linking (/link-ps5 with PS5/Linux/Windows/macOS)',
+      'Private Room Chat & Friend DMs only (global chat disabled), real-time Discord leave enforcement',
+      'Dedicated LAN Ubuntu Server Management Dashboard + hardened zero-account public website',
+    ],
+  },
   {
     version: 'v0.9.0-ps5',
     date: '2026-12-06',
@@ -85,7 +207,7 @@ export class HubStore {
     this.pendingLinkCodes = new Map(); // code -> { nickname, mac, clientId, expiresAt }
     this.accounts = {}; // canonicalUsername -> { id, username, displayName, passwordHash, bio, avatarColor, role, privacy, presenceStatus, allowFriendRequests, createdAt, lastLoginAt, linkedMacs, discordUserId, discordTag, friends, incomingRequests, outgoingRequests, gamesPlayed, stats }
     this.sessions = {}; // token -> { username, source, createdAt, expiresAt }
-    this.chatHistory = { global: [], rooms: {}, dms: {} }; // persistent recent social chat
+    this.chatHistory = { rooms: {}, dms: {} }; // persistent DM + live room chat only (no global chat)
     this.downloadCount = 128;
 
     this.load();
@@ -110,12 +232,14 @@ export class HubStore {
           if (!acc.privacy) acc.privacy = 'public';
           if (!acc.presenceStatus) acc.presenceStatus = 'online';
           if (typeof acc.allowFriendRequests !== 'boolean') acc.allowFriendRequests = true;
+          if (typeof acc.discordVerified !== 'boolean') acc.discordVerified = Boolean(acc.discordUserId);
+          if (!acc.platform) acc.platform = (acc.linkedMacs && acc.linkedMacs.length > 0) ? 'PS5' : 'Unlinked';
+          if (typeof acc.banned !== 'boolean') acc.banned = false;
           if (!acc.stats) acc.stats = { roomsHosted: 0, roomsJoined: 0, packetsRelayed: 0, totalMinutes: 0 };
         }
       }
       if (raw.chatHistory && typeof raw.chatHistory === 'object') {
         this.chatHistory = {
-          global: Array.isArray(raw.chatHistory.global) ? raw.chatHistory.global.slice(-60) : [],
           rooms: raw.chatHistory.rooms || {},
           dms: raw.chatHistory.dms || {},
         };
@@ -145,7 +269,6 @@ export class HubStore {
       accounts: this.accounts,
       sessions: this.sessions,
       chatHistory: {
-        global: (this.chatHistory.global || []).slice(-60),
         rooms: {},
         dms: this.chatHistory.dms || {},
       },
@@ -217,6 +340,9 @@ export class HubStore {
       linkedMacs: isSelf ? (acc.linkedMacs || []) : [],
       linkedConsoleCount: (acc.linkedMacs || []).length,
       discordTag: canSeeDetails ? (acc.discordTag || null) : null,
+      discordVerified: Boolean(acc.discordVerified && acc.discordUserId && !acc.banned),
+      platform: acc.platform || 'PS5',
+      banned: Boolean(acc.banned),
       friends: canSeeDetails ? (acc.friends || []) : [],
       friendCount: (acc.friends || []).length,
       incomingRequests: isSelf ? (acc.incomingRequests || []) : [],
@@ -300,6 +426,9 @@ export class HubStore {
       linkedMacs: mac ? [mac] : [],
       discordUserId: null,
       discordTag: null,
+      discordVerified: false,
+      platform: source === 'ps5' ? 'PS5' : String(source || 'PS5').toUpperCase(),
+      banned: false,
       friends: [],
       incomingRequests: [],
       outgoingRequests: [],
@@ -317,7 +446,11 @@ export class HubStore {
     if (!acc || !HubStore.verifyPassword(password, acc.passwordHash)) {
       return { error: 'Invalid username or password' };
     }
+    if (acc.banned) {
+      return { error: 'Account has been suspended by server administration' };
+    }
     acc.lastLoginAt = new Date().toISOString();
+    if (source === 'ps5') acc.platform = 'PS5';
     if (mac && !acc.linkedMacs.includes(mac)) {
       acc.linkedMacs.push(mac);
       if (acc.linkedMacs.length > 6) acc.linkedMacs.shift();
@@ -463,6 +596,9 @@ export class HubStore {
   addChatMessage(channel, senderUsername, senderDisplayName, text) {
     const cleanText = String(text || '').replace(/[\r\n\t]+/g, ' ').trim().slice(0, 200);
     if (!cleanText) return null;
+    if (!channel.startsWith('room:') && !channel.startsWith('dm:')) {
+      return null; // Global chat disabled — only Room Chat and Friend DMs allowed
+    }
     const msg = {
       id: crypto.randomUUID(),
       channel,
@@ -471,11 +607,7 @@ export class HubStore {
       text: cleanText,
       timestamp: new Date().toISOString(),
     };
-    if (channel === 'global') {
-      this.chatHistory.global.push(msg);
-      if (this.chatHistory.global.length > 60) this.chatHistory.global.shift();
-      this.save();
-    } else if (channel.startsWith('room:')) {
+    if (channel.startsWith('room:')) {
       if (!this.chatHistory.rooms[channel]) this.chatHistory.rooms[channel] = [];
       this.chatHistory.rooms[channel].push(msg);
       if (this.chatHistory.rooms[channel].length > 50) this.chatHistory.rooms[channel].shift();
@@ -489,7 +621,6 @@ export class HubStore {
   }
 
   getChatMessages(channel) {
-    if (channel === 'global') return this.chatHistory.global || [];
     if (channel.startsWith('room:')) return this.chatHistory.rooms[channel] || [];
     if (channel.startsWith('dm:')) return this.chatHistory.dms[channel] || [];
     return [];
@@ -531,7 +662,7 @@ export class HubStore {
     return { account: acc, token, entry };
   }
 
-  claimLinkCode(code, discordUserId, discordTag, accountUsername = null) {
+  claimLinkCode(code, discordUserId, discordTag, accountUsername = null, platform = 'PS5') {
     const key = String(code || '').trim().toUpperCase();
     const entry = this.pendingLinkCodes.get(key);
     if (!entry || entry.expiresAt < Date.now()) {
@@ -539,24 +670,121 @@ export class HubStore {
       return null;
     }
     this.pendingLinkCodes.delete(key);
+    const cleanPlatform = String(platform || 'PS5').trim().slice(0, 24) || 'PS5';
+
+    // Find existing account either by signed-in console username OR by existing Discord User ID
+    let acc = accountUsername ? this.accounts[HubStore.normalizeUsername(accountUsername)] : null;
+    if (!acc && discordUserId) {
+      acc = Object.values(this.accounts).find((a) => a.discordUserId === discordUserId) || null;
+    }
+    if (!acc) {
+      // Auto-provision a verified P5PSP account tied to this Discord user & platform!
+      let base = String(discordTag || entry.nickname || 'player')
+        .replace(/#\d+$/, '')
+        .replace(/[^a-zA-Z0-9_-]/g, '')
+        .slice(0, 16);
+      if (base.length < 3) base = `p5_${String(discordUserId || 'usr').slice(-6)}`;
+      let candidate = base;
+      let suffix = 1;
+      while (this.accounts[HubStore.normalizeUsername(candidate)]) {
+        candidate = `${base.slice(0, 14)}${suffix++}`;
+      }
+      const created = this.registerAccount({
+        username: candidate,
+        password: crypto.randomBytes(12).toString('hex'),
+        displayName: entry.nickname || base,
+        source: cleanPlatform.toLowerCase(),
+        mac: entry.mac,
+      });
+      acc = created.account;
+    }
+
+    let token = null;
+    if (acc) {
+      acc.discordUserId = discordUserId;
+      acc.discordTag = discordTag;
+      acc.discordVerified = true;
+      acc.platform = cleanPlatform;
+      if (entry.mac && !acc.linkedMacs.includes(entry.mac)) {
+        acc.linkedMacs.push(entry.mac);
+        if (acc.linkedMacs.length > 6) acc.linkedMacs.shift();
+      }
+      token = this.createSession(HubStore.normalizeUsername(acc.username), cleanPlatform.toLowerCase());
+    }
+
     const linked = {
       discordUserId,
       discordTag,
       nickname: entry.nickname,
       mac: entry.mac,
-      username: accountUsername || null,
+      clientId: entry.clientId,
+      platform: cleanPlatform,
+      username: acc ? acc.username : (accountUsername || null),
+      discordVerified: true,
       linkedAt: new Date().toISOString(),
     };
     this.linkedProfiles[discordUserId] = linked;
-    if (accountUsername) {
-      const acc = this.accounts[HubStore.normalizeUsername(accountUsername)];
-      if (acc) {
-        acc.discordUserId = discordUserId;
-        acc.discordTag = discordTag;
+    this.save();
+    return { linked, account: acc, token };
+  }
+
+  setDiscordMembership(discordUserId, inServer) {
+    const uid = String(discordUserId || '').trim();
+    if (!uid) return [];
+    const affected = [];
+    for (const acc of Object.values(this.accounts)) {
+      if (acc.discordUserId === uid) {
+        acc.discordVerified = Boolean(inServer);
+        affected.push(acc.username);
       }
     }
+    if (affected.length > 0) this.save();
+    return affected;
+  }
+
+  syncDiscordMembers(memberIds) {
+    const set = new Set((memberIds || []).map((id) => String(id)));
+    const revoked = [];
+    let changed = false;
+    for (const acc of Object.values(this.accounts)) {
+      if (!acc.discordUserId) {
+        if (acc.discordVerified) {
+          acc.discordVerified = false;
+          changed = true;
+        }
+        continue;
+      }
+      const present = set.has(String(acc.discordUserId));
+      if (acc.discordVerified !== present) {
+        acc.discordVerified = present;
+        changed = true;
+        if (!present) revoked.push(acc.username);
+      }
+    }
+    if (changed) this.save();
+    return revoked;
+  }
+
+  applyAdminAccountAction(username, action) {
+    const canon = HubStore.normalizeUsername(username);
+    const acc = this.accounts[canon];
+    if (!acc) return { error: 'Account not found' };
+    if (action === 'ban') acc.banned = true;
+    else if (action === 'unban') acc.banned = false;
+    else if (action === 'verify') acc.discordVerified = true;
+    else if (action === 'unverify') acc.discordVerified = false;
+    else if (action === 'delete') {
+      delete this.accounts[canon];
+      for (const [tok, sess] of Object.entries(this.sessions)) {
+        if (sess.username === canon) delete this.sessions[tok];
+      }
+      this.save();
+      return { ok: true, deleted: true, username: acc.username };
+    } else {
+      return { error: 'Unknown admin action' };
+    }
     this.save();
-    return linked;
+    return { ok: true, account: acc };
   }
 
   addModLog(entry) {

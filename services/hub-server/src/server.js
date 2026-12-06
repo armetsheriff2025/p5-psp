@@ -50,6 +50,8 @@ export function createP5PspHubServer(options = {}) {
   const websiteDir = options.websiteDir ?? (process.env.WEBSITE_DIR || path.resolve(__dirname, '../../website'));
   const distDir = options.distDir ?? (process.env.DIST_DIR || path.resolve(__dirname, '../../../dist'));
   const dataDir = options.dataDir ?? (process.env.DATA_DIR || path.resolve(__dirname, '../data'));
+  const requireDiscordGate = options.requireDiscordGate ?? (process.env.REQUIRE_DISCORD_LINK !== 'false');
+  const disableWebAccounts = options.disableWebAccounts ?? (process.env.DISABLE_WEB_ACCOUNTS !== 'false');
 
   const store = new HubStore(dataDir);
   const startedAt = Date.now();
@@ -143,14 +145,25 @@ export function createP5PspHubServer(options = {}) {
     }
   }
 
-  function dispatchChatBroadcast(channel, msg) {
-    broadcastSse('chat', msg);
-    if (channel === 'global') {
-      const pkt = encodeChatMsg({ channelType: 0, sender: msg.sender, text: msg.text });
-      for (const c of clients.values()) {
-        if (!c.socket.destroyed) c.socket.write(pkt);
+  function isClientDiscordVerified(client) {
+    if (!requireDiscordGate) return true;
+    if (!client || !client.accountUsername) return false;
+    const acc = store.accounts[HubStore.normalizeUsername(client.accountUsername)];
+    return Boolean(acc && acc.discordVerified && acc.discordUserId && !acc.banned);
+  }
+
+  function kickClientsForUsername(username, reason = 'Discord server membership required') {
+    const canon = HubStore.normalizeUsername(username);
+    for (const c of clients.values()) {
+      if (c.accountUsername && HubStore.normalizeUsername(c.accountUsername) === canon) {
+        leaveCurrentRoom(c);
+        applyAccountToClient(c, null, '', reason);
       }
-    } else if (channel.startsWith('room:')) {
+    }
+  }
+
+  function dispatchChatBroadcast(channel, msg) {
+    if (channel.startsWith('room:')) {
       const rid = Number(channel.slice(5));
       const room = rooms.get(rid);
       if (room) {
@@ -226,7 +239,6 @@ export function createP5PspHubServer(options = {}) {
       maxPlayers: room.maxPlayers,
       players: room.players.map((p) => ({
         nickname: p.nickname,
-        mac: p.mac,
         username: p.accountUsername || null,
       })),
       createdAt: room.createdAt,
@@ -234,19 +246,61 @@ export function createP5PspHubServer(options = {}) {
   }
 
   function getStatusSnapshot() {
+    // Public status payload — strictly minimal (no IPs, ports, downloads, MACs, or internal counters)
+    return {
+      service: 'P5PSP Online Hub',
+      version: '2.1.0',
+      onlinePlayers: clients.size,
+      activeRooms: rooms.size,
+      discordInviteUrl,
+      rooms: Array.from(rooms.values()).map(publicRoomSummary),
+    };
+  }
+
+  function getAdminOverview() {
     let signedInPlayers = 0;
+    const onlineMap = getOnlineAccountMap();
     for (const c of clients.values()) {
       if (c.accountUsername) signedInPlayers++;
     }
+    const accounts = Object.values(store.accounts).map((acc) => ({
+      username: acc.username,
+      displayName: acc.displayName,
+      role: acc.role || 'player',
+      platform: acc.platform || 'PS5',
+      discordTag: acc.discordTag || null,
+      discordUserId: acc.discordUserId || null,
+      discordVerified: Boolean(acc.discordVerified && acc.discordUserId),
+      banned: Boolean(acc.banned),
+      online: onlineMap.has(HubStore.normalizeUsername(acc.username)),
+      playingGame: onlineMap.get(HubStore.normalizeUsername(acc.username))?.gameTitle || '',
+      linkedConsoles: (acc.linkedMacs || []).length,
+      friendsCount: (acc.friends || []).length,
+      stats: acc.stats || { roomsHosted: 0, roomsJoined: 0, totalMinutes: 0 },
+      lastLoginAt: acc.lastLoginAt,
+    }));
+    const activeClients = Array.from(clients.values()).map((c) => ({
+      id: c.id,
+      nickname: c.nickname,
+      username: c.accountUsername || null,
+      discordVerified: isClientDiscordVerified(c),
+      discId: c.discId || '',
+      gameTitle: c.gameTitle || '',
+      roomId: c.roomId || 0,
+      linkCode: c.linkCode || '',
+    }));
     return {
       service: 'P5PSP Online Hub',
-      version: '2.0.0',
+      version: '2.1.0',
       publicDomain,
       uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
       hubPort,
+      requireDiscordGate,
+      disableWebAccounts,
       onlinePlayers: clients.size,
       signedInPlayers,
       registeredAccounts: Object.keys(store.accounts).length,
+      verifiedAccounts: accounts.filter((a) => a.discordVerified && !a.banned).length,
       activeRooms: rooms.size,
       totalRelayedPackets,
       blockedRateLimitCount,
@@ -254,6 +308,9 @@ export function createP5PspHubServer(options = {}) {
       downloads: store.downloadCount,
       discordInviteUrl,
       rooms: Array.from(rooms.values()).map(publicRoomSummary),
+      accounts,
+      activeClients,
+      recentModLogs: store.modLogs.slice(-20).reverse(),
     };
   }
 
@@ -354,6 +411,15 @@ export function createP5PspHubServer(options = {}) {
     if (opcode === Opcode.JOIN_OR_HOST_ROOM) {
       const req = decodeJoinOrHost(payload);
       if (!req) return;
+      if (!isClientDiscordVerified(client)) {
+        if (!client.socket.destroyed) {
+          client.socket.write(encodeAuthResult({
+            status: 2,
+            message: `Join Discord & run /link-ps5 ${client.linkCode || ''}`.trim(),
+          }));
+        }
+        return;
+      }
       leaveCurrentRoom(client);
 
       let room = null;
@@ -482,10 +548,12 @@ export function createP5PspHubServer(options = {}) {
 
     if (opcode === Opcode.SOCIAL_SYNC) {
       pushSocialStateToClient(client);
-      // Also send recent 6 global chat messages so PS5 Social Chat populates instantly!
-      for (const m of store.getChatMessages('global').slice(-6)) {
-        if (!client.socket.destroyed) {
-          client.socket.write(encodeChatMsg({ channelType: 0, sender: m.sender, text: m.text }));
+      // Global chat is disabled: only replay Room Chat if currently inside a room!
+      if (client.roomId) {
+        for (const m of store.getChatMessages(`room:${client.roomId}`).slice(-6)) {
+          if (!client.socket.destroyed) {
+            client.socket.write(encodeChatMsg({ channelType: 1, sender: m.sender, text: m.text }));
+          }
         }
       }
       return;
@@ -494,14 +562,23 @@ export function createP5PspHubServer(options = {}) {
     if (opcode === Opcode.CHAT_SEND) {
       const req = decodeChatSend(payload);
       if (!req || !req.text) return;
+      if (!isClientDiscordVerified(client)) return;
       const now = Date.now();
       if (client.lastChatAt && now - client.lastChatAt < 750) return; // anti-spam cooldown
       client.lastChatAt = now;
-      const sender = client.accountUsername || client.nickname || 'Guest';
-      let channel = 'global';
-      if (req.channelType === 1 && client.roomId) channel = `room:${client.roomId}`;
-      else if (req.channelType === 2 && client.accountUsername && req.target) {
+      const sender = client.accountUsername || client.nickname || 'Player';
+      let channel = null;
+      if (req.channelType === 1 && client.roomId) {
+        channel = `room:${client.roomId}`;
+      } else if (req.channelType === 2 && client.accountUsername && req.target) {
+        // Direct Messages only allowed between accepted friends!
+        const me = store.accounts[HubStore.normalizeUsername(client.accountUsername)];
+        const targetCanon = HubStore.normalizeUsername(req.target);
+        const isFriend = Boolean(me && (me.friends || []).some((f) => HubStore.normalizeUsername(f) === targetCanon));
+        if (!isFriend) return;
         channel = makeDmChannelKey(client.accountUsername, req.target);
+      } else {
+        return; // Global chat disabled!
       }
       const saved = store.addChatMessage(channel, sender, client.nickname || sender, req.text);
       if (saved) dispatchChatBroadcast(channel, saved);
@@ -511,6 +588,15 @@ export function createP5PspHubServer(options = {}) {
     if (opcode === Opcode.FRIEND_ACTION) {
       const req = decodeFriendAction(payload);
       if (!req || !client.accountUsername || !req.username) return;
+      if (!isClientDiscordVerified(client)) {
+        if (!client.socket.destroyed) {
+          client.socket.write(encodeAuthResult({
+            status: 2,
+            message: `Join Discord & run /link-ps5 ${client.linkCode || ''}`.trim(),
+          }));
+        }
+        return;
+      }
       const me = HubStore.normalizeUsername(client.accountUsername);
       let res = null;
       if (req.action === 0) res = store.sendFriendRequest(me, req.username);
@@ -702,6 +788,76 @@ export function createP5PspHubServer(options = {}) {
 
     const clientIp = String(req.headers['x-real-ip'] || req.headers['cf-connecting-ip'] || req.socket.remoteAddress || 'unknown');
 
+    // --- Private Admin & Discord Sync Endpoints (strictly x-p5psp-secret) ---
+    if (pathname === '/api/admin/overview' && req.method === 'GET') {
+      if (!checkAuth(req)) return sendJson(res, 401, { error: 'Unauthorized' });
+      return sendJson(res, 200, getAdminOverview());
+    }
+
+    if (pathname === '/api/admin/discord-membership' && req.method === 'POST') {
+      if (!checkAuth(req)) return sendJson(res, 401, { error: 'Unauthorized' });
+      try {
+        const body = await readJsonBody(req);
+        const affected = store.setDiscordMembership(body.discordUserId, Boolean(body.inServer));
+        if (!body.inServer) {
+          for (const uname of affected) kickClientsForUsername(uname, 'Left P5PSP Discord Server');
+        }
+        return sendJson(res, 200, { ok: true, affected });
+      } catch {
+        return sendJson(res, 400, { error: 'Invalid JSON' });
+      }
+    }
+
+    if (pathname === '/api/admin/discord-members' && req.method === 'POST') {
+      if (!checkAuth(req)) return sendJson(res, 401, { error: 'Unauthorized' });
+      try {
+        const body = await readJsonBody(req);
+        const revoked = store.syncDiscordMembers(Array.isArray(body.memberIds) ? body.memberIds : []);
+        for (const uname of revoked) kickClientsForUsername(uname, 'Join P5PSP Discord Server');
+        return sendJson(res, 200, { ok: true, revoked });
+      } catch {
+        return sendJson(res, 400, { error: 'Invalid JSON' });
+      }
+    }
+
+    if (pathname === '/api/admin/account-action' && req.method === 'POST') {
+      if (!checkAuth(req)) return sendJson(res, 401, { error: 'Unauthorized' });
+      try {
+        const body = await readJsonBody(req);
+        if (body.action === 'kick') {
+          kickClientsForUsername(body.username, 'Disconnected by server admin');
+          return sendJson(res, 200, { ok: true });
+        }
+        const r = store.applyAdminAccountAction(body.username, body.action);
+        if (r.error) return sendJson(res, 404, { error: r.error });
+        if (['ban', 'unverify', 'delete'].includes(body.action)) {
+          kickClientsForUsername(body.username, body.action === 'ban' ? 'Account suspended' : 'Verification revoked');
+        }
+        return sendJson(res, 200, { ok: true });
+      } catch {
+        return sendJson(res, 400, { error: 'Invalid JSON' });
+      }
+    }
+
+    if (pathname === '/api/admin/close-room' && req.method === 'POST') {
+      if (!checkAuth(req)) return sendJson(res, 401, { error: 'Unauthorized' });
+      try {
+        const body = await readJsonBody(req);
+        const room = rooms.get(Number(body.roomId));
+        if (!room) return sendJson(res, 404, { error: 'Room not found' });
+        for (const p of [...room.players]) leaveCurrentRoom(p);
+        return sendJson(res, 200, { ok: true });
+      } catch {
+        return sendJson(res, 400, { error: 'Invalid JSON' });
+      }
+    }
+
+    // --- Web Accounts Disabled Gate (Accounts & Linking happen via PS5 + Discord only) ---
+    if (disableWebAccounts && !checkAuth(req) &&
+        (pathname.startsWith('/api/auth/') || pathname === '/api/chat' || pathname.startsWith('/api/accounts'))) {
+      return sendJson(res, 403, { error: 'Web accounts are disabled — join Discord and link directly from your console.' });
+    }
+
     // --- P5PSP User Accounts, Social, Chat & Security REST API ---
     if (pathname === '/api/auth/register' && req.method === 'POST') {
       if (!checkRateLimit(`auth:${clientIp}`, 15, 60000)) {
@@ -875,7 +1031,10 @@ export function createP5PspHubServer(options = {}) {
     }
 
     if (pathname === '/api/chat' && req.method === 'GET') {
-      const ch = String(urlObj.searchParams.get('channel') || 'global');
+      const ch = String(urlObj.searchParams.get('channel') || '');
+      if (!ch.startsWith('room:') && !ch.startsWith('dm:')) {
+        return sendJson(res, 403, { error: 'Global chat is disabled — use Room Chat or Friend DMs' });
+      }
       if (ch.startsWith('dm:')) {
         const auth = getAuthAccount(req);
         if (!auth) return sendJson(res, 401, { error: 'Sign in required for Direct Messages' });
@@ -894,7 +1053,10 @@ export function createP5PspHubServer(options = {}) {
       }
       try {
         const body = await readJsonBody(req);
-        let channel = String(body.channel || 'global');
+        let channel = String(body.channel || '');
+        if (!channel.startsWith('room:') && !channel.startsWith('dm:')) {
+          return sendJson(res, 403, { error: 'Global chat is disabled — use Room Chat or Friend DMs' });
+        }
         if (channel.startsWith('dm:')) {
           const target = channel.slice(3).replace(/^@/, '');
           if (!store.accounts[HubStore.normalizeUsername(target)]) {
@@ -983,7 +1145,6 @@ export function createP5PspHubServer(options = {}) {
     if (pathname === '/api/releases' && req.method === 'GET') {
       const hasPkg = fs.existsSync(path.join(distDir, 'PPSA99201.ffpfsc'));
       return sendJson(res, 200, {
-        downloads: store.downloadCount,
         packageAvailable: hasPkg,
         downloadUrl: '/downloads/PPSA99201.ffpfsc',
         releases: store.releases,
@@ -1004,10 +1165,19 @@ export function createP5PspHubServer(options = {}) {
             }
           }
         }
-        const linked = store.claimLinkCode(body.code, body.discordUserId, body.discordTag, acctUser);
-        if (!linked) return sendJson(res, 404, { error: 'Invalid or expired PS5 link code' });
+        const result = store.claimLinkCode(body.code, body.discordUserId, body.discordTag, acctUser, body.platform || 'PS5');
+        if (!result) return sendJson(res, 404, { error: 'Invalid or expired console link code' });
+        let pushedLive = false;
+        if (result.account && result.token) {
+          for (const c of clients.values()) {
+            if ((result.linked.clientId && c.id === result.linked.clientId) || c.mac === result.linked.mac) {
+              applyAccountToClient(c, result.account, result.token, `Verified via Discord (${result.linked.platform})`);
+              pushedLive = true;
+            }
+          }
+        }
         broadcastSse('status', getStatusSnapshot());
-        return sendJson(res, 200, { ok: true, linked });
+        return sendJson(res, 200, { ok: true, pushedLive, linked: result.linked });
       } catch {
         return sendJson(res, 400, { error: 'Invalid JSON' });
       }
