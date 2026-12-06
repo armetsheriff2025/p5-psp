@@ -304,6 +304,7 @@ void UiShell::init(const ShellSettings& settings, bool play_boot_splash) noexcep
     game_hub_row_ = 0u;
     grid_view_open_ = false;
     game_drawer_open_ = false;
+    delete_armed_ = false;
     options_page_ = 0u;
     game_drawer_row_ = 0u;
     tab_panel_open_ = false;
@@ -321,6 +322,8 @@ void UiShell::init(const ShellSettings& settings, bool play_boot_splash) noexcep
     selected_shot_ = 0u;
     lightbox_open_ = false;
     net_menu_idx_ = 0u;
+    social_cursor_ = 0u;
+    host_allow_cheats_ = false;
     osk_open_ = false;
     osk_search_mode_ = false;
     search_query_[0] = '\0';
@@ -359,6 +362,10 @@ void UiShell::set_active_hub(ConsoleHub h) noexcept {
     tab_panel_open_ = false;
     controller_test_active_ = false;
     controller_test_exit_hold_ = 0u;
+    if (hub_ == ConsoleHub::Games && filter_ != LibraryFilter::All) {
+        filter_ = LibraryFilter::All;
+        rebuild_filtered_list();
+    }
     sync_tab_indicator(true);
     update_adaptive_accent_target();
     apply_hub_lightbar();
@@ -913,6 +920,26 @@ ShellStepResult UiShell::update_60hz(const platform::PadState& pad, UiSoundscape
                         if (sfx) sfx->tick_60hz();
                         return res;
                     }
+                } else if (osk_account_mode_ == 5u) {
+                    if (std::strlen(osk_buf_) >= 3u) {
+                        res.action = ShellActionKind::HubFriendAction;
+                        res.friend_action = 0u;  // send friend request
+                        std::snprintf(res.social_target, sizeof(res.social_target), "%s", osk_buf_);
+                        osk_account_mode_ = 0u;
+                        osk_open_ = false;
+                    } else {
+                        show_toast("USERNAME TOO SHORT", "Enter a player's @username (3+ chars)", theme::kAccentRose);
+                        play_sfx(UiSound::Error);
+                        if (sfx) sfx->tick_60hz();
+                        return res;
+                    }
+                } else if (osk_account_mode_ == 6u) {
+                    if (osk_buf_[0] != '\0') {
+                        res.action = ShellActionKind::HubSendChat;
+                        std::snprintf(res.chat_text, sizeof(res.chat_text), "%s", osk_buf_);
+                    }
+                    osk_account_mode_ = 0u;
+                    osk_open_ = false;
                 } else if (osk_buf_[0] != '\0') {
                     std::snprintf(settings_.player_nickname, sizeof(settings_.player_nickname), "%s", osk_buf_);
                     persist_shell_settings();
@@ -932,9 +959,10 @@ ShellStepResult UiShell::update_60hz(const platform::PadState& pad, UiSoundscape
                 play_sfx(UiSound::Back);
             } else {
                 const size_t len = std::strlen(osk_buf_);
-                const size_t max_chars = (osk_hub_mode_ || osk_account_mode_ != 0u) ? 24u : 18u;
+                const size_t max_chars = (osk_account_mode_ == 6u) ? 72u
+                                       : ((osk_hub_mode_ || osk_account_mode_ != 0u) ? 24u : 18u);
                 if (len + 1u < sizeof(osk_buf_) && len < max_chars) {
-                    osk_buf_[len] = (ch == '_' && osk_search_mode_) ? ' ' : ch;
+                    osk_buf_[len] = (ch == '_' && (osk_search_mode_ || osk_account_mode_ == 6u)) ? ' ' : ch;
                     osk_buf_[len + 1u] = '\0';
                     apply_live_search();
                     play_sfx(UiSound::Confirm);
@@ -975,9 +1003,11 @@ ShellStepResult UiShell::update_60hz(const platform::PadState& pad, UiSoundscape
                                                     : kOptionsConsoleCfgCount;
         if (p_opt) {
             game_drawer_open_ = false;
+            delete_armed_ = false;
             options_page_ = 0u;
             play_sfx(UiSound::OverlayClose);
         } else if (p_circ) {
+            delete_armed_ = false;
             if (options_page_ != 0u) {
                 options_page_ = 0u;
                 game_drawer_row_ = 0u;
@@ -987,27 +1017,17 @@ ShellStepResult UiShell::update_60hz(const platform::PadState& pad, UiSoundscape
                 play_sfx(UiSound::OverlayClose);
             }
         } else if (p_up) {
+            delete_armed_ = false;
             game_drawer_row_ = (game_drawer_row_ == 0u) ? static_cast<uint8_t>(nrows - 1u)
                                                         : static_cast<uint8_t>(game_drawer_row_ - 1u);
             play_sfx(UiSound::Move);
         } else if (p_down) {
+            delete_armed_ = false;
             game_drawer_row_ = static_cast<uint8_t>((game_drawer_row_ + 1u) % nrows);
             play_sfx(UiSound::Move);
         } else if (options_page_ == 0u) {
             // Root PS5 Options actions
-            if ((p_left || p_right) && game_drawer_row_ == 5u) {
-                const uint8_t cur_f = static_cast<uint8_t>(filter_);
-                const uint8_t nf = p_left ? static_cast<uint8_t>((cur_f + 4u) % 5u)
-                                          : static_cast<uint8_t>((cur_f + 1u) % 5u);
-                filter_ = static_cast<LibraryFilter>(nf);
-                rebuild_filtered_list();
-                if (sfx) sfx->stop_music();
-                hover_frames_ = 0u;
-                snd0_requested_for_sel_ = false;
-                res.need_pic1_refresh = (filtered_count_ > 0u);
-                res.game_index = selected_game_;
-                play_sfx(UiSound::Move);
-            } else if (p_cross) {
+            if (p_cross) {
                 if (game_drawer_row_ == 0u && selected_game_ < game_count_) {
                     game_drawer_open_ = false;
                     res.action = ShellActionKind::LaunchGame;
@@ -1033,25 +1053,38 @@ ShellStepResult UiShell::update_60hz(const platform::PadState& pad, UiSoundscape
                 } else if (game_drawer_row_ == 4u && selected_game_ < game_count_) {
                     game_drawer_open_ = false;
                     hub_ = ConsoleHub::Games;
+                    if (filter_ != LibraryFilter::All) {
+                        filter_ = LibraryFilter::All;
+                        rebuild_filtered_list();
+                    }
                     tab_panel_open_ = false;
                     game_hub_open_ = true;
                     game_hub_card_ = 0u;
                     game_hub_row_ = 0u;
                     sync_tab_indicator(false);
                     play_sfx(UiSound::OverlayOpen);
-                } else if (game_drawer_row_ == 5u) {
-                    const uint8_t nf = static_cast<uint8_t>((static_cast<uint8_t>(filter_) + 1u) % 5u);
-                    filter_ = static_cast<LibraryFilter>(nf);
-                    rebuild_filtered_list();
-                    if (sfx) sfx->stop_music();
-                    hover_frames_ = 0u;
-                    snd0_requested_for_sel_ = false;
-                    res.need_pic1_refresh = (filtered_count_ > 0u);
-                    res.game_index = selected_game_;
-                    play_sfx(UiSound::Confirm);
+                } else if (game_drawer_row_ == 5u && selected_game_ < game_count_) {
+                    if (games_[selected_game_].is_builtin || games_[selected_game_].path[0] == '\0') {
+                        show_toast("Cannot Delete", "No removable file for this item", theme::kAccentRose);
+                        play_sfx(UiSound::Error);
+                    } else if (!delete_armed_) {
+                        delete_armed_ = true;
+                        play_sfx(UiSound::Bump);
+                        show_toast("Confirm Game Deletion", "Press X again to permanently delete game file", theme::kAccentRose);
+                    } else {
+                        delete_armed_ = false;
+                        game_drawer_open_ = false;
+                        res.action = ShellActionKind::DeleteGame;
+                        res.game_index = selected_game_;
+                        play_sfx(UiSound::Confirm);
+                    }
                 } else if (game_drawer_row_ == 6u) {
                     game_drawer_open_ = false;
                     hub_ = (hub_ == ConsoleHub::Library) ? ConsoleHub::Games : ConsoleHub::Library;
+                    if (hub_ == ConsoleHub::Games && filter_ != LibraryFilter::All) {
+                        filter_ = LibraryFilter::All;
+                        rebuild_filtered_list();
+                    }
                     tab_panel_open_ = false;
                     grid_view_open_ = false;
                     if (hub_ != ConsoleHub::Games && sfx) sfx->stop_music();
@@ -1088,6 +1121,7 @@ ShellStepResult UiShell::update_60hz(const platform::PadState& pad, UiSoundscape
     // Global Options button opens PS5 Options Menu from any tab!
     if (p_opt && !game_hub_open_) {
         game_drawer_open_ = true;
+        delete_armed_ = false;
         options_page_ = 0u;
         game_drawer_row_ = 0u;
         play_sfx(UiSound::OverlayOpen);
@@ -1104,6 +1138,10 @@ ShellStepResult UiShell::update_60hz(const platform::PadState& pad, UiSoundscape
         hub_ = static_cast<ConsoleHub>(next);
         tab_panel_open_ = false;
         grid_view_open_ = false;
+        if (hub_ == ConsoleHub::Games && filter_ != LibraryFilter::All) {
+            filter_ = LibraryFilter::All;
+            rebuild_filtered_list();
+        }
         if (sfx) sfx->stop_music();
         hover_frames_ = 0u;
         snd0_requested_for_sel_ = false;
@@ -1254,8 +1292,8 @@ ShellStepResult UiShell::update_60hz(const platform::PadState& pad, UiSoundscape
             return res;
         }
 
-        // Filter Cycle (L2 / R2)
-        if (p_l2 || p_r2) {
+        // Filter Cycle (L2 / R2) — ONLY active in the dedicated Library tab!
+        if ((p_l2 || p_r2) && is_library_grid) {
             const uint8_t cur_f = static_cast<uint8_t>(filter_);
             const uint8_t nf = p_l2 ? static_cast<uint8_t>((cur_f + 4u) % 5u) : static_cast<uint8_t>((cur_f + 1u) % 5u);
             filter_ = static_cast<LibraryFilter>(nf);
@@ -1270,6 +1308,10 @@ ShellStepResult UiShell::update_60hz(const platform::PadState& pad, UiSoundscape
         } else if (p_r3) {
             hub_ = (hub_ == ConsoleHub::Library) ? ConsoleHub::Games : ConsoleHub::Library;
             grid_view_open_ = false;
+            if (hub_ == ConsoleHub::Games && filter_ != LibraryFilter::All) {
+                filter_ = LibraryFilter::All;
+                rebuild_filtered_list();
+            }
             if (hub_ != ConsoleHub::Games && sfx) sfx->stop_music();
             sync_tab_indicator(false);
             update_adaptive_accent_target();
@@ -1306,6 +1348,10 @@ ShellStepResult UiShell::update_60hz(const platform::PadState& pad, UiSoundscape
                 } else {
                     hub_ = ConsoleHub::Games;
                     grid_view_open_ = false;
+                    if (filter_ != LibraryFilter::All) {
+                        filter_ = LibraryFilter::All;
+                        rebuild_filtered_list();
+                    }
                     sync_tab_indicator(false);
                     update_adaptive_accent_target();
                     play_sfx(UiSound::OverlayClose);
@@ -1455,24 +1501,31 @@ ShellStepResult UiShell::update_60hz(const platform::PadState& pad, UiSoundscape
         }
     } else if (hub_ == ConsoleHub::Multiplayer) {
         if (!tab_panel_open_) {
-            // Network Menu List (select an item with X to open its dedicated panel)
+            // Network Menu List (4 sections: Profile, Social/Friends/Chat, Local LAN, Online Hub)
             if (p_circ) {
                 hub_ = ConsoleHub::Games;
+                if (filter_ != LibraryFilter::All) {
+                    filter_ = LibraryFilter::All;
+                    rebuild_filtered_list();
+                }
                 sync_tab_indicator(false);
                 update_adaptive_accent_target();
                 play_sfx(UiSound::Back);
             } else if (p_up) {
-                net_menu_idx_ = (net_menu_idx_ == 0u) ? 2u : static_cast<uint8_t>(net_menu_idx_ - 1u);
+                net_menu_idx_ = (net_menu_idx_ == 0u) ? 3u : static_cast<uint8_t>(net_menu_idx_ - 1u);
                 play_sfx(UiSound::Move);
             } else if (p_down) {
-                net_menu_idx_ = static_cast<uint8_t>((net_menu_idx_ + 1u) % 3u);
+                net_menu_idx_ = static_cast<uint8_t>((net_menu_idx_ + 1u) % 4u);
                 play_sfx(UiSound::Move);
             } else if (p_cross) {
                 tab_panel_open_ = true;
                 net_room_cursor_ = 0u;
+                social_cursor_ = 0u;
                 if (net_menu_idx_ == 1u) {
-                    res.action = ShellActionKind::HubSetModeLan;
+                    res.action = ShellActionKind::HubSocialSync;
                 } else if (net_menu_idx_ == 2u) {
+                    res.action = ShellActionKind::HubSetModeLan;
+                } else if (net_menu_idx_ == 3u) {
                     res.action = ShellActionKind::HubSetModeOnline;
                 }
                 play_sfx(UiSound::Confirm);
@@ -1528,7 +1581,80 @@ ShellStepResult UiShell::update_60hz(const platform::PadState& pad, UiSoundscape
                         play_sfx(UiSound::OverlayOpen);
                     }
                 }
-            } else if (net_menu_idx_ != 0u) {
+            } else if (net_menu_idx_ == 1u) {
+                // Social, Friends & Live Chat Panel
+                const size_t sc = hub_state_.social_count;
+                if (sc == 0u) {
+                    social_cursor_ = 0u;
+                } else if (social_cursor_ >= sc) {
+                    social_cursor_ = static_cast<uint8_t>(sc - 1u);
+                }
+                if (p_up && sc > 1u) {
+                    social_cursor_ = (social_cursor_ == 0u) ? static_cast<uint8_t>(sc - 1u)
+                                                            : static_cast<uint8_t>(social_cursor_ - 1u);
+                    play_sfx(UiSound::Move);
+                } else if (p_down && sc > 1u) {
+                    social_cursor_ = static_cast<uint8_t>((social_cursor_ + 1u) % sc);
+                    play_sfx(UiSound::Move);
+                } else if (p_sq) {
+                    if (!hub_state_.connected || !hub_state_.account_signed_in) {
+                        show_toast("SIGN IN REQUIRED", "Sign in under Player Profile to add friends", theme::kAccentAmber);
+                        play_sfx(UiSound::Error);
+                    } else {
+                        osk_buf_[0] = '\0';
+                        osk_row_ = 1u;
+                        osk_col_ = 0u;
+                        osk_upper_ = false;
+                        osk_search_mode_ = false;
+                        osk_hub_mode_ = false;
+                        osk_account_mode_ = 5u;  // Add Friend @username
+                        osk_open_ = true;
+                        play_sfx(UiSound::OverlayOpen);
+                    }
+                } else if (p_r2) {
+                    if (!hub_state_.connected) {
+                        show_toast("HUB OFFLINE", "Connect to P5PSP Online Hub to chat", theme::kAccentRose);
+                        play_sfx(UiSound::Error);
+                    } else {
+                        osk_buf_[0] = '\0';
+                        osk_row_ = 1u;
+                        osk_col_ = 0u;
+                        osk_upper_ = false;
+                        osk_search_mode_ = false;
+                        osk_hub_mode_ = false;
+                        osk_account_mode_ = 6u;  // Send Chat Message
+                        osk_open_ = true;
+                        play_sfx(UiSound::OverlayOpen);
+                    }
+                } else if (p_l2) {
+                    res.action = ShellActionKind::HubSocialSync;
+                    play_sfx(UiSound::Move);
+                } else if (p_cross && sc > 0u) {
+                    const auto& entry = hub_state_.social_entries[social_cursor_];
+                    if (entry.status == 3u) {
+                        // Accept incoming friend request!
+                        res.action = ShellActionKind::HubFriendAction;
+                        res.friend_action = 1u;
+                        std::snprintf(res.social_target, sizeof(res.social_target), "%s", entry.username);
+                        play_sfx(UiSound::Confirm);
+                    } else {
+                        res.action = ShellActionKind::HubSocialSync;
+                        play_sfx(UiSound::Move);
+                    }
+                } else if (p_tri) {
+                    if (sc > 0u && hub_state_.account_signed_in) {
+                        const auto& entry = hub_state_.social_entries[social_cursor_];
+                        res.action = ShellActionKind::HubFriendAction;
+                        res.friend_action = (entry.status == 3u) ? 2u : 3u;  // decline or remove
+                        std::snprintf(res.social_target, sizeof(res.social_target), "%s", entry.username);
+                        play_sfx(UiSound::Back);
+                    } else {
+                        res.action = ShellActionKind::HubSocialSync;
+                        play_sfx(UiSound::Move);
+                    }
+                }
+            } else {
+                // Local LAN (2) or P5PSP Online Hub (3)
                 if (p_up && total_rows > 1u) {
                     net_room_cursor_ = (net_room_cursor_ == 0u) ? static_cast<uint8_t>(total_rows - 1u)
                                                                 : static_cast<uint8_t>(net_room_cursor_ - 1u);
@@ -1536,10 +1662,16 @@ ShellStepResult UiShell::update_60hz(const platform::PadState& pad, UiSoundscape
                 } else if (p_down && total_rows > 1u) {
                     net_room_cursor_ = static_cast<uint8_t>((net_room_cursor_ + 1u) % total_rows);
                     play_sfx(UiSound::Move);
+                } else if (p_l2 || p_r2) {
+                    host_allow_cheats_ = !host_allow_cheats_;
+                    show_toast("Room Cheat Policy",
+                               host_allow_cheats_ ? "Cheats Allowed when hosting new rooms" : "Fair Play (Cheats Disabled) when hosting",
+                               host_allow_cheats_ ? theme::kAccentAmber : theme::kAccentEmerald);
+                    play_sfx(UiSound::Move);
                 } else if (p_tri) {
                     res.action = ShellActionKind::HubRefreshRooms;
                     play_sfx(UiSound::Move);
-                } else if (p_sq && net_menu_idx_ == 2u) {
+                } else if (p_sq && net_menu_idx_ == 3u) {
                     if (hub_state_.hub_port != 0u && hub_state_.hub_port != 27312u) {
                         std::snprintf(osk_buf_, sizeof(osk_buf_), "%s:%u",
                                       hub_state_.hub_host, static_cast<unsigned>(hub_state_.hub_port));
@@ -1561,6 +1693,7 @@ ShellStepResult UiShell::update_60hz(const platform::PadState& pad, UiSoundscape
                     } else if (net_room_cursor_ == 0u) {
                         res.action = ShellActionKind::HubHostRoom;
                         res.game_index = selected_game_;
+                        res.hub_allow_cheats = host_allow_cheats_;
                         play_sfx(UiSound::Confirm);
                     } else if (static_cast<size_t>(net_room_cursor_ - 1u) < hub_state_.room_count) {
                         res.action = ShellActionKind::HubJoinRoom;
@@ -1819,14 +1952,10 @@ void UiShell::draw_games_hub(UiCanvas& canvas, const UiFontAtlas& font, const Ui
         font.draw_text_shadow(canvas, hx0, val_y, pt_buf, FontSize::Heading, theme::kTextPrimary, 155u);
     }
 
-    if (filter_ != LibraryFilter::All || search_query_[0] != '\0') {
+    if (search_query_[0] != '\0') {
         char flbl[96];
-        if (search_query_[0] != '\0') {
-            std::snprintf(flbl, sizeof(flbl), "Search: \"%s\" (%zu match%s)  -  Press O to clear",
-                          search_query_, filtered_count_, filtered_count_ == 1u ? "" : "es");
-        } else {
-            std::snprintf(flbl, sizeof(flbl), "Filter: %s", filter_name(filter_));
-        }
+        std::snprintf(flbl, sizeof(flbl), "Search: \"%s\" (%zu match%s)  -  Press O to clear",
+                      search_query_, filtered_count_, filtered_count_ == 1u ? "" : "es");
         font.draw_text_shadow(canvas, 96 + slide_x, 518 - scroll_up, flbl, FontSize::Caption, theme::kAccentBlueSoft, 130u);
     }
 
@@ -1842,7 +1971,8 @@ void UiShell::draw_games_hub(UiCanvas& canvas, const UiFontAtlas& font, const Ui
         font.draw_text_shadow(canvas,
                               kAnchorX + slide_x,
                               756 - scroll_up,
-                              "No games match this filter. Press Options to change filter.",
+                              search_query_[0] != '\0' ? "No games match your search. Press O to clear."
+                                                       : "No PSP games found. Place ISO/CSO files in roms/ and press Options -> Rescan.",
                               FontSize::Heading,
                               theme::kTextSecondary,
                               150u);
@@ -2194,8 +2324,6 @@ void UiShell::draw_game_settings_drawer(UiCanvas& canvas, const UiFontAtlas& fon
         char fav_lbl[32];
         const bool is_fav = (selected_game_ < game_count_ && games_[selected_game_].favorite);
         std::snprintf(fav_lbl, sizeof(fav_lbl), "%s", is_fav ? "Remove from Favorites" : "Add to Favorites");
-        char filt_val[32];
-        std::snprintf(filt_val, sizeof(filt_val), "%s", filter_name(filter_));
 
         const char* items[kOptionsRootCount] = {
             "Play Game",
@@ -2203,8 +2331,8 @@ void UiShell::draw_game_settings_drawer(UiCanvas& canvas, const UiFontAtlas& fon
             "Console Settings",
             fav_lbl,
             "Game Details & Saves",
-            "Library Filter",
-            grid_view_open_ ? "Carousel View" : "Library Grid View",
+            delete_armed_ ? "Confirm Delete (Press X Again)" : "Delete Game",
+            (hub_ == ConsoleHub::Library || grid_view_open_) ? "My Games Carousel" : "Library Grid View",
             "Rescan Games",
             "Emulator Debug",
         };
@@ -2213,16 +2341,14 @@ void UiShell::draw_game_settings_drawer(UiCanvas& canvas, const UiFontAtlas& fon
         for (uint8_t r = 0u; r < kOptionsRootCount; ++r) {
             const int32_t ry = my + 114 + static_cast<int32_t>(r) * row_h;
             const bool sel = (r == game_drawer_row_);
-            canvas.fill_rounded_rect(mx + 22, ry, kMW - 44, row_h - 8, 14, sel ? theme::kTextPrimary : rgba(255, 255, 255, 0));
-            const uint32_t fg = sel ? theme::kBgAbyss : theme::kTextPrimary;
+            const bool is_del_armed = (r == 5u && delete_armed_);
+            const uint32_t bg = is_del_armed ? theme::kAccentRose
+                              : (sel ? theme::kTextPrimary : rgba(255, 255, 255, 0));
+            canvas.fill_rounded_rect(mx + 22, ry, kMW - 44, row_h - 8, 14, bg);
+            const uint32_t fg = is_del_armed ? theme::kTextPrimary
+                              : (sel ? theme::kBgAbyss : ((r == 5u) ? theme::kAccentRose : theme::kTextPrimary));
             font.draw_text(canvas, mx + 40, ry + 15, items[r], sel ? FontSize::BodyBold : FontSize::Body, fg);
-            if (r == 5u) {
-                char fv[40];
-                std::snprintf(fv, sizeof(fv), sel ? "< %s >" : "%s", filt_val);
-                const int32_t vw = font.measure_text(fv, FontSize::Body);
-                font.draw_text(canvas, mx + kMW - 40 - vw, ry + 15, fv, FontSize::Body,
-                               sel ? theme::kBgAbyss : theme::kAccentBlueSoft);
-            } else if (has_chevron[r]) {
+            if (has_chevron[r]) {
                 font.draw_icon(canvas, mx + kMW - 54, ry + 15, UiIcon::ChevronRight, FontSize::Body,
                                sel ? theme::kBgAbyss : theme::kTextMuted);
             }
@@ -2659,11 +2785,11 @@ void UiShell::draw_multiplayer_hub(UiCanvas& canvas, const UiFontAtlas& font) co
     const int32_t sx = static_cast<int32_t>(hub_slide_offset_.value);
 
     if (!tab_panel_open_) {
-        // Clean single-column Network list — select an item with X to open its dedicated panel!
+        // Clean single-column Network list (4 sections: Profile, Social/Friends/Chat, Local LAN, Online Hub)
         constexpr int32_t kLW = 880;
-        constexpr int32_t kLH = 478;
+        constexpr int32_t kLH = 588;
         const int32_t lx = (1920 - kLW) / 2 + sx;
-        constexpr int32_t ly = 264;
+        constexpr int32_t ly = 216;
 
         canvas.draw_drop_shadow(lx, ly, kLW, kLH, 24, 14, 118u);
         canvas.fill_frosted_glass(lx, ly, kLW, kLH, 24, rgba(16, 19, 27, 214), 46u);
@@ -2686,6 +2812,17 @@ void UiShell::draw_multiplayer_hub(UiCanvas& canvas, const UiFontAtlas& font) co
             std::snprintf(prof_sub, sizeof(prof_sub), "Guest (%s)  |  P5PSP Account, MAC & Link Code",
                           settings_.player_nickname[0] ? settings_.player_nickname : "Player");
         }
+        char social_sub[96];
+        size_t req_cnt = 0u;
+        for (size_t i = 0u; i < hub_state_.social_count; ++i) {
+            if (hub_state_.social_entries[i].status == 3u) ++req_cnt;
+        }
+        if (hub_state_.account_signed_in) {
+            std::snprintf(social_sub, sizeof(social_sub), "%u friend(s) online  |  %zu request(s)  |  Live global & room chat",
+                          static_cast<unsigned>(hub_state_.account_friends_online), req_cnt);
+        } else {
+            std::snprintf(social_sub, sizeof(social_sub), "Sign in to manage Friends, Requests & Live Community Chat");
+        }
         char online_sub[96];
         if (hub_state_.connected) {
             std::snprintf(online_sub, sizeof(online_sub), "Connected to %s:%u  |  %u online, %zu room(s)",
@@ -2696,15 +2833,16 @@ void UiShell::draw_multiplayer_hub(UiCanvas& canvas, const UiFontAtlas& font) co
                           hub_state_.hub_host[0] ? hub_state_.hub_host : "192.168.12.171",
                           static_cast<unsigned>(hub_state_.hub_port ? hub_state_.hub_port : 27312u));
         }
-        const char* titles[3] = {"Player Profile", "Local LAN Lobbies", "P5PSP Online Hub"};
-        const char* subs[3] = {
+        const char* titles[4] = {"Player Profile", "Social, Friends & Chat", "Local LAN Lobbies", "P5PSP Online Hub"};
+        const char* subs[4] = {
             prof_sub,
+            social_sub,
             "Zero-config home Wi-Fi / LAN UDP Ad-Hoc room discovery (Port 27313)",
             online_sub,
         };
-        const UiIcon icons[3] = {UiIcon::User, UiIcon::Wifi, UiIcon::Globe};
+        const UiIcon icons[4] = {UiIcon::User, UiIcon::Sparkles, UiIcon::Wifi, UiIcon::Globe};
 
-        for (uint8_t i = 0u; i < 3u; ++i) {
+        for (uint8_t i = 0u; i < 4u; ++i) {
             const int32_t ry = ly + 108 + static_cast<int32_t>(i) * 110;
             const bool sel = (i == net_menu_idx_);
             canvas.fill_rounded_rect(lx + 34, ry, kLW - 68, 92, 16, sel ? theme::kGlassFocus : rgba(255, 255, 255, 8));
@@ -2728,17 +2866,17 @@ void UiShell::draw_multiplayer_hub(UiCanvas& canvas, const UiFontAtlas& font) co
     }
 
     // Dedicated opened panel for the chosen Network item
-    constexpr int32_t kPW = 1240;
-    constexpr int32_t kPH = 760;
+    constexpr int32_t kPW = 1280;
+    constexpr int32_t kPH = 768;
     const int32_t px = (1920 - kPW) / 2 + sx;
-    constexpr int32_t py = 168;
+    constexpr int32_t py = 164;
 
     canvas.draw_drop_shadow(px, py, kPW, kPH, 24, 14, 120u);
     canvas.fill_frosted_glass(px, py, kPW, kPH, 24, rgba(16, 19, 27, 224), 46u);
     canvas.stroke_rounded_rect(px, py, kPW, kPH, 24, 1, rgba(255, 255, 255, 42));
 
-    const char* titles[3] = {"Player Profile", "Local LAN Lobbies", "P5PSP Online Hub"};
-    font.draw_text(canvas, px + 44, py + 32, titles[net_menu_idx_ < 3u ? net_menu_idx_ : 0u],
+    const char* titles[4] = {"Player Profile", "Social, Friends & Chat", "Local LAN Lobbies", "P5PSP Online Hub"};
+    font.draw_text(canvas, px + 44, py + 32, titles[net_menu_idx_ < 4u ? net_menu_idx_ : 0u],
                    FontSize::Heading, theme::kTextPrimary);
     canvas.fill_rect(px + 44, py + 82, kPW - 88, 1, theme::kGlassBorder);
 
@@ -2840,19 +2978,98 @@ void UiShell::draw_multiplayer_hub(UiCanvas& canvas, const UiFontAtlas& font) co
            hub_state_.discord_link_code[0] ? theme::kAccentBlueSoft : theme::kTextSecondary);
         kv(py + 560, "Custom Avatar", avatar_rgba_ ? "Loaded (/download0/avatar.png)" : "Place /download0/avatar.png",
            avatar_rgba_ ? theme::kAccentEmerald : theme::kTextSecondary);
+    } else if (net_menu_idx_ == 1u) {
+        // Two-column Social Hub: Left = Friends & Requests, Right = Live Global / Room Chat
+        const int32_t left_x = px + 44;
+        const int32_t left_w = 576;
+        const int32_t right_x = px + 644;
+        const int32_t right_w = 592;
+
+        font.draw_text(canvas, left_x, py + 102, "Friends & Incoming Requests", FontSize::BodyBold, theme::kAccentBlueSoft);
+        font.draw_text(canvas, right_x, py + 102, "Live Global & Room Chat", FontSize::BodyBold, theme::kAccentBlueSoft);
+
+        if (!hub_state_.account_signed_in) {
+            canvas.fill_rounded_rect(left_x, py + 144, left_w, 540, 16, rgba(255, 255, 255, 6));
+            font.draw_text(canvas, left_x + 28, py + 190, "Sign In for Friends", FontSize::Heading, theme::kTextPrimary);
+            font.draw_text(canvas, left_x + 28, py + 240, "Open Network -> Player Profile to sign in", FontSize::Body, theme::kTextSecondary);
+            font.draw_text(canvas, left_x + 28, py + 274, "with your P5PSP account, send friend requests,", FontSize::Body, theme::kTextSecondary);
+            font.draw_text(canvas, left_x + 28, py + 308, "and see mutual friends & live playtime.", FontSize::Body, theme::kTextSecondary);
+        } else if (hub_state_.social_count == 0u) {
+            canvas.fill_rounded_rect(left_x, py + 144, left_w, 540, 16, rgba(255, 255, 255, 6));
+            font.draw_text(canvas, left_x + 28, py + 190, "No friends added yet", FontSize::Heading, theme::kTextPrimary);
+            font.draw_text(canvas, left_x + 28, py + 240, "Press Square to send a friend request by @username.", FontSize::Body, theme::kTextSecondary);
+            font.draw_text(canvas, left_x + 28, py + 276, "Press L2 to refresh friends & requests.", FontSize::Caption, theme::kTextMuted);
+        } else {
+            const size_t vis = hub_state_.social_count < 7u ? hub_state_.social_count : 7u;
+            const size_t top = (social_cursor_ >= vis) ? (social_cursor_ - vis + 1u) : 0u;
+            for (size_t row = 0u; row < vis; ++row) {
+                const size_t idx = top + row;
+                const auto& fe = hub_state_.social_entries[idx];
+                const int32_t ry = py + 144 + static_cast<int32_t>(row) * 78;
+                const bool sel = (idx == social_cursor_);
+                canvas.fill_rounded_rect(left_x, ry, left_w, 68, 14, sel ? theme::kGlassFocus : rgba(255, 255, 255, 8));
+                if (sel) {
+                    canvas.stroke_rounded_rect(left_x, ry, left_w, 68, 14, 2, theme::kFocusRing);
+                }
+                const uint32_t dot_col = (fe.status == 3u) ? theme::kAccentAmber
+                                       : ((fe.status == 1u || fe.status == 2u) ? theme::kAccentEmerald : theme::kTextMuted);
+                canvas.fill_circle(static_cast<float>(left_x + 24), static_cast<float>(ry + 34), 6.0f, dot_col);
+                char fline[64];
+                std::snprintf(fline, sizeof(fline), "@%s", fe.username);
+                font.draw_text_ellipsis(canvas, left_x + 42, ry + 12, left_w - 170, fline,
+                                        sel ? FontSize::BodyBold : FontSize::Body, theme::kTextPrimary, false);
+                char fsub[64];
+                if (fe.status == 3u) {
+                    std::snprintf(fsub, sizeof(fsub), "Incoming Request  -  Press X to Accept, /\\ to Decline");
+                } else if (fe.status == 2u && fe.playing[0] != '\0') {
+                    std::snprintf(fsub, sizeof(fsub), "Playing %s", fe.playing);
+                } else if (fe.status == 1u || fe.status == 2u) {
+                    std::snprintf(fsub, sizeof(fsub), "Online on P5PSP");
+                } else {
+                    std::snprintf(fsub, sizeof(fsub), "Offline");
+                }
+                font.draw_text_ellipsis(canvas, left_x + 42, ry + 40, left_w - 56, fsub,
+                                        FontSize::Caption, (fe.status == 3u) ? theme::kAccentAmber : theme::kTextSecondary, false);
+            }
+        }
+
+        // Right column: Live Chat panel
+        canvas.fill_rounded_rect(right_x, py + 144, right_w, 540, 16, rgba(9, 12, 18, 200));
+        canvas.stroke_rounded_rect(right_x, py + 144, right_w, 540, 16, 1, theme::kGlassBorder);
+        if (hub_state_.chat_count == 0u) {
+            font.draw_text(canvas, right_x + 28, py + 188, "No chat messages yet.", FontSize::BodyBold, theme::kTextSecondary);
+            font.draw_text(canvas, right_x + 28, py + 226, "Press R2 to send a message to Global / Room Chat!", FontSize::Caption, theme::kTextMuted);
+        } else {
+            const size_t cvis = hub_state_.chat_count < 6u ? hub_state_.chat_count : 6u;
+            for (size_t ci = 0u; ci < cvis; ++ci) {
+                const auto& cm = hub_state_.chat_messages[ci];
+                const int32_t cy = py + 162 + static_cast<int32_t>(ci) * 82;
+                const char* ch_tag = (cm.channel_type == 1u) ? "Room" : ((cm.channel_type == 2u) ? "DM" : "Global");
+                char hdr_c[48];
+                std::snprintf(hdr_c, sizeof(hdr_c), "%s  [%s]",
+                              cm.sender[0] ? cm.sender : "Player", ch_tag);
+                font.draw_text_ellipsis(canvas, right_x + 24, cy, right_w - 48, hdr_c,
+                                        FontSize::Caption, theme::kAccentBlueSoft, false);
+                font.draw_text_ellipsis(canvas, right_x + 24, cy + 26, right_w - 48, cm.text,
+                                        FontSize::Body, theme::kTextPrimary, false);
+                canvas.fill_rect(right_x + 24, cy + 68, right_w - 48, 1, rgba(255, 255, 255, 14));
+            }
+        }
     } else {
-        const bool is_lan = (net_menu_idx_ == 1u);
+        const bool is_lan = (net_menu_idx_ == 2u);
 
         // Top status pill bar inside panel
-        char conn_lbl[96];
+        char conn_lbl[120];
         uint32_t conn_col = theme::kTextMuted;
         if (is_lan) {
-            std::snprintf(conn_lbl, sizeof(conn_lbl), "LOCAL LAN READY  -  UDP Broadcast Port 27313");
+            std::snprintf(conn_lbl, sizeof(conn_lbl), "LOCAL LAN READY  -  UDP 27313  |  Host Mode: %s (L2/R2)",
+                          host_allow_cheats_ ? "CHEATS ALLOWED" : "FAIR PLAY");
             conn_col = theme::kAccentEmerald;
         } else if (hub_state_.connected) {
-            std::snprintf(conn_lbl, sizeof(conn_lbl), "HUB ONLINE  -  %s:%u  |  %u Online  |  TX %u / RX %u",
+            std::snprintf(conn_lbl, sizeof(conn_lbl), "HUB ONLINE  -  %s:%u  |  %u Online  |  Host: %s (L2/R2)",
                           hub_state_.hub_host, static_cast<unsigned>(hub_state_.hub_port),
-                          hub_state_.online_players, hub_state_.packets_sent, hub_state_.packets_recv);
+                          hub_state_.online_players,
+                          host_allow_cheats_ ? "CHEATS ALLOWED" : "FAIR PLAY");
             conn_col = theme::kAccentEmerald;
         } else if (hub_state_.connecting) {
             std::snprintf(conn_lbl, sizeof(conn_lbl), "CONNECTING TO %s:%u...",
@@ -2880,13 +3097,14 @@ void UiShell::draw_multiplayer_hub(UiCanvas& canvas, const UiFontAtlas& font) co
         }
 
         if (in_room) {
-            char rm_title[96];
-            std::snprintf(rm_title, sizeof(rm_title), "Active Room #%u: %s [%s]",
+            char rm_title[112];
+            std::snprintf(rm_title, sizeof(rm_title), "Active Room #%u: %s [%s]  %s",
                           hub_state_.active_room_id,
                           hub_state_.active_room_title[0] ? hub_state_.active_room_title : "Ad-Hoc Session",
-                          hub_state_.active_room_disc[0] ? hub_state_.active_room_disc : "PSP");
-            font.draw_text_ellipsis(canvas, px + 74, r0y + 16, kPW - 340, rm_title, FontSize::BodyBold, theme::kTextPrimary, true);
-            char rm_sub[96];
+                          hub_state_.active_room_disc[0] ? hub_state_.active_room_disc : "PSP",
+                          hub_state_.active_room_allow_cheats ? "[CHEATS ON]" : "[FAIR PLAY]");
+            font.draw_text_ellipsis(canvas, px + 74, r0y + 16, kPW - 220, rm_title, FontSize::BodyBold, theme::kTextPrimary, true);
+            char rm_sub[112];
             std::snprintf(rm_sub, sizeof(rm_sub), "%u player(s) connected  -  Launch your game to play Ad-Hoc  |  Press X to Leave",
                           static_cast<unsigned>(hub_state_.active_room_peers ? hub_state_.active_room_peers : 1u));
             font.draw_text(canvas, px + 74, r0y + 50, rm_sub, FontSize::Caption, theme::kAccentBlueSoft);
@@ -2894,12 +3112,13 @@ void UiShell::draw_multiplayer_hub(UiCanvas& canvas, const UiFontAtlas& font) co
             const char* cur_game = (selected_game_ < game_count_ && games_[selected_game_].title[0])
                                        ? games_[selected_game_].title
                                        : "Selected PSP Title";
-            char host_lbl[96];
-            std::snprintf(host_lbl, sizeof(host_lbl), "+ Host New Room for %s", cur_game);
+            char host_lbl[112];
+            std::snprintf(host_lbl, sizeof(host_lbl), "+ Host New Room for %s  [%s]",
+                          cur_game, host_allow_cheats_ ? "Cheats Allowed" : "Fair Play");
             font.draw_text_ellipsis(canvas, px + 74, r0y + 16, kPW - 180, host_lbl, FontSize::BodyBold, theme::kTextPrimary, true);
             font.draw_text(canvas, px + 74, r0y + 50,
-                           is_lan ? "Broadcasts a Local LAN room to nearby PS5 consoles on your Wi-Fi"
-                                  : "Opens a live room on P5PSP Hub, Website & Discord #live-lobbies",
+                           is_lan ? "Broadcasts a Local LAN room  |  Press L2/R2 to toggle Cheats Allowed"
+                                  : "Opens a live room on P5PSP Hub, Website & Discord  |  Press L2/R2 for Cheats Mode",
                            FontSize::Caption, theme::kTextSecondary);
         }
 
@@ -2928,10 +3147,12 @@ void UiShell::draw_multiplayer_hub(UiCanvas& canvas, const UiFontAtlas& font) co
                     canvas.fill_pill(px + 48, ry + 14, 4, 44, theme::kAccentPsBlue);
                 }
                 font.draw_text_ellipsis(canvas, px + 74, ry + 12, 640, r.game_title, FontSize::BodyBold, theme::kTextPrimary, true);
-                char meta[96];
-                std::snprintf(meta, sizeof(meta), "[%s]   Host: %s   |   Room #%u",
-                              r.disc_id, r.host_nick, r.room_id);
-                font.draw_text(canvas, px + 74, ry + 42, meta, FontSize::Caption, theme::kTextSecondary);
+                char meta[112];
+                std::snprintf(meta, sizeof(meta), "[%s]   Host: %s   |   Room #%u   |   %s",
+                              r.disc_id, r.host_nick, r.room_id,
+                              r.allow_cheats ? "CHEATS ALLOWED" : "FAIR PLAY");
+                font.draw_text(canvas, px + 74, ry + 42, meta, FontSize::Caption,
+                               r.allow_cheats ? theme::kAccentAmber : theme::kTextSecondary);
 
                 char slots[24];
                 std::snprintf(slots, sizeof(slots), "%u / %u Players",
@@ -2944,14 +3165,20 @@ void UiShell::draw_multiplayer_hub(UiCanvas& canvas, const UiFontAtlas& font) co
 
     int32_t bx = 96;
     if (net_menu_idx_ == 0u) {
-        bx += font.draw_face_badge(canvas, bx, 1002, UiIcon::Cross, "Edit Nickname", theme::kTextPrimary);
+        bx += font.draw_face_badge(canvas, bx, 1002, UiIcon::Cross, "Select", theme::kTextPrimary);
+    } else if (net_menu_idx_ == 1u) {
+        bx += font.draw_face_badge(canvas, bx, 1002, UiIcon::Cross, "Accept / Sync", theme::kTextPrimary);
+        bx += font.draw_face_badge(canvas, bx, 1002, UiIcon::Square, "Add Friend", theme::kTextSecondary);
+        bx += font.draw_keycap_badge(canvas, bx, 1002, "R2", "Send Chat", theme::kTextSecondary);
+        bx += font.draw_face_badge(canvas, bx, 1002, UiIcon::Triangle, "Decline / Remove", theme::kTextSecondary);
     } else {
         const char* cross_lbl = (hub_state_.active_room_id != 0u && net_room_cursor_ == 0u)
                                     ? "Leave Room"
                                     : (net_room_cursor_ == 0u ? "Host Room" : "Join Room");
         bx += font.draw_face_badge(canvas, bx, 1002, UiIcon::Cross, cross_lbl, theme::kTextPrimary);
+        bx += font.draw_keycap_badge(canvas, bx, 1002, "L2/R2", host_allow_cheats_ ? "Cheats: ON" : "Cheats: OFF", theme::kAccentAmber);
         bx += font.draw_face_badge(canvas, bx, 1002, UiIcon::Triangle, "Refresh", theme::kTextSecondary);
-        if (net_menu_idx_ == 2u) {
+        if (net_menu_idx_ == 3u) {
             bx += font.draw_face_badge(canvas, bx, 1002, UiIcon::Square, "Hub Server IP", theme::kTextSecondary);
         }
     }
@@ -3292,6 +3519,10 @@ void UiShell::draw_osk_modal(UiCanvas& canvas, const UiFontAtlas& font) const no
     } else if (osk_account_mode_ == 4u) {
         std::snprintf(osk_title_buf, sizeof(osk_title_buf), "Create @%s  -  Choose Password", osk_auth_user_);
         osk_title = osk_title_buf;
+    } else if (osk_account_mode_ == 5u) {
+        osk_title = "Add Friend  -  Enter @username";
+    } else if (osk_account_mode_ == 6u) {
+        osk_title = "Send Live Chat Message (_ = Space)";
     } else {
         osk_title = "Edit Nickname";
     }
@@ -3305,7 +3536,7 @@ void UiShell::draw_osk_modal(UiCanvas& canvas, const UiFontAtlas& font) const no
 
     canvas.fill_rounded_rect(kX + 36, kY + 80, kW - 72, 60, 14, rgba(9, 11, 16, 236));
     canvas.stroke_rounded_rect(kX + 36, kY + 80, kW - 72, 60, 14, 1, theme::kAccentPsBlue);
-    char preview[36]{};
+    char preview[88]{};
     const bool blink = (static_cast<uint32_t>(time_sec_ * 2.5f) & 1u) == 0u;
     if (osk_account_mode_ == 2u || osk_account_mode_ == 4u) {
         const size_t n = std::strlen(osk_buf_);
@@ -3316,7 +3547,9 @@ void UiShell::draw_osk_modal(UiCanvas& canvas, const UiFontAtlas& font) const no
     } else {
         std::snprintf(preview, sizeof(preview), "%s%s", osk_buf_, blink ? "_" : "");
     }
-    font.draw_text(canvas, kX + 56, kY + 96, preview, FontSize::Heading, theme::kTextPrimary);
+    font.draw_text_ellipsis(canvas, kX + 56, osk_account_mode_ == 6u ? (kY + 100) : (kY + 96),
+                            kW - 112, preview, osk_account_mode_ == 6u ? FontSize::Body : FontSize::Heading,
+                            theme::kTextPrimary, false);
 
     const char* const* rows = osk_upper_ ? kOskRowsUpper : kOskRowsLower;
     for (uint8_t r = 0u; r < 4u; ++r) {

@@ -10,6 +10,7 @@ option(P5PSP_BUILD_TESTS "Build clean-room unit and integration tests" ON)
 option(P5PSP_TARGET_PS5 "Build for PlayStation 5 (Prospero) target" OFF)
 
 add_library(p5psp_core STATIC
+    src/core/cheats/cwcheat.cpp
     src/core/config/game_config.cpp
     src/core/state/save_state.cpp
     src/core/net/adhoc_hub.cpp

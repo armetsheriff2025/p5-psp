@@ -28,8 +28,16 @@ export const SLASH_COMMANDS = [
 
   new SlashCommandBuilder()
     .setName('profile')
-    .setDescription('Inspect a P5PSP Online Account profile, stats, and live PS5 presence')
+    .setDescription('Inspect a P5PSP Online Account profile, stats, games played, and live PS5 presence')
     .addStringOption((opt) => opt.setName('username').setDescription('P5PSP @username (leave blank to check your linked Discord account)').setRequired(false)),
+
+  new SlashCommandBuilder()
+    .setName('leaderboard')
+    .setDescription('View the top P5PSP players by playtime and multiplayer rooms hosted'),
+
+  new SlashCommandBuilder()
+    .setName('cheats')
+    .setDescription('Learn how to enable persistent CWCheats & cheat-enabled multiplayer rooms on PS5'),
 
   new SlashCommandBuilder()
     .setName('setup-server')
@@ -154,9 +162,10 @@ export async function handleSlashCommand(interaction, { hubApi, autoMod }) {
       .setTimestamp();
 
     for (const r of rooms.slice(0, 10)) {
-      const players = (r.players || []).map((p) => p.nickname).join(', ') || r.hostNick;
+      const players = (r.players || []).map((p) => (p.username ? `${p.nickname} (@${p.username})` : p.nickname)).join(', ') || r.hostNick;
+      const modeTag = r.allowCheats ? 'Cheats Allowed' : 'Fair Play';
       embed.addFields({
-        name: `${r.gameTitle} [${r.discId}] — ${r.playerCount}/${r.maxPlayers}`,
+        name: `${r.gameTitle} [${r.discId}] — ${r.playerCount}/${r.maxPlayers} (${modeTag})`,
         value: `Host: **${r.hostNick}** | Room #${r.id}\nPlayers: ${players}`,
       });
     }
@@ -244,17 +253,19 @@ export async function handleSlashCommand(interaction, { hubApi, autoMod }) {
           `Linked PS5 Console: **${l.nickname}** (\`${l.mac}\`). Create or sign in to a **P5PSP Account** on the website or PS5 to unlock full stats & friends!`
         );
       }
+      const topGames = (acc.gamesPlayed || []).slice(0, 4).map((g) => `• **${g.title}** (\`${g.discId}\`) — ${g.minutes}m`).join('\n');
       const embed = new EmbedBuilder()
         .setTitle(`${acc.displayName} (@${acc.username})`)
         .setColor(acc.online ? 0x34d399 : 0x3a72ff)
         .setDescription(acc.bio || 'P5PSP Online Player')
         .addFields(
           { name: 'Status', value: acc.online ? (acc.playingGame ? `Playing **${acc.playingGame}**` : 'Online on PS5') : 'Offline', inline: true },
-          { name: 'Rooms Hosted', value: String(acc.stats?.roomsHosted ?? 0), inline: true },
-          { name: 'Rooms Joined', value: String(acc.stats?.roomsJoined ?? 0), inline: true },
-          { name: 'Linked PS5s', value: String((acc.linkedMacs || []).length), inline: true },
-          { name: 'Friends', value: String((acc.friends || []).length), inline: true },
-          { name: 'Role', value: acc.role || 'player', inline: true }
+          { name: 'Playtime', value: `${acc.stats?.totalMinutes ?? 0} min`, inline: true },
+          { name: 'Rooms Hosted / Joined', value: `${acc.stats?.roomsHosted ?? 0} / ${acc.stats?.roomsJoined ?? 0}`, inline: true },
+          { name: 'Friends', value: String(acc.friendCount ?? (acc.friends || []).length), inline: true },
+          { name: 'Linked PS5s', value: String(acc.linkedConsoleCount ?? (acc.linkedMacs || []).length), inline: true },
+          { name: 'Privacy', value: acc.privacy || 'public', inline: true },
+          ...(topGames ? [{ name: 'Top Played Games', value: topGames }] : [])
         )
         .setFooter({ text: 'P5PSP Online Network' })
         .setTimestamp();
@@ -266,6 +277,35 @@ export async function handleSlashCommand(interaction, { hubApi, autoMod }) {
           : 'You have not linked a P5PSP account yet. Sign in on the P5PSP website or PS5, then run `/link-ps5 <code>`!'
       );
     }
+  }
+
+  if (commandName === 'leaderboard') {
+    await interaction.deferReply();
+    const data = await hubApi('/api/accounts');
+    const accs = (data.accounts || []).slice(0, 10);
+    const embed = new EmbedBuilder()
+      .setTitle('P5PSP Online Leaderboard')
+      .setColor(0xf59e0b)
+      .setDescription(
+        accs.length === 0
+          ? 'No registered players yet — sign in on the website or PS5 to claim #1!'
+          : accs.map((a, i) => `**#${i + 1}** **${a.displayName}** (\`@${a.username}\`) — ${a.stats?.totalMinutes ?? 0}m playtime · ${a.stats?.roomsHosted ?? 0} hosted ${a.online ? '🟢' : ''}`).join('\n')
+      )
+      .setTimestamp();
+    return interaction.editReply({ embeds: [embed] });
+  }
+
+  if (commandName === 'cheats') {
+    const embed = new EmbedBuilder()
+      .setTitle('P5PSP CWCheats & Multiplayer Cheat Rooms')
+      .setColor(0x8b5cf6)
+      .setDescription(
+        'P5PSP supports persistent **CWCheat** `.ini` files per game:\n' +
+        '1. Upload `<DISC_ID>.ini` to `/download0/cheats/<DISC_ID>.ini` on your PS5 (standard `_C0` / `_C1` / `_L` format).\n' +
+        '2. Toggle cheats live in **Per-Game Hub → Cheats** or in-game via **Touchpad → Cheats** — selections persist automatically!\n' +
+        '3. For **Multiplayer Cheats**, toggle **Allow Cheats: ON** when hosting an Ad-Hoc room (rooms clearly display `Cheats Allowed` vs `Fair Play`).'
+      );
+    return interaction.reply({ embeds: [embed] });
   }
 
   if (commandName === 'setup-server') {

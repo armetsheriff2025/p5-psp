@@ -13,13 +13,17 @@ import {
   decodeAuthLogin,
   decodeAuthRegister,
   decodeAuthToken,
+  decodeChatSend,
+  decodeFriendAction,
   decodeHeader,
   decodeHello,
   decodeJoinOrHost,
   encodeAuthResult,
+  encodeChatMsg,
   encodeHelloAck,
   encodeRoomJoined,
   encodeRoomList,
+  encodeSocialState,
 } from './adhoc_protocol.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -54,9 +58,116 @@ export function createP5PspHubServer(options = {}) {
   const clients = new Map(); // clientId -> { id, socket, mac, macBytes, nickname, discId, gameTitle, roomId, linkCode, udpEndpoint, lastSeen }
   const rooms = new Map(); // roomId -> { id, discId, gameTitle, hostNick, maxPlayers, createdAt, players: [client] }
   const sseClients = new Set();
+  const rateBuckets = new Map(); // key -> { count, resetAt }
+  const failedLogins = new Map(); // canonicalUsername -> { count, lockedUntil }
   let nextClientId = 1;
   let nextRoomId = 1;
   let totalRelayedPackets = 0;
+  let blockedRateLimitCount = 0;
+
+  function checkRateLimit(key, maxPerWindow, windowMs = 60000) {
+    const now = Date.now();
+    let b = rateBuckets.get(key);
+    if (!b || b.resetAt <= now) {
+      b = { count: 0, resetAt: now + windowMs };
+      rateBuckets.set(key, b);
+    }
+    b.count++;
+    if (b.count > maxPerWindow) {
+      blockedRateLimitCount++;
+      return false;
+    }
+    return true;
+  }
+
+  function isLoginLocked(username) {
+    const key = HubStore.normalizeUsername(username);
+    const rec = failedLogins.get(key);
+    if (!rec) return false;
+    if (rec.lockedUntil && rec.lockedUntil > Date.now()) return true;
+    if (rec.lockedUntil && rec.lockedUntil <= Date.now()) failedLogins.delete(key);
+    return false;
+  }
+
+  function recordLoginFailure(username) {
+    const key = HubStore.normalizeUsername(username);
+    const rec = failedLogins.get(key) || { count: 0, lockedUntil: 0 };
+    rec.count++;
+    if (rec.count >= 5) {
+      rec.lockedUntil = Date.now() + 2 * 60 * 1000; // 2-minute brute-force lockout
+    }
+    failedLogins.set(key, rec);
+  }
+
+  function clearLoginFailures(username) {
+    failedLogins.delete(HubStore.normalizeUsername(username));
+  }
+
+  function makeDmChannelKey(u1, u2) {
+    const a = HubStore.normalizeUsername(u1);
+    const b = HubStore.normalizeUsername(u2);
+    return a < b ? `dm:${a}:${b}` : `dm:${b}:${a}`;
+  }
+
+  function pushSocialStateToClient(client) {
+    if (!client || client.socket.destroyed || !client.accountUsername) return;
+    const canon = HubStore.normalizeUsername(client.accountUsername);
+    const acc = store.accounts[canon];
+    if (!acc) return;
+    const onlineMap = getOnlineAccountMap();
+    const entries = [];
+    for (const reqUser of (acc.incomingRequests || [])) {
+      entries.push({ username: reqUser, status: 3, playing: 'Friend Request' });
+    }
+    for (const fUser of (acc.friends || [])) {
+      const fCanon = HubStore.normalizeUsername(fUser);
+      const fAcc = store.accounts[fCanon];
+      const live = onlineMap.get(fCanon);
+      const visible = Boolean(live) && fAcc?.presenceStatus !== 'invisible';
+      const status = visible ? (live?.gameTitle ? 2 : 1) : 0;
+      entries.push({
+        username: fUser,
+        status,
+        playing: visible ? (live?.gameTitle || 'Online on PS5') : 'Offline',
+      });
+    }
+    client.socket.write(encodeSocialState(entries));
+  }
+
+  function pushSocialUpdateForUsername(username) {
+    const canon = HubStore.normalizeUsername(username);
+    for (const c of clients.values()) {
+      if (c.accountUsername && HubStore.normalizeUsername(c.accountUsername) === canon) {
+        pushSocialStateToClient(c);
+      }
+    }
+  }
+
+  function dispatchChatBroadcast(channel, msg) {
+    broadcastSse('chat', msg);
+    if (channel === 'global') {
+      const pkt = encodeChatMsg({ channelType: 0, sender: msg.sender, text: msg.text });
+      for (const c of clients.values()) {
+        if (!c.socket.destroyed) c.socket.write(pkt);
+      }
+    } else if (channel.startsWith('room:')) {
+      const rid = Number(channel.slice(5));
+      const room = rooms.get(rid);
+      if (room) {
+        const pkt = encodeChatMsg({ channelType: 1, sender: msg.sender, text: msg.text });
+        for (const p of room.players) {
+          if (!p.socket.destroyed) p.socket.write(pkt);
+        }
+      }
+    } else if (channel.startsWith('dm:')) {
+      const [, u1, u2] = channel.split(':');
+      const pkt = encodeChatMsg({ channelType: 2, sender: msg.sender, text: msg.text });
+      for (const c of clients.values()) {
+        const cc = c.accountUsername ? HubStore.normalizeUsername(c.accountUsername) : '';
+        if ((cc === u1 || cc === u2) && !c.socket.destroyed) c.socket.write(pkt);
+      }
+    }
+  }
 
   function getOnlineAccountMap() {
     const map = new Map();
@@ -96,6 +207,9 @@ export function createP5PspHubServer(options = {}) {
         token: token || '',
         message,
       }));
+      if (acc) {
+        pushSocialStateToClient(client);
+      }
     }
     broadcastSse('status', getStatusSnapshot());
   }
@@ -107,6 +221,7 @@ export function createP5PspHubServer(options = {}) {
       gameTitle: room.gameTitle,
       hostNick: room.hostNick,
       hostUsername: room.players[0]?.accountUsername || null,
+      allowCheats: Boolean(room.allowCheats),
       playerCount: room.players.length,
       maxPlayers: room.maxPlayers,
       players: room.players.map((p) => ({
@@ -125,7 +240,7 @@ export function createP5PspHubServer(options = {}) {
     }
     return {
       service: 'P5PSP Online Hub',
-      version: '1.1.0',
+      version: '2.0.0',
       publicDomain,
       uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
       hubPort,
@@ -134,6 +249,7 @@ export function createP5PspHubServer(options = {}) {
       registeredAccounts: Object.keys(store.accounts).length,
       activeRooms: rooms.size,
       totalRelayedPackets,
+      blockedRateLimitCount,
       linkedDiscordUsers: Object.keys(store.linkedProfiles).length,
       downloads: store.downloadCount,
       discordInviteUrl,
@@ -206,6 +322,13 @@ export function createP5PspHubServer(options = {}) {
       }
       client.discId = hello.discId;
       client.gameTitle = hello.gameTitle;
+      if (client.accountUsername && client.discId && client.discId !== 'P5BREW') {
+        const now = Date.now();
+        if (!client.lastPlaytimeAt || now - client.lastPlaytimeAt >= 60000) {
+          store.recordGamePlaytime(HubStore.normalizeUsername(client.accountUsername), client.discId, client.gameTitle, 1);
+          client.lastPlaytimeAt = now;
+        }
+      }
       if (!client.linkCode) {
         client.linkCode = store.issueLinkCode(client.nickname, client.mac, client.id);
       }
@@ -249,11 +372,13 @@ export function createP5PspHubServer(options = {}) {
       }
       const created = !room;
       if (!room) {
+        if (rooms.size >= 64) return;
         room = {
           id: nextRoomId++,
           discId: req.discId,
           gameTitle: req.gameTitle,
           hostNick: client.nickname || 'Player',
+          allowCheats: Boolean(req.allowCheats),
           maxPlayers: req.maxPlayers || 4,
           createdAt: new Date().toISOString(),
           players: [],
@@ -276,9 +401,10 @@ export function createP5PspHubServer(options = {}) {
       broadcastSse(created ? 'room_created' : 'room_updated', summary);
       broadcastSse('status', getStatusSnapshot());
       if (created) {
+        const modeTag = room.allowCheats ? 'Cheats Allowed' : 'Fair Play';
         void postDiscordWebhook(
           `New PS5 Lobby Open — ${room.gameTitle}`,
-          `**Host:** ${room.hostNick}\n**Disc ID:** \`${room.discId}\`\n**Players:** ${room.players.length}/${room.maxPlayers}\nLaunch **P5PSP → Network → Online Hub** to join!`
+          `**Host:** ${room.hostNick}${client.accountUsername ? ` (\`@${client.accountUsername}\`)` : ''}\n**Disc ID:** \`${room.discId}\`\n**Mode:** ${modeTag}\n**Players:** ${room.players.length}/${room.maxPlayers}\nLaunch **P5PSP → Network → Online Hub** to join!`
         );
       }
       return;
@@ -354,7 +480,57 @@ export function createP5PspHubServer(options = {}) {
       return;
     }
 
+    if (opcode === Opcode.SOCIAL_SYNC) {
+      pushSocialStateToClient(client);
+      // Also send recent 6 global chat messages so PS5 Social Chat populates instantly!
+      for (const m of store.getChatMessages('global').slice(-6)) {
+        if (!client.socket.destroyed) {
+          client.socket.write(encodeChatMsg({ channelType: 0, sender: m.sender, text: m.text }));
+        }
+      }
+      return;
+    }
+
+    if (opcode === Opcode.CHAT_SEND) {
+      const req = decodeChatSend(payload);
+      if (!req || !req.text) return;
+      const now = Date.now();
+      if (client.lastChatAt && now - client.lastChatAt < 750) return; // anti-spam cooldown
+      client.lastChatAt = now;
+      const sender = client.accountUsername || client.nickname || 'Guest';
+      let channel = 'global';
+      if (req.channelType === 1 && client.roomId) channel = `room:${client.roomId}`;
+      else if (req.channelType === 2 && client.accountUsername && req.target) {
+        channel = makeDmChannelKey(client.accountUsername, req.target);
+      }
+      const saved = store.addChatMessage(channel, sender, client.nickname || sender, req.text);
+      if (saved) dispatchChatBroadcast(channel, saved);
+      return;
+    }
+
+    if (opcode === Opcode.FRIEND_ACTION) {
+      const req = decodeFriendAction(payload);
+      if (!req || !client.accountUsername || !req.username) return;
+      const me = HubStore.normalizeUsername(client.accountUsername);
+      let res = null;
+      if (req.action === 0) res = store.sendFriendRequest(me, req.username);
+      else if (req.action === 1) res = store.acceptFriendRequest(me, req.username);
+      else if (req.action === 2) res = store.declineFriendRequest(me, req.username);
+      else if (req.action === 3) res = store.removeFriend(me, req.username);
+      pushSocialStateToClient(client);
+      if (res && !res.error && res.targetUsername) {
+        pushSocialUpdateForUsername(res.targetUsername);
+      }
+      return;
+    }
+
     if (opcode === Opcode.ADHOC_DATA) {
+      const nowSec = Math.floor(Date.now() / 1000);
+      if (client.pktSec !== nowSec) {
+        client.pktSec = nowSec;
+        client.pktCountSec = 0;
+      }
+      if (++client.pktCountSec > 600) return; // anti-flood rate guard (600 pkt/s cap)
       const frame = decodeAdhocData(payload);
       if (!frame) return;
       const room = rooms.get(frame.roomId || client.roomId);
@@ -524,8 +700,13 @@ export function createP5PspHubServer(options = {}) {
       return;
     }
 
-    // --- P5PSP User Accounts & Presence REST API ---
+    const clientIp = String(req.headers['x-real-ip'] || req.headers['cf-connecting-ip'] || req.socket.remoteAddress || 'unknown');
+
+    // --- P5PSP User Accounts, Social, Chat & Security REST API ---
     if (pathname === '/api/auth/register' && req.method === 'POST') {
+      if (!checkRateLimit(`auth:${clientIp}`, 15, 60000)) {
+        return sendJson(res, 429, { error: 'Too many requests — please wait a minute' });
+      }
       try {
         const body = await readJsonBody(req);
         const result = store.registerAccount({
@@ -539,7 +720,7 @@ export function createP5PspHubServer(options = {}) {
         return sendJson(res, 201, {
           ok: true,
           token: result.token,
-          account: store.publicAccount(result.account, getOnlineAccountMap()),
+          account: store.publicAccount(result.account, getOnlineAccountMap(), HubStore.normalizeUsername(result.account.username)),
         });
       } catch {
         return sendJson(res, 400, { error: 'Invalid JSON' });
@@ -547,18 +728,28 @@ export function createP5PspHubServer(options = {}) {
     }
 
     if (pathname === '/api/auth/login' && req.method === 'POST') {
+      if (!checkRateLimit(`auth:${clientIp}`, 15, 60000)) {
+        return sendJson(res, 429, { error: 'Too many login attempts — please wait a minute' });
+      }
       try {
         const body = await readJsonBody(req);
+        if (isLoginLocked(body.username)) {
+          return sendJson(res, 429, { error: 'Account temporarily locked after failed attempts (wait 2 min)' });
+        }
         const result = store.loginAccount({
           username: body.username,
           password: body.password,
           source: 'web',
         });
-        if (result.error) return sendJson(res, 401, { error: result.error });
+        if (result.error) {
+          recordLoginFailure(body.username);
+          return sendJson(res, 401, { error: result.error });
+        }
+        clearLoginFailures(body.username);
         return sendJson(res, 200, {
           ok: true,
           token: result.token,
-          account: store.publicAccount(result.account, getOnlineAccountMap()),
+          account: store.publicAccount(result.account, getOnlineAccountMap(), HubStore.normalizeUsername(result.account.username)),
         });
       } catch {
         return sendJson(res, 400, { error: 'Invalid JSON' });
@@ -574,13 +765,22 @@ export function createP5PspHubServer(options = {}) {
     if (pathname === '/api/auth/me' && req.method === 'GET') {
       const auth = getAuthAccount(req);
       if (!auth) return sendJson(res, 401, { error: 'Not signed in' });
+      const canon = HubStore.normalizeUsername(auth.account.username);
       const onlineMap = getOnlineAccountMap();
-      const pub = store.publicAccount(auth.account, onlineMap);
+      const pub = store.publicAccount(auth.account, onlineMap, canon);
       const friendProfiles = (auth.account.friends || [])
         .map((uname) => store.accounts[HubStore.normalizeUsername(uname)])
         .filter(Boolean)
-        .map((f) => store.publicAccount(f, onlineMap));
-      return sendJson(res, 200, { ok: true, account: pub, friendProfiles });
+        .map((f) => store.publicAccount(f, onlineMap, canon));
+      const incomingProfiles = (auth.account.incomingRequests || [])
+        .map((uname) => store.accounts[HubStore.normalizeUsername(uname)])
+        .filter(Boolean)
+        .map((f) => store.publicAccount(f, onlineMap, canon));
+      const outgoingProfiles = (auth.account.outgoingRequests || [])
+        .map((uname) => store.accounts[HubStore.normalizeUsername(uname)])
+        .filter(Boolean)
+        .map((f) => store.publicAccount(f, onlineMap, canon));
+      return sendJson(res, 200, { ok: true, account: pub, friendProfiles, incomingProfiles, outgoingProfiles });
     }
 
     if (pathname === '/api/auth/profile' && req.method === 'POST') {
@@ -590,13 +790,26 @@ export function createP5PspHubServer(options = {}) {
         const body = await readJsonBody(req);
         const canon = HubStore.normalizeUsername(auth.account.username);
         const updated = store.updateAccountProfile(canon, body);
-        // Live-sync displayName to any connected PS5 console signed into this account!
+        if (updated.error) return sendJson(res, 400, { error: updated.error });
         for (const c of clients.values()) {
           if (c.accountUsername && HubStore.normalizeUsername(c.accountUsername) === canon) {
-            applyAccountToClient(c, updated, c.sessionToken, 'Profile updated');
+            applyAccountToClient(c, updated.account, c.sessionToken, 'Profile updated');
           }
         }
-        return sendJson(res, 200, { ok: true, account: store.publicAccount(updated, getOnlineAccountMap()) });
+        return sendJson(res, 200, { ok: true, account: store.publicAccount(updated.account, getOnlineAccountMap(), canon) });
+      } catch {
+        return sendJson(res, 400, { error: 'Invalid JSON' });
+      }
+    }
+
+    if (pathname === '/api/auth/playtime' && req.method === 'POST') {
+      const auth = getAuthAccount(req);
+      if (!auth) return sendJson(res, 401, { error: 'Not signed in' });
+      try {
+        const body = await readJsonBody(req);
+        const canon = HubStore.normalizeUsername(auth.account.username);
+        store.recordGamePlaytime(canon, body.discId, body.title, body.minutes || 1);
+        return sendJson(res, 200, { ok: true, account: store.publicAccount(auth.account, getOnlineAccountMap(), canon) });
       } catch {
         return sendJson(res, 400, { error: 'Invalid JSON' });
       }
@@ -610,7 +823,6 @@ export function createP5PspHubServer(options = {}) {
         const canon = HubStore.normalizeUsername(auth.account.username);
         const claimed = store.claimLinkCodeForAccount(body.code, canon);
         if (!claimed) return sendJson(res, 404, { error: 'Invalid or expired 6-char PS5 Link Code' });
-        // Push live sign-in immediately to the connected PS5 console!
         let pushedLive = false;
         for (const c of clients.values()) {
           if ((claimed.entry.clientId && c.id === claimed.entry.clientId) || c.mac === claimed.entry.mac) {
@@ -622,53 +834,116 @@ export function createP5PspHubServer(options = {}) {
           ok: true,
           pushedLive,
           mac: claimed.entry.mac,
-          account: store.publicAccount(claimed.account, getOnlineAccountMap()),
+          account: store.publicAccount(claimed.account, getOnlineAccountMap(), canon),
         });
       } catch {
         return sendJson(res, 400, { error: 'Invalid JSON' });
       }
     }
 
-    if (pathname === '/api/auth/friends' && req.method === 'POST') {
+    if ((pathname === '/api/auth/friends' ||
+         pathname === '/api/auth/friends/request' ||
+         pathname === '/api/auth/friends/accept' ||
+         pathname === '/api/auth/friends/decline' ||
+         pathname === '/api/auth/friends/remove') && req.method === 'POST') {
       const auth = getAuthAccount(req);
       if (!auth) return sendJson(res, 401, { error: 'Not signed in' });
+      if (!checkRateLimit(`social:${clientIp}`, 60, 60000)) {
+        return sendJson(res, 429, { error: 'Rate limit exceeded' });
+      }
       try {
         const body = await readJsonBody(req);
         const canon = HubStore.normalizeUsername(auth.account.username);
-        const result = store.toggleFriend(canon, body.username);
+        let result;
+        if (pathname === '/api/auth/friends/request') result = store.sendFriendRequest(canon, body.username);
+        else if (pathname === '/api/auth/friends/accept') result = store.acceptFriendRequest(canon, body.username);
+        else if (pathname === '/api/auth/friends/decline') result = store.declineFriendRequest(canon, body.username);
+        else if (pathname === '/api/auth/friends/remove') result = store.removeFriend(canon, body.username);
+        else result = store.toggleFriend(canon, body.username);
         if (result.error) return sendJson(res, 400, { error: result.error });
+        pushSocialUpdateForUsername(auth.account.username);
+        if (result.targetUsername) pushSocialUpdateForUsername(result.targetUsername);
         const onlineMap = getOnlineAccountMap();
-        const friendProfiles = result.friends
+        const friendProfiles = (auth.account.friends || [])
           .map((uname) => store.accounts[HubStore.normalizeUsername(uname)])
           .filter(Boolean)
-          .map((f) => store.publicAccount(f, onlineMap));
+          .map((f) => store.publicAccount(f, onlineMap, canon));
         return sendJson(res, 200, { ok: true, ...result, friendProfiles });
       } catch {
         return sendJson(res, 400, { error: 'Invalid JSON' });
       }
     }
 
+    if (pathname === '/api/chat' && req.method === 'GET') {
+      const ch = String(urlObj.searchParams.get('channel') || 'global');
+      if (ch.startsWith('dm:')) {
+        const auth = getAuthAccount(req);
+        if (!auth) return sendJson(res, 401, { error: 'Sign in required for Direct Messages' });
+        const target = ch.slice(3);
+        const key = makeDmChannelKey(auth.account.username, target);
+        return sendJson(res, 200, { channel: key, messages: store.getChatMessages(key) });
+      }
+      return sendJson(res, 200, { channel: ch, messages: store.getChatMessages(ch) });
+    }
+
+    if (pathname === '/api/chat' && req.method === 'POST') {
+      const auth = getAuthAccount(req);
+      if (!auth) return sendJson(res, 401, { error: 'Sign in required to send messages' });
+      if (!checkRateLimit(`chat:${auth.account.username}`, 30, 60000)) {
+        return sendJson(res, 429, { error: 'Slow down — chat rate limit reached' });
+      }
+      try {
+        const body = await readJsonBody(req);
+        let channel = String(body.channel || 'global');
+        if (channel.startsWith('dm:')) {
+          const target = channel.slice(3).replace(/^@/, '');
+          if (!store.accounts[HubStore.normalizeUsername(target)]) {
+            return sendJson(res, 404, { error: 'Recipient not found' });
+          }
+          channel = makeDmChannelKey(auth.account.username, target);
+        }
+        const saved = store.addChatMessage(channel, auth.account.username, auth.account.displayName, body.text);
+        if (!saved) return sendJson(res, 400, { error: 'Empty message' });
+        dispatchChatBroadcast(channel, saved);
+        return sendJson(res, 201, { ok: true, message: saved });
+      } catch {
+        return sendJson(res, 400, { error: 'Invalid JSON' });
+      }
+    }
+
+    if (pathname.startsWith('/api/accounts/profile/') && req.method === 'GET') {
+      const targetUser = decodeURIComponent(pathname.slice('/api/accounts/profile/'.length)).replace(/^@/, '');
+      const acc = store.accounts[HubStore.normalizeUsername(targetUser)];
+      if (!acc) return sendJson(res, 404, { error: 'Player profile not found' });
+      const auth = getAuthAccount(req);
+      const viewerCanon = auth ? HubStore.normalizeUsername(auth.account.username) : null;
+      return sendJson(res, 200, { account: store.publicAccount(acc, getOnlineAccountMap(), viewerCanon) });
+    }
+
     if (pathname === '/api/accounts' && req.method === 'GET') {
+      const auth = getAuthAccount(req);
+      const viewerCanon = auth ? HubStore.normalizeUsername(auth.account.username) : null;
       const onlineMap = getOnlineAccountMap();
       const qUser = (urlObj.searchParams.get('username') || '').trim();
       const qDiscord = (urlObj.searchParams.get('discordUserId') || '').trim();
       if (qUser) {
         const acc = store.accounts[HubStore.normalizeUsername(qUser)];
         if (!acc) return sendJson(res, 404, { error: 'Account not found' });
-        return sendJson(res, 200, { account: store.publicAccount(acc, onlineMap) });
+        return sendJson(res, 200, { account: store.publicAccount(acc, onlineMap, viewerCanon) });
       }
       if (qDiscord) {
         const acc = Object.values(store.accounts).find((a) => a.discordUserId === qDiscord);
         const linked = store.linkedProfiles[qDiscord] || null;
         if (!acc && !linked) return sendJson(res, 404, { error: 'No linked P5PSP account found' });
         return sendJson(res, 200, {
-          account: acc ? store.publicAccount(acc, onlineMap) : null,
+          account: acc ? store.publicAccount(acc, onlineMap, viewerCanon) : null,
           linked,
         });
       }
       const list = Object.values(store.accounts)
-        .map((a) => store.publicAccount(a, onlineMap))
-        .sort((a, b) => (b.online - a.online) || (b.stats.roomsHosted - a.stats.roomsHosted))
+        .filter((a) => a.privacy !== 'private' || HubStore.normalizeUsername(a.username) === viewerCanon)
+        .map((a) => store.publicAccount(a, onlineMap, viewerCanon))
+        .sort((a, b) => (b.online - a.online) || ((b.stats?.totalMinutes || 0) - (a.stats?.totalMinutes || 0)))
         .slice(0, 50);
       return sendJson(res, 200, { total: Object.keys(store.accounts).length, accounts: list });
     }

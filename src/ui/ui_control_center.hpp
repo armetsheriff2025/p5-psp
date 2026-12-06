@@ -20,6 +20,7 @@ enum class ControlCenterAction : uint8_t {
     ExportBackup,
     SaveState,
     LoadState,
+    ToggleCheat,
 };
 
 struct ControlCenterStep {
@@ -29,6 +30,7 @@ struct ControlCenterStep {
     bool audio_filter_changed = false;
     uint8_t rumble_test_pulse = 0u;
     uint8_t state_slot = 0u;  // 0..4 (Slot 1..5)
+    uint8_t cheat_index = 0u;
 };
 
 struct PerfHudTelemetry {
@@ -61,6 +63,8 @@ public:
     void set_slot_occupied(uint8_t slot, bool occupied) noexcept {
         if (slot < 5u) slot_occupied_[slot] = occupied;
     }
+    void set_cheat_info(size_t count, size_t enabled_count, const char* cur_name, bool cur_enabled, bool mp_locked) noexcept;
+    [[nodiscard]] uint8_t selected_cheat_index() const noexcept { return cheat_idx_; }
 
     [[nodiscard]] ControlCenterStep update_60hz(const platform::PadState& pad,
                                                 core::GameConfig& cfg,
@@ -95,6 +99,12 @@ private:
     bool focus_card_ = false;  // false=Dock Bar, true=Inside Quick Card
     uint8_t state_slot_ = 0u;  // 0..4
     bool slot_occupied_[5]{};
+    uint8_t cheat_idx_ = 0u;
+    size_t cheat_count_ = 0u;
+    size_t cheat_enabled_count_ = 0u;
+    bool cheat_cur_enabled_ = false;
+    bool cheat_mp_locked_ = false;
+    char cheat_cur_name_[48]{};
 
     float time_sec_ = 0.0f;
     SpringValue open_slide_{};

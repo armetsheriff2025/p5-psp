@@ -83,8 +83,9 @@ export class HubStore {
     this.warnings = {}; // userId -> [{ id, reason, moderator, timestamp }]
     this.linkedProfiles = {}; // discordUserId -> { nickname, mac, linkedAt, username }
     this.pendingLinkCodes = new Map(); // code -> { nickname, mac, clientId, expiresAt }
-    this.accounts = {}; // canonicalUsername -> { id, username, displayName, passwordHash, bio, avatarColor, role, createdAt, lastLoginAt, linkedMacs, discordUserId, discordTag, friends, stats }
+    this.accounts = {}; // canonicalUsername -> { id, username, displayName, passwordHash, bio, avatarColor, role, privacy, presenceStatus, allowFriendRequests, createdAt, lastLoginAt, linkedMacs, discordUserId, discordTag, friends, incomingRequests, outgoingRequests, gamesPlayed, stats }
     this.sessions = {}; // token -> { username, source, createdAt, expiresAt }
+    this.chatHistory = { global: [], rooms: {}, dms: {} }; // persistent recent social chat
     this.downloadCount = 128;
 
     this.load();
@@ -99,7 +100,26 @@ export class HubStore {
       if (Array.isArray(raw.modLogs)) this.modLogs = raw.modLogs.slice(-200);
       if (raw.warnings && typeof raw.warnings === 'object') this.warnings = raw.warnings;
       if (raw.linkedProfiles && typeof raw.linkedProfiles === 'object') this.linkedProfiles = raw.linkedProfiles;
-      if (raw.accounts && typeof raw.accounts === 'object') this.accounts = raw.accounts;
+      if (raw.accounts && typeof raw.accounts === 'object') {
+        this.accounts = raw.accounts;
+        for (const acc of Object.values(this.accounts)) {
+          if (!Array.isArray(acc.friends)) acc.friends = [];
+          if (!Array.isArray(acc.incomingRequests)) acc.incomingRequests = [];
+          if (!Array.isArray(acc.outgoingRequests)) acc.outgoingRequests = [];
+          if (!Array.isArray(acc.gamesPlayed)) acc.gamesPlayed = [];
+          if (!acc.privacy) acc.privacy = 'public';
+          if (!acc.presenceStatus) acc.presenceStatus = 'online';
+          if (typeof acc.allowFriendRequests !== 'boolean') acc.allowFriendRequests = true;
+          if (!acc.stats) acc.stats = { roomsHosted: 0, roomsJoined: 0, packetsRelayed: 0, totalMinutes: 0 };
+        }
+      }
+      if (raw.chatHistory && typeof raw.chatHistory === 'object') {
+        this.chatHistory = {
+          global: Array.isArray(raw.chatHistory.global) ? raw.chatHistory.global.slice(-60) : [],
+          rooms: raw.chatHistory.rooms || {},
+          dms: raw.chatHistory.dms || {},
+        };
+      }
       if (raw.sessions && typeof raw.sessions === 'object') {
         const now = Date.now();
         for (const [tok, sess] of Object.entries(raw.sessions)) {
@@ -124,6 +144,11 @@ export class HubStore {
       linkedProfiles: this.linkedProfiles,
       accounts: this.accounts,
       sessions: this.sessions,
+      chatHistory: {
+        global: (this.chatHistory.global || []).slice(-60),
+        rooms: {},
+        dms: this.chatHistory.dms || {},
+      },
       downloadCount: this.downloadCount,
     }, null, 2);
     fs.writeFileSync(tmp, payload, 'utf8');
@@ -154,27 +179,56 @@ export class HubStore {
     return crypto.timingSafeEqual(derived, expected);
   }
 
-  publicAccount(acc, onlineMap = null) {
+  publicAccount(acc, onlineMap = null, viewerCanon = null) {
     if (!acc) return null;
     const canon = HubStore.normalizeUsername(acc.username);
     const live = onlineMap ? onlineMap.get(canon) : null;
+    const isSelf = viewerCanon === canon;
+    const viewerAcc = viewerCanon ? this.accounts[viewerCanon] : null;
+    const isFriend = Boolean(viewerAcc && (viewerAcc.friends || []).some((f) => HubStore.normalizeUsername(f) === canon));
+    const privacy = acc.privacy || 'public';
+    const canSeeDetails = isSelf || privacy === 'public' || (privacy === 'friends' && isFriend);
+    const visibleOnline = Boolean(live) && (isSelf || acc.presenceStatus !== 'invisible');
+
+    let mutualFriends = [];
+    if (viewerAcc && !isSelf) {
+      const vSet = new Set((viewerAcc.friends || []).map((f) => HubStore.normalizeUsername(f)));
+      mutualFriends = (acc.friends || []).filter((f) => vSet.has(HubStore.normalizeUsername(f)));
+    }
+
+    let relation = 'none';
+    if (isSelf) relation = 'self';
+    else if (isFriend) relation = 'friends';
+    else if (viewerAcc && (viewerAcc.incomingRequests || []).some((u) => HubStore.normalizeUsername(u) === canon)) relation = 'incoming';
+    else if (viewerAcc && (viewerAcc.outgoingRequests || []).some((u) => HubStore.normalizeUsername(u) === canon)) relation = 'outgoing';
+
     return {
       id: acc.id,
       username: acc.username,
       displayName: acc.displayName || acc.username,
-      bio: acc.bio || '',
+      bio: canSeeDetails ? (acc.bio || '') : 'Private profile',
       avatarColor: acc.avatarColor || '#3a72ff',
       role: acc.role || 'player',
+      privacy,
+      presenceStatus: acc.presenceStatus || 'online',
+      allowFriendRequests: acc.allowFriendRequests !== false,
       createdAt: acc.createdAt,
-      lastLoginAt: acc.lastLoginAt,
-      linkedMacs: acc.linkedMacs || [],
-      discordTag: acc.discordTag || null,
-      friends: acc.friends || [],
-      stats: acc.stats || { roomsHosted: 0, roomsJoined: 0, packetsRelayed: 0 },
-      online: Boolean(live),
-      playingGame: live?.gameTitle || '',
-      playingDiscId: live?.discId || '',
-      inRoomId: live?.roomId || 0,
+      lastLoginAt: canSeeDetails ? acc.lastLoginAt : null,
+      linkedMacs: isSelf ? (acc.linkedMacs || []) : [],
+      linkedConsoleCount: (acc.linkedMacs || []).length,
+      discordTag: canSeeDetails ? (acc.discordTag || null) : null,
+      friends: canSeeDetails ? (acc.friends || []) : [],
+      friendCount: (acc.friends || []).length,
+      incomingRequests: isSelf ? (acc.incomingRequests || []) : [],
+      outgoingRequests: isSelf ? (acc.outgoingRequests || []) : [],
+      mutualFriends,
+      relation,
+      gamesPlayed: canSeeDetails ? (acc.gamesPlayed || []).slice(0, 20) : [],
+      stats: canSeeDetails ? (acc.stats || { roomsHosted: 0, roomsJoined: 0, packetsRelayed: 0, totalMinutes: 0 }) : { roomsHosted: 0, roomsJoined: 0, packetsRelayed: 0, totalMinutes: 0 },
+      online: visibleOnline,
+      playingGame: visibleOnline && canSeeDetails ? (live?.gameTitle || '') : '',
+      playingDiscId: visibleOnline && canSeeDetails ? (live?.discId || '') : '',
+      inRoomId: visibleOnline && canSeeDetails ? (live?.roomId || 0) : 0,
     };
   }
 
@@ -238,13 +292,19 @@ export class HubStore {
       bio: 'PS5 P5PSP Online Player',
       avatarColor: palette[Object.keys(this.accounts).length % palette.length],
       role: isFirstAccount ? 'admin' : 'player',
+      privacy: 'public',
+      presenceStatus: 'online',
+      allowFriendRequests: true,
       createdAt: nowIso,
       lastLoginAt: nowIso,
       linkedMacs: mac ? [mac] : [],
       discordUserId: null,
       discordTag: null,
       friends: [],
-      stats: { roomsHosted: 0, roomsJoined: 0, packetsRelayed: 0 },
+      incomingRequests: [],
+      outgoingRequests: [],
+      gamesPlayed: [],
+      stats: { roomsHosted: 0, roomsJoined: 0, packetsRelayed: 0, totalMinutes: 0 },
     };
     this.accounts[canon] = acc;
     const token = this.createSession(canon, source);
@@ -266,9 +326,9 @@ export class HubStore {
     return { account: acc, token };
   }
 
-  updateAccountProfile(canonicalUsername, { displayName, bio, avatarColor }) {
+  updateAccountProfile(canonicalUsername, { displayName, bio, avatarColor, privacy, presenceStatus, allowFriendRequests, currentPassword, newPassword }) {
     const acc = this.accounts[canonicalUsername];
-    if (!acc) return null;
+    if (!acc) return { error: 'Account not found' };
     if (typeof displayName === 'string' && displayName.trim()) {
       acc.displayName = displayName.trim().slice(0, 23);
     }
@@ -278,8 +338,91 @@ export class HubStore {
     if (typeof avatarColor === 'string' && /^#[0-9a-fA-F]{6}$/.test(avatarColor.trim())) {
       acc.avatarColor = avatarColor.trim();
     }
+    if (typeof privacy === 'string' && ['public', 'friends', 'private'].includes(privacy)) {
+      acc.privacy = privacy;
+    }
+    if (typeof presenceStatus === 'string' && ['online', 'away', 'invisible'].includes(presenceStatus)) {
+      acc.presenceStatus = presenceStatus;
+    }
+    if (typeof allowFriendRequests === 'boolean') {
+      acc.allowFriendRequests = allowFriendRequests;
+    }
+    if (typeof newPassword === 'string' && newPassword.length > 0) {
+      if (!currentPassword || !HubStore.verifyPassword(currentPassword, acc.passwordHash)) {
+        return { error: 'Current password is incorrect' };
+      }
+      if (newPassword.length < 4 || newPassword.length > 64) {
+        return { error: 'New password must be 4-64 characters' };
+      }
+      acc.passwordHash = HubStore.hashPassword(newPassword);
+    }
     this.save();
-    return acc;
+    return { account: acc };
+  }
+
+  sendFriendRequest(fromCanon, targetUsername) {
+    const from = this.accounts[fromCanon];
+    const toCanon = HubStore.normalizeUsername(targetUsername);
+    const to = this.accounts[toCanon];
+    if (!from || !to) return { error: 'Player account not found' };
+    if (fromCanon === toCanon) return { error: 'Cannot add yourself as a friend' };
+    if (to.allowFriendRequests === false) return { error: 'This player is not accepting friend requests' };
+    if ((from.friends || []).some((u) => HubStore.normalizeUsername(u) === toCanon)) {
+      return { error: `Already friends with @${to.username}` };
+    }
+    // If target already sent us a request, accept immediately!
+    if ((from.incomingRequests || []).some((u) => HubStore.normalizeUsername(u) === toCanon)) {
+      return this.acceptFriendRequest(fromCanon, to.username);
+    }
+    if (!(from.outgoingRequests || []).some((u) => HubStore.normalizeUsername(u) === toCanon)) {
+      from.outgoingRequests.push(to.username);
+    }
+    if (!(to.incomingRequests || []).some((u) => HubStore.normalizeUsername(u) === fromCanon)) {
+      to.incomingRequests.push(from.username);
+    }
+    this.save();
+    return { action: 'requested', targetUsername: to.username };
+  }
+
+  acceptFriendRequest(meCanon, senderUsername) {
+    const me = this.accounts[meCanon];
+    const sCanon = HubStore.normalizeUsername(senderUsername);
+    const sender = this.accounts[sCanon];
+    if (!me || !sender) return { error: 'Player account not found' };
+    me.incomingRequests = (me.incomingRequests || []).filter((u) => HubStore.normalizeUsername(u) !== sCanon);
+    sender.outgoingRequests = (sender.outgoingRequests || []).filter((u) => HubStore.normalizeUsername(u) !== meCanon);
+    if (!(me.friends || []).some((u) => HubStore.normalizeUsername(u) === sCanon)) me.friends.push(sender.username);
+    if (!(sender.friends || []).some((u) => HubStore.normalizeUsername(u) === meCanon)) sender.friends.push(me.username);
+    this.save();
+    return { action: 'accepted', targetUsername: sender.username };
+  }
+
+  declineFriendRequest(meCanon, otherUsername) {
+    const me = this.accounts[meCanon];
+    const oCanon = HubStore.normalizeUsername(otherUsername);
+    const other = this.accounts[oCanon];
+    if (!me) return { error: 'Account not found' };
+    me.incomingRequests = (me.incomingRequests || []).filter((u) => HubStore.normalizeUsername(u) !== oCanon);
+    me.outgoingRequests = (me.outgoingRequests || []).filter((u) => HubStore.normalizeUsername(u) !== oCanon);
+    if (other) {
+      other.incomingRequests = (other.incomingRequests || []).filter((u) => HubStore.normalizeUsername(u) !== meCanon);
+      other.outgoingRequests = (other.outgoingRequests || []).filter((u) => HubStore.normalizeUsername(u) !== meCanon);
+    }
+    this.save();
+    return { action: 'declined', targetUsername: other?.username || otherUsername };
+  }
+
+  removeFriend(meCanon, targetUsername) {
+    const me = this.accounts[meCanon];
+    const tCanon = HubStore.normalizeUsername(targetUsername);
+    const target = this.accounts[tCanon];
+    if (!me) return { error: 'Account not found' };
+    me.friends = (me.friends || []).filter((u) => HubStore.normalizeUsername(u) !== tCanon);
+    if (target) {
+      target.friends = (target.friends || []).filter((u) => HubStore.normalizeUsername(u) !== meCanon);
+    }
+    this.save();
+    return { action: 'removed', targetUsername: target?.username || targetUsername };
   }
 
   toggleFriend(canonicalUsername, targetUsername) {
@@ -287,19 +430,69 @@ export class HubStore {
     const targetCanon = HubStore.normalizeUsername(targetUsername);
     const target = this.accounts[targetCanon];
     if (!acc || !target) return { error: 'Player account not found' };
-    if (canonicalUsername === targetCanon) return { error: 'Cannot add yourself as a friend' };
-    if (!Array.isArray(acc.friends)) acc.friends = [];
-    const idx = acc.friends.indexOf(target.username);
-    let action = 'added';
-    if (idx >= 0) {
-      acc.friends.splice(idx, 1);
-      action = 'removed';
-    } else {
-      if (acc.friends.length >= 64) return { error: 'Friends list limit reached (64)' };
-      acc.friends.push(target.username);
+    if ((acc.friends || []).some((u) => HubStore.normalizeUsername(u) === targetCanon)) {
+      const r = this.removeFriend(canonicalUsername, target.username);
+      return { ...r, friends: acc.friends };
     }
+    const r = this.sendFriendRequest(canonicalUsername, target.username);
+    return { ...r, friends: acc.friends };
+  }
+
+  recordGamePlaytime(canonicalUsername, discId, title, addMinutes = 1) {
+    const acc = this.accounts[canonicalUsername];
+    if (!acc || !discId) return;
+    if (!Array.isArray(acc.gamesPlayed)) acc.gamesPlayed = [];
+    const did = String(discId).toUpperCase().trim().slice(0, 16);
+    const cleanTitle = String(title || did).trim().slice(0, 64);
+    const mins = Math.max(0, Math.min(600, Number(addMinutes) || 0));
+    let entry = acc.gamesPlayed.find((g) => g.discId === did);
+    if (!entry) {
+      entry = { discId: did, title: cleanTitle, minutes: 0, lastPlayedAt: new Date().toISOString() };
+      acc.gamesPlayed.unshift(entry);
+    }
+    entry.title = cleanTitle;
+    entry.minutes += mins;
+    entry.lastPlayedAt = new Date().toISOString();
+    acc.gamesPlayed.sort((a, b) => b.minutes - a.minutes);
+    if (acc.gamesPlayed.length > 32) acc.gamesPlayed.length = 32;
+    if (!acc.stats) acc.stats = { roomsHosted: 0, roomsJoined: 0, packetsRelayed: 0, totalMinutes: 0 };
+    acc.stats.totalMinutes = (acc.stats.totalMinutes || 0) + mins;
     this.save();
-    return { action, friends: acc.friends, targetUsername: target.username };
+  }
+
+  addChatMessage(channel, senderUsername, senderDisplayName, text) {
+    const cleanText = String(text || '').replace(/[\r\n\t]+/g, ' ').trim().slice(0, 200);
+    if (!cleanText) return null;
+    const msg = {
+      id: crypto.randomUUID(),
+      channel,
+      sender: senderUsername,
+      displayName: senderDisplayName || senderUsername,
+      text: cleanText,
+      timestamp: new Date().toISOString(),
+    };
+    if (channel === 'global') {
+      this.chatHistory.global.push(msg);
+      if (this.chatHistory.global.length > 60) this.chatHistory.global.shift();
+      this.save();
+    } else if (channel.startsWith('room:')) {
+      if (!this.chatHistory.rooms[channel]) this.chatHistory.rooms[channel] = [];
+      this.chatHistory.rooms[channel].push(msg);
+      if (this.chatHistory.rooms[channel].length > 50) this.chatHistory.rooms[channel].shift();
+    } else if (channel.startsWith('dm:')) {
+      if (!this.chatHistory.dms[channel]) this.chatHistory.dms[channel] = [];
+      this.chatHistory.dms[channel].push(msg);
+      if (this.chatHistory.dms[channel].length > 50) this.chatHistory.dms[channel].shift();
+      this.save();
+    }
+    return msg;
+  }
+
+  getChatMessages(channel) {
+    if (channel === 'global') return this.chatHistory.global || [];
+    if (channel.startsWith('room:')) return this.chatHistory.rooms[channel] || [];
+    if (channel.startsWith('dm:')) return this.chatHistory.dms[channel] || [];
+    return [];
   }
 
   recordRoomStat(canonicalUsername, field) {

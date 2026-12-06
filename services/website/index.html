@@ -30,11 +30,13 @@
       </a>
 
       <nav class="nav-links" aria-label="Primary">
-        <a href="#lobbies">Live Lobbies</a>
+        <a href="#lobbies">Lobbies</a>
         <a href="#account">Account</a>
+        <a href="#social">Social &amp; Chat</a>
         <a href="#compat">Compatibility</a>
         <a href="#downloads">Downloads</a>
         <a href="#discord">Discord</a>
+        <a href="https://github.com/armetsheriff2025/p5-psp" target="_blank" rel="noopener noreferrer">GitHub</a>
       </nav>
 
       <div style="display:flex;align-items:center;gap:10px;">
@@ -214,8 +216,34 @@
               <span>Bio / Status</span>
               <input type="text" id="editBio" class="search-input glass" maxlength="120" />
             </label>
+            <div class="settings-row">
+              <label class="field-label" style="flex:1;">
+                <span>Profile Privacy</span>
+                <select id="editPrivacy" class="search-input glass">
+                  <option value="public">Public (Everyone)</option>
+                  <option value="friends">Friends Only</option>
+                  <option value="private">Private</option>
+                </select>
+              </label>
+              <label class="field-label" style="flex:1;">
+                <span>Online Presence</span>
+                <select id="editPresence" class="search-input glass">
+                  <option value="online">Online</option>
+                  <option value="away">Away</option>
+                  <option value="invisible">Appear Offline</option>
+                </select>
+              </label>
+              <label class="field-label" style="width:90px;">
+                <span>Color</span>
+                <input type="color" id="editAvatarColor" value="#3a72ff" style="height:40px;width:100%;border-radius:10px;border:1px solid rgba(255,255,255,0.15);background:transparent;cursor:pointer;" />
+              </label>
+            </div>
+            <label class="field-check">
+              <input type="checkbox" id="editAllowRequests" checked />
+              <span>Allow incoming friend requests</span>
+            </label>
             <div style="display:flex;gap:10px;align-items:center;">
-              <button type="submit" class="btn btn-secondary" style="padding:10px 16px;">Save Profile</button>
+              <button type="submit" class="btn btn-secondary" style="padding:10px 16px;">Save Profile Settings</button>
               <span id="profileMsg" class="auth-msg ok"></span>
             </div>
           </form>
@@ -232,13 +260,71 @@
           </form>
           <div id="linkConsoleMsg" class="auth-msg" style="margin-top:8px;"></div>
 
-          <h3 style="margin-top:22px;">Friends &amp; Presence</h3>
+          <h3 style="margin-top:22px;">Friends &amp; Friend Requests</h3>
           <form id="friendForm" class="inline-form" style="margin-top:10px;">
-            <input type="text" id="friendUserInput" class="search-input glass" placeholder="Add/remove @username..." maxlength="20" required />
-            <button type="submit" class="btn btn-secondary" style="padding:10px 16px;">Add / Toggle</button>
+            <input type="text" id="friendUserInput" class="search-input glass" placeholder="Send friend request to @username..." maxlength="20" required />
+            <button type="submit" class="btn btn-secondary" style="padding:10px 16px;">Send Request</button>
           </form>
           <div id="friendMsg" class="auth-msg" style="margin-top:6px;"></div>
+          <div id="incomingRequestsList" class="friends-list"></div>
           <div id="friendsList" class="friends-list"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Live Social Hub: Global/DM Chat + Player Directory + Profile Viewer -->
+    <section class="section container" id="social">
+      <div class="section-head">
+        <div>
+          <span class="eyebrow">Real-Time PS5 + Web Social</span>
+          <h2>Social Hub &amp; Live Chat</h2>
+        </div>
+        <div class="filter-pills" id="chatChannelTabs">
+          <button type="button" class="pill active" data-channel="global">Global Chat</button>
+          <span id="chatChannelLabel" class="verified-handle" style="align-self:center;margin-left:8px;"></span>
+        </div>
+      </div>
+
+      <div class="account-grid">
+        <div class="account-card glass">
+          <div class="chat-log" id="chatLog">
+            <div style="color:var(--text-secondary);font-size:13px;">Loading live P5PSP chat...</div>
+          </div>
+          <form id="chatForm" class="inline-form" style="margin-top:12px;">
+            <input type="text" id="chatInput" class="search-input glass" placeholder="Sign in to chat with PS5 &amp; web players..." maxlength="200" />
+            <button type="submit" class="btn btn-primary" style="padding:10px 18px;">Send</button>
+          </form>
+          <div id="chatMsg" class="auth-msg" style="margin-top:6px;"></div>
+        </div>
+
+        <div class="account-card glass">
+          <h3>Community Players &amp; Profiles</h3>
+          <p style="color:var(--text-secondary);font-size:13px;margin:4px 0 12px;">Click any player to inspect their games, playtime, mutual friends, or send a direct message.</p>
+          <div id="playersDirectory" class="friends-list"></div>
+        </div>
+      </div>
+
+      <!-- Full Player Profile Inspection Modal -->
+      <div id="profileModal" class="modal-backdrop" style="display:none;">
+        <div class="modal-card glass">
+          <div class="profile-head">
+            <div class="profile-avatar" id="modalAvatar">P5</div>
+            <div>
+              <h3 id="modalDisplayName">Player</h3>
+              <div class="profile-handle"><code id="modalUsername">@player</code> &middot; <span id="modalStatus" class="status-badge status-playable">Online</span></div>
+            </div>
+            <button type="button" class="btn btn-ghost" id="closeProfileModal" style="margin-left:auto;padding:6px 12px;">Close</button>
+          </div>
+          <p id="modalBio" style="color:var(--text-secondary);margin:14px 0;"></p>
+          <div class="profile-stats-row">
+            <div class="mini-stat"><strong id="modalHosted">0</strong><span>Hosted</span></div>
+            <div class="mini-stat"><strong id="modalJoined">0</strong><span>Joined</span></div>
+            <div class="mini-stat"><strong id="modalMinutes">0m</strong><span>Playtime</span></div>
+          </div>
+          <div id="modalMutuals" style="margin-top:14px;font-size:13px;color:var(--text-secondary);"></div>
+          <h4 style="margin-top:16px;margin-bottom:8px;">Games Played &amp; Playtime</h4>
+          <div id="modalGames" class="friends-list"></div>
+          <div id="modalActions" style="display:flex;gap:10px;margin-top:16px;"></div>
         </div>
       </div>
     </section>
@@ -381,7 +467,9 @@
 
   <footer class="footer container">
     <div class="footer-left">
-      <strong>P5PSP</strong> &mdash; Clean-Room Native PSP Emulator for PlayStation 5
+      <strong>P5PSP</strong> &mdash; Clean-Room Native PSP Emulator for PlayStation 5 &middot;
+      <a href="https://github.com/armetsheriff2025/p5-psp" target="_blank" rel="noopener noreferrer" style="color:var(--text-secondary);">GitHub</a> &middot;
+      <a href="https://discord.gg/5FVvcs3NYj" target="_blank" rel="noopener noreferrer" style="color:var(--text-secondary);">Discord</a>
     </div>
     <div class="footer-right">
       <span>Protocol <code>P5NH v1</code></span>

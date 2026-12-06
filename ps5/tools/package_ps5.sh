@@ -62,11 +62,6 @@ bootstrap_host_downloads() {
     if [[ ! -f "$ROOT_DIR/ps5/sce_sys/icon0.png" ]]; then
         python3 "$ROOT_DIR/ps5/tools/generate_icon.py" "$ROOT_DIR/ps5/sce_sys/icon0.png"
     fi
-    local p5brew_pbp="$ROOT_DIR/ps5/memstick/PSP/GAME/P5BREW/EBOOT.PBP"
-    if [[ ! -f "$p5brew_pbp" || "$ROOT_DIR/ps5/samples/p5brew/main.c" -nt "$p5brew_pbp" || "$ROOT_DIR/ps5/samples/p5brew/psp.ld" -nt "$p5brew_pbp" || "$ROOT_DIR/ps5/tools/build_p5brew.py" -nt "$p5brew_pbp" ]]; then
-        echo "==> [sample] Building bundled PSP homebrew P5BREW (Neon Pong)..."
-        python3 "$ROOT_DIR/ps5/tools/build_p5brew.py"
-    fi
 
     if [[ "$FORMAT" == "ffpfsc" || "$FORMAT" == "all" ]]; then
         local mkpfs_dir="$DEPS_DIR/MkPFS"
@@ -185,6 +180,7 @@ build_inside_linux() {
     echo "==> [compile] Compiling P5PSP standalone PS5 title objects..."
     "$clangxx_bin" "${target_flags[@]}" -c "$native_dir/app_crt.cpp" -o "$obj_dir/app_crt.o"
     "$clangxx_bin" "${target_flags[@]}" -c "$native_dir/app_cpp_runtime.cpp" -o "$obj_dir/app_cpp_runtime.o"
+    "$clangxx_bin" "${target_flags[@]}" -c "$ROOT_DIR/src/core/cheats/cwcheat.cpp" -o "$obj_dir/cwcheat.o"
     "$clangxx_bin" "${target_flags[@]}" -c "$ROOT_DIR/src/core/config/game_config.cpp" -o "$obj_dir/game_config.o"
     "$clangxx_bin" "${target_flags[@]}" -c "$ROOT_DIR/src/core/state/save_state.cpp" -o "$obj_dir/save_state.o"
     "$clangxx_bin" "${target_flags[@]}" -c "$ROOT_DIR/src/core/net/adhoc_hub.cpp" -o "$obj_dir/adhoc_hub.o"
@@ -223,6 +219,7 @@ build_inside_linux() {
         -o "$work_dir/llvm-pie.elf" \
         "$obj_dir/app_crt.o" \
         "$obj_dir/app_cpp_runtime.o" \
+        "$obj_dir/cwcheat.o" \
         "$obj_dir/game_config.o" \
         "$obj_dir/save_state.o" \
         "$obj_dir/adhoc_hub.o" \
@@ -295,6 +292,7 @@ PY
     cp "$ROOT_DIR/ps5/sce_sys/icon0.png" "$app_dir/sce_sys/icon0.png"
     if [[ -d "$ROOT_DIR/ps5/memstick" ]]; then
         cp -R "$ROOT_DIR/ps5/memstick/." "$app_dir/memstick/"
+        rm -rf "$app_dir/memstick/PSP/GAME/P5BREW"
     fi
 
     if [[ "$FORMAT" == "ffpkg" || "$FORMAT" == "all" ]]; then

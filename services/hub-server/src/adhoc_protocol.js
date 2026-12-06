@@ -20,6 +20,11 @@ export const Opcode = {
   AUTH_TOKEN: 0x32,
   AUTH_LOGOUT: 0x33,
   AUTH_RESULT: 0x34,
+  CHAT_SEND: 0x35,
+  CHAT_MSG: 0x36,
+  SOCIAL_SYNC: 0x37,
+  SOCIAL_STATE: 0x38,
+  FRIEND_ACTION: 0x39,
 };
 
 export function readCString(buf, offset, maxLen) {
@@ -115,18 +120,22 @@ export function encodeRoomList(rooms) {
     p.writeUInt8(Math.min(255, r.players.length), base + 92);
     p.writeUInt8(Math.min(255, r.maxPlayers || 4), base + 93);
     p.writeUInt8(1, base + 94);
-    p.writeUInt8(0, base + 95);
+    p.writeUInt8(r.allowCheats ? 1 : 0, base + 95);
   }
   return encodePacket(Opcode.ROOM_LIST, p);
 }
 
 export function decodeJoinOrHost(payload) {
   if (payload.length < 69) return null;
+  const rawMax = payload.readUInt8(68);
+  const allowCheats = (rawMax & 0x80) !== 0;
+  const maxPlayers = Math.max(2, Math.min(8, (rawMax & 0x7f) || 4));
   return {
     discId: readCString(payload, 0, 16) || 'GENERIC',
     gameTitle: readCString(payload, 16, 48) || 'PSP Game',
     roomId: payload.readUInt32LE(64),
-    maxPlayers: Math.max(2, Math.min(8, payload.readUInt8(68) || 4)),
+    maxPlayers,
+    allowCheats,
   };
 }
 
@@ -218,4 +227,50 @@ export function encodeAuthResult({
   writeCString(p, 56, 64, token);
   writeCString(p, 120, 48, message);
   return encodePacket(Opcode.AUTH_RESULT, p);
+}
+
+// CHAT_SEND (0x35): channelType(u8: 0=Global, 1=Room, 2=DM) + target[24] + text[120] = 145 bytes
+export function decodeChatSend(payload) {
+  if (payload.length < 26) return null;
+  return {
+    channelType: payload.readUInt8(0),
+    target: readCString(payload, 1, 24),
+    text: readCString(payload, 25, Math.min(120, payload.length - 25)),
+  };
+}
+
+// CHAT_MSG (0x36): channelType(u8) + sender[24] + text[120] = 145 bytes
+export function encodeChatMsg({ channelType = 0, sender = '', text = '' }) {
+  const p = Buffer.alloc(145);
+  p.writeUInt8(channelType & 0xff, 0);
+  writeCString(p, 1, 24, sender);
+  writeCString(p, 25, 120, text);
+  return encodePacket(Opcode.CHAT_MSG, p);
+}
+
+// SOCIAL_STATE (0x38): friendCount(u8) + reqCount(u8) + entries[N * 57]
+// Entry: username[24] + status(u8: 0=Offline, 1=Online, 2=InGame, 3=IncomingReq) + playing[32]
+export function encodeSocialState(entries) {
+  const list = (entries || []).slice(0, 16);
+  const p = Buffer.alloc(2 + list.length * 57);
+  const friendCount = list.filter((e) => e.status !== 3).length;
+  const reqCount = list.filter((e) => e.status === 3).length;
+  p.writeUInt8(friendCount, 0);
+  p.writeUInt8(reqCount, 1);
+  for (let i = 0; i < list.length; i++) {
+    const base = 2 + i * 57;
+    writeCString(p, base, 24, list[i].username);
+    p.writeUInt8(list[i].status & 0xff, base + 24);
+    writeCString(p, base + 25, 32, list[i].playing || '');
+  }
+  return encodePacket(Opcode.SOCIAL_STATE, p);
+}
+
+// FRIEND_ACTION (0x39): action(u8: 0=Request, 1=Accept, 2=Decline, 3=Remove) + username[24] = 25 bytes
+export function decodeFriendAction(payload) {
+  if (payload.length < 25) return null;
+  return {
+    action: payload.readUInt8(0),
+    username: readCString(payload, 1, 24),
+  };
 }

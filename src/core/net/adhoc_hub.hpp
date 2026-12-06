@@ -26,8 +26,21 @@ struct HubRoomInfo {
     uint8_t players = 0u;
     uint8_t max_players = 4u;
     uint8_t mode = 1u;  // 0 = Local LAN, 1 = Online Hub
+    bool allow_cheats = false;
     uint32_t lan_ip_be = 0u;
     uint64_t last_seen_us = 0u;
+};
+
+struct HubSocialEntry {
+    char username[24]{};
+    uint8_t status = 0u;  // 0=Offline, 1=Online, 2=InGame, 3=IncomingFriendReq
+    char playing[32]{};
+};
+
+struct HubChatMessage {
+    uint8_t channel_type = 0u;  // 0=Global, 1=Room, 2=DM
+    char sender[24]{};
+    char text[120]{};
 };
 
 struct HubPeerInfo {
@@ -85,8 +98,13 @@ public:
     void host_or_join_room(const char* disc_id,
                            const char* game_title,
                            uint32_t room_id = 0u,
-                           uint8_t max_players = 4u) noexcept;
+                           uint8_t max_players = 4u,
+                           bool allow_cheats = false) noexcept;
     void leave_room() noexcept;
+
+    void request_social_sync() noexcept;
+    bool send_chat(uint8_t channel_type, const char* target, const char* text) noexcept;
+    bool send_friend_action(uint8_t action, const char* username) noexcept;
 
     bool send_adhoc_packet(const uint8_t dst_mac[6],
                            uint16_t sport,
@@ -103,6 +121,11 @@ public:
     [[nodiscard]] uint32_t current_room_id() const noexcept { return current_room_id_; }
     [[nodiscard]] const char* current_room_disc_id() const noexcept { return current_room_disc_; }
     [[nodiscard]] const char* current_room_title() const noexcept { return current_room_title_; }
+    [[nodiscard]] bool current_room_allows_cheats() const noexcept { return current_room_allows_cheats_; }
+    [[nodiscard]] size_t social_count() const noexcept { return social_count_; }
+    [[nodiscard]] const HubSocialEntry* social_entries() const noexcept { return social_entries_; }
+    [[nodiscard]] size_t chat_count() const noexcept { return chat_count_; }
+    [[nodiscard]] const HubChatMessage* chat_messages() const noexcept { return chat_messages_; }
     [[nodiscard]] const char* link_code() const noexcept { return link_code_; }
     [[nodiscard]] bool account_signed_in() const noexcept { return account_signed_in_; }
     [[nodiscard]] uint8_t account_role() const noexcept { return account_role_; }
@@ -174,7 +197,15 @@ private:
     char current_room_disc_[16]{};
     char current_room_title_[48]{};
     uint8_t current_max_players_ = 4u;
+    bool current_room_allows_cheats_ = false;
     bool lan_hosting_ = false;
+
+    static constexpr size_t kMaxSocialEntries = 16u;
+    static constexpr size_t kMaxChatMessages = 8u;
+    HubSocialEntry social_entries_[kMaxSocialEntries]{};
+    size_t social_count_ = 0u;
+    HubChatMessage chat_messages_[kMaxChatMessages]{};
+    size_t chat_count_ = 0u;
 
     uint32_t seq_ = 1u;
     uint32_t packets_sent_ = 0u;

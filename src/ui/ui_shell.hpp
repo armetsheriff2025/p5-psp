@@ -164,6 +164,7 @@ enum class ShellActionKind : uint8_t {
     LaunchGame,
     LaunchSaveState,
     DeleteSaveState,
+    DeleteGame,
     RescanLibrary,
     ExportBackup,
     ImportBackup,
@@ -179,16 +180,22 @@ enum class ShellActionKind : uint8_t {
     HubAuthLogin,
     HubAuthRegister,
     HubAuthLogout,
+    HubSocialSync,
+    HubSendChat,
+    HubFriendAction,
 };
 
 struct ShellHubState {
     static constexpr size_t kMaxVisibleRooms = 8u;
+    static constexpr size_t kMaxSocialEntries = 12u;
+    static constexpr size_t kMaxChatMessages = 6u;
     bool connected = false;
     bool connecting = false;
     bool online_mode = true;
     uint32_t online_players = 0u;
     uint32_t active_room_id = 0u;
     uint8_t active_room_peers = 0u;
+    bool active_room_allow_cheats = false;
     char active_room_disc[16]{};
     char active_room_title[48]{};
     char hub_host[32]{};
@@ -206,6 +213,10 @@ struct ShellHubState {
     uint32_t packets_recv = 0u;
     core::HubRoomInfo rooms[kMaxVisibleRooms]{};
     size_t room_count = 0u;
+    core::HubSocialEntry social_entries[kMaxSocialEntries]{};
+    size_t social_count = 0u;
+    core::HubChatMessage chat_messages[kMaxChatMessages]{};
+    size_t chat_count = 0u;
 };
 
 struct ShellStepResult {
@@ -214,9 +225,13 @@ struct ShellStepResult {
     size_t screenshot_index = 0u;
     uint8_t state_slot = 0u;
     uint32_t hub_room_id = 0u;
+    bool hub_allow_cheats = false;
+    uint8_t friend_action = 0u;
     char hub_endpoint[32]{};
     char auth_username[24]{};
     char auth_password[32]{};
+    char social_target[24]{};
+    char chat_text[96]{};
     bool need_pic1_refresh = false;
     bool need_snd0_load = false;
     bool favorite_toggled = false;
@@ -369,6 +384,7 @@ private:
     uint8_t game_hub_row_ = 0u;      // Inner row inside active Game Hub card
     bool grid_view_open_ = false;    // 4-Column Library Grid View
     bool game_drawer_open_ = false;  // PS5-style Options context menu
+    bool delete_armed_ = false;      // 2-step confirmation for deleting selected game
     uint8_t options_page_ = 0u;      // 0=Root Options, 1=Game Settings, 2=Console Settings
     uint8_t game_drawer_row_ = 0u;   // Active row in current Options page
     bool tab_panel_open_ = false;    // Media / Network / Settings open only once selected (X)
@@ -386,17 +402,19 @@ private:
 
     // Multiplayer hub & On-Screen Keyboard (OSK)
     ShellHubState hub_state_{};
-    uint8_t net_menu_idx_ = 0u;      // 0=Player Profile, 1=Local LAN, 2=Online Hub
+    uint8_t net_menu_idx_ = 0u;      // 0=Player Profile, 1=Social/Friends/Chat, 2=Local LAN, 3=Online Hub
     uint8_t net_room_cursor_ = 0u;   // 0=Host New Room, 1..N=Discovered Rooms
+    uint8_t social_cursor_ = 0u;     // Selected friend / pending request in Social panel
     uint8_t profile_btn_idx_ = 0u;   // 0..2 action buttons in Player Profile / Account
+    bool host_allow_cheats_ = false; // Toggle for hosting Fair Play vs Cheats Allowed rooms
     bool osk_open_ = false;
     bool osk_hub_mode_ = false;      // true when editing Hub Server IP:Port
-    uint8_t osk_account_mode_ = 0u;  // 0=Off, 1=LoginUser, 2=LoginPass, 3=RegUser, 4=RegPass
+    uint8_t osk_account_mode_ = 0u;  // 0=Off, 1=LoginUser, 2=LoginPass, 3=RegUser, 4=RegPass, 5=AddFriend, 6=Chat
     char osk_auth_user_[24]{};
     uint8_t osk_row_ = 0u;           // 0..3
     uint8_t osk_col_ = 0u;           // 0..9
     bool osk_upper_ = true;
-    char osk_buf_[28]{};
+    char osk_buf_[80]{};
 
     // Backdrop crossfade & PIC0 logo state
     const uint32_t* pic_curr_ = nullptr;

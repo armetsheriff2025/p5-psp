@@ -810,7 +810,7 @@ ALWAYS_INLINE u32 ge_apply_alpha_blend(u32 src, u32 dst, int std_blend, u32 blen
     return (da << 24) | (ge_clamp_u8_i(rb) << 16) | (ge_clamp_u8_i(rg) << 8) | ge_clamp_u8_i(rr);
 }
 
-// Stage 1: RDNA2 64x64 Coarse Tile Binner (64x fewer workgroups than 8x8 fine tiles!).
+// Stage 1: RDNA2 32x32 Coarse Tile Binner (16x fewer workgroups than 8x8 fine tiles, 4x tighter lists than 64x64!).
 // Writes strict draw-order primitive indices into bin_prims[bin_id * 512 + k] (sentinel 0xFFFFFFFFu on overflow).
 __attribute__((reqd_work_group_size(64, 1, 1)))
 kernel void ge_bin_coarse_tiles(const global GpuHdPrim* prims,
@@ -824,10 +824,10 @@ kernel void ge_bin_coarse_tiles(const global GpuHdPrim* prims,
     const u32 bx = bin_x_off + __builtin_amdgcn_workgroup_id_x();
     const u32 by = bin_y_off + __builtin_amdgcn_workgroup_id_y();
     const u32 bin_id = by * bins_x + bx;
-    const int x0 = (int)(bx << 6);
-    const int y0 = (int)(by << 6);
-    const int x1 = x0 + 63;
-    const int y1 = y0 + 63;
+    const int x0 = (int)(bx << 5);
+    const int y0 = (int)(by << 5);
+    const int x1 = x0 + 31;
+    const int y1 = y0 + 31;
 
     local uint l_mask[2];
     local uint l_out;
@@ -926,7 +926,7 @@ kernel void ge_rasterize_hd_tiles(global u32* fb,
     int binned_active = 0;
     const global ushort* my_bin = 0;
     if (use_bins != 0u) {
-        const u32 bin_id = (tile_y >> 3) * bins_x + (tile_x >> 3);
+        const u32 bin_id = (tile_y >> 2) * bins_x + (tile_x >> 2);
         const u32 bcnt = bin_counts[bin_id];
         if (bcnt == 0u) {
             return;
@@ -1066,50 +1066,9 @@ kernel void ge_rasterize_hd_tiles(global u32* fb,
                     const float e1 = p->e1_init + dx * p->a1 + dy * p->b1;
                     const float e2 = p->e2_init + dx * p->a2 + dy * p->b2;
                     const u32 tlm = (cz_tl >> 16) & 0xFFu;
-                    // On-chip 8K-class (7680x4352) 2x2 Rotated-Grid Supersampling (RGSS) for 3D geometry
-                    // at Native 4K (3840w): fast-rejects interior/exterior pixels (99% of pixels skip all 4 taps!)
-                    // and evaluates 4 sub-samples strictly on silhouette edge pixels in VGPRs!
-                    if (dst_w >= 3840u && (fl & 0x02u) != 0u && !ablend && !stencil_en && !atest) {
-                        const float m0 = 0.4f * (__builtin_fabsf(p->a0) + __builtin_fabsf(p->b0));
-                        const float m1 = 0.4f * (__builtin_fabsf(p->a1) + __builtin_fabsf(p->b1));
-                        const float m2 = 0.4f * (__builtin_fabsf(p->a2) + __builtin_fabsf(p->b2));
-                        if (e0 < -m0 || e1 < -m1 || e2 < -m2) {
-                            continue;
-                        }
-                        if (e0 >= m0 && e1 >= m1 && e2 >= m2) {
-                            ssaa_cov = 4u;
-                        } else {
-                            u32 cov = 0u;
-                            const float e0_0 = e0 - 0.125f * p->a0 - 0.375f * p->b0;
-                            const float e1_0 = e1 - 0.125f * p->a1 - 0.375f * p->b1;
-                            const float e2_0 = e2 - 0.125f * p->a2 - 0.375f * p->b2;
-                            if (((tlm & 1u) ? (e0_0 >= 0.0f) : (e0_0 > 0.0f)) &&
-                                ((tlm & 2u) ? (e1_0 >= 0.0f) : (e1_0 > 0.0f)) &&
-                                ((tlm & 4u) ? (e2_0 >= 0.0f) : (e2_0 > 0.0f))) ++cov;
-                            const float e0_1 = e0 + 0.375f * p->a0 - 0.125f * p->b0;
-                            const float e1_1 = e1 + 0.375f * p->a1 - 0.125f * p->b1;
-                            const float e2_1 = e2 + 0.375f * p->a2 - 0.125f * p->b2;
-                            if (((tlm & 1u) ? (e0_1 >= 0.0f) : (e0_1 > 0.0f)) &&
-                                ((tlm & 2u) ? (e1_1 >= 0.0f) : (e1_1 > 0.0f)) &&
-                                ((tlm & 4u) ? (e2_1 >= 0.0f) : (e2_1 > 0.0f))) ++cov;
-                            const float e0_2 = e0 + 0.125f * p->a0 + 0.375f * p->b0;
-                            const float e1_2 = e1 + 0.125f * p->a1 + 0.375f * p->b1;
-                            const float e2_2 = e2 + 0.125f * p->a2 + 0.375f * p->b2;
-                            if (((tlm & 1u) ? (e0_2 >= 0.0f) : (e0_2 > 0.0f)) &&
-                                ((tlm & 2u) ? (e1_2 >= 0.0f) : (e1_2 > 0.0f)) &&
-                                ((tlm & 4u) ? (e2_2 >= 0.0f) : (e2_2 > 0.0f))) ++cov;
-                            const float e0_3 = e0 - 0.375f * p->a0 + 0.125f * p->b0;
-                            const float e1_3 = e1 - 0.375f * p->a1 + 0.125f * p->b1;
-                            const float e2_3 = e2 - 0.375f * p->a2 + 0.125f * p->b2;
-                            if (((tlm & 1u) ? (e0_3 >= 0.0f) : (e0_3 > 0.0f)) &&
-                                ((tlm & 2u) ? (e1_3 >= 0.0f) : (e1_3 > 0.0f)) &&
-                                ((tlm & 4u) ? (e2_3 >= 0.0f) : (e2_3 > 0.0f))) ++cov;
-                            if (cov == 0u) continue;
-                            ssaa_cov = cov;
-                        }
-                    } else if (((tlm & 1u) ? (e0 < 0.0f) : (e0 <= 0.0f)) ||
-                               ((tlm & 2u) ? (e1 < 0.0f) : (e1 <= 0.0f)) ||
-                               ((tlm & 4u) ? (e2 < 0.0f) : (e2 <= 0.0f))) {
+                    if (((tlm & 1u) ? (e0 < 0.0f) : (e0 <= 0.0f)) ||
+                        ((tlm & 2u) ? (e1 < 0.0f) : (e1 <= 0.0f)) ||
+                        ((tlm & 4u) ? (e2 < 0.0f) : (e2 <= 0.0f))) {
                         continue;
                     }
                     float zf = p->z_init + dx * p->dz_dx + dy * p->dz_dy;

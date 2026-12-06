@@ -1,4 +1,5 @@
 #include "test_harness.hpp"
+#include "core/cheats/cwcheat.hpp"
 #include "core/config/game_config.hpp"
 #include "core/state/save_state.hpp"
 #include "core/loader/png_decoder.hpp"
@@ -696,7 +697,8 @@ P5_TEST(adhoc_hub_client_and_network_tab_actions) {
     p5psp::platform::PadState down = idle; down.buttons = p5psp::platform::kPadDown;
     p5psp::platform::PadState cross = idle; cross.buttons = p5psp::platform::kPadCross;
 
-    // Move to item 2 ("P5PSP Online Hub") and press Cross -> opens Online Hub panel & emits HubSetModeOnline
+    // Move to item 3 ("P5PSP Online Hub") and press Cross -> opens Online Hub panel & emits HubSetModeOnline
+    (void)shell->update_60hz(down, sfx.get()); (void)shell->update_60hz(idle, sfx.get());
     (void)shell->update_60hz(down, sfx.get()); (void)shell->update_60hz(idle, sfx.get());
     (void)shell->update_60hz(down, sfx.get()); (void)shell->update_60hz(idle, sfx.get());
     const auto open_step = shell->update_60hz(cross, sfx.get());
@@ -709,11 +711,93 @@ P5_TEST(adhoc_hub_client_and_network_tab_actions) {
     c.attach(fb.data(), 1920u, 1080u, SurfaceLayout::LinearRgba8);
     shell->render(c, *font, sfx.get(), false);
 
+    // Toggle L2/R2 to enable Cheats Allowed on hosted room, press Cross on Row 0 -> HubHostRoom(allow_cheats=true)
+    p5psp::platform::PadState r2 = idle; r2.buttons = p5psp::platform::kPadR2;
+    (void)shell->update_60hz(r2, sfx.get()); (void)shell->update_60hz(idle, sfx.get());
+    const auto host_step = shell->update_60hz(cross, sfx.get());
+    P5_EXPECT_EQ(static_cast<uint8_t>(host_step.action), static_cast<uint8_t>(ShellActionKind::HubHostRoom));
+    P5_EXPECT_TRUE(host_step.hub_allow_cheats);
+    (void)shell->update_60hz(idle, sfx.get());
+
     // Move down to Room #7 and press Cross -> emits HubJoinRoom with room_id=7
     (void)shell->update_60hz(down, sfx.get()); (void)shell->update_60hz(idle, sfx.get());
     const auto join_step = shell->update_60hz(cross, sfx.get());
     P5_EXPECT_EQ(static_cast<uint8_t>(join_step.action), static_cast<uint8_t>(ShellActionKind::HubJoinRoom));
     P5_EXPECT_EQ(join_step.hub_room_id, 7u);
+}
+
+P5_TEST(cwcheat_persistence_library_only_filter_and_delete_game_confirm) {
+    // 1. CWCheat engine parse, apply (32/16/8-bit + button conditional), toggle & save/load roundtrip.
+    p5psp::core::PspMemory mem(p5psp::core::RamModel::Psp2000_64MB);
+    P5_EXPECT_TRUE(mem.is_ready());
+    mem.write32(0x08900010u, 0u);
+    mem.write16(0x08900020u, 0u);
+    mem.write32(0x08900030u, 0u);
+
+    const char* ini =
+        "_S TEST00001\n"
+        "_G Unit Test Cheats\n"
+        "_C1 Infinite Health\n"
+        "_L 0x20100010 0x000003E7\n"
+        "_L 0x10100020 0x00001234\n"
+        "_C0 L-Trigger Boost\n"
+        "_L 0xD0000001 0x10000100\n"
+        "_L 0x20100030 0x0000CAFE\n";
+
+    p5psp::core::CwCheatEngine engine{};
+    P5_EXPECT_TRUE(engine.parse_buffer(ini, std::strlen(ini), "TEST00001", "Unit Test Cheats"));
+    P5_EXPECT_EQ(engine.cheat_count(), 2u);
+    P5_EXPECT_EQ(engine.enabled_count(), 1u);
+
+    engine.apply_frame(mem, 0u);
+    P5_EXPECT_EQ(mem.read32(0x08900010u), 0x000003E7u);
+    P5_EXPECT_EQ(mem.read16(0x08900020u), 0x1234u);
+    P5_EXPECT_EQ(mem.read32(0x08900030u), 0u);
+
+    P5_EXPECT_TRUE(engine.toggle_cheat(1u, true));
+    P5_EXPECT_EQ(engine.enabled_count(), 2u);
+    engine.apply_frame(mem, 0x00000100u);  // L trigger pressed!
+    P5_EXPECT_EQ(mem.read32(0x08900030u), 0x0000CAFEu);
+
+    p5psp::core::CwCheatEngine reloaded{};
+    P5_EXPECT_TRUE(reloaded.load_for_disc("TEST00001", "Unit Test Cheats"));
+    P5_EXPECT_EQ(reloaded.cheat_count(), 2u);
+    P5_EXPECT_EQ(reloaded.enabled_count(), 2u);
+
+    // 2. My games tab ignores L2/R2 library filter; Library tab allows L2/R2 filtering.
+    auto sfx = std::make_unique<UiSoundscape>();
+    sfx->reset();
+    auto shell = std::make_unique<UiShell>();
+    shell->init(ShellSettings{}, false);
+    ShellGameItem items[1]{};
+    std::snprintf(items[0].title, sizeof(items[0].title), "God of War: Ghost of Sparta");
+    std::snprintf(items[0].disc_id, sizeof(items[0].disc_id), "UCUS98737");
+    std::snprintf(items[0].path, sizeof(items[0].path), "/mnt/usb0/ISO/gow.iso");
+    shell->set_games(items, 1u);
+
+    p5psp::platform::PadState idle{}; idle.connected = true;
+    p5psp::platform::PadState r2 = idle; r2.buttons = p5psp::platform::kPadR2;
+    (void)shell->update_60hz(r2, sfx.get()); (void)shell->update_60hz(idle, sfx.get());
+    P5_EXPECT_EQ(static_cast<uint8_t>(shell->active_filter()), static_cast<uint8_t>(LibraryFilter::All));
+
+    shell->set_active_hub(ConsoleHub::Library);
+    (void)shell->update_60hz(r2, sfx.get()); (void)shell->update_60hz(idle, sfx.get());
+    P5_EXPECT_TRUE(shell->active_filter() != LibraryFilter::All);
+
+    // 3. Options -> Row 5 ("Delete Game") requires 2 Cross presses and emits ShellActionKind::DeleteGame.
+    p5psp::platform::PadState opt = idle; opt.buttons = p5psp::platform::kPadOptions;
+    p5psp::platform::PadState down = idle; down.buttons = p5psp::platform::kPadDown;
+    p5psp::platform::PadState cross = idle; cross.buttons = p5psp::platform::kPadCross;
+    (void)shell->update_60hz(opt, sfx.get()); (void)shell->update_60hz(idle, sfx.get());
+    for (int i = 0; i < 5; ++i) {
+        (void)shell->update_60hz(down, sfx.get()); (void)shell->update_60hz(idle, sfx.get());
+    }
+    const auto arm = shell->update_60hz(cross, sfx.get());
+    P5_EXPECT_EQ(static_cast<uint8_t>(arm.action), static_cast<uint8_t>(ShellActionKind::None));
+    (void)shell->update_60hz(idle, sfx.get());
+    const auto del = shell->update_60hz(cross, sfx.get());
+    P5_EXPECT_EQ(static_cast<uint8_t>(del.action), static_cast<uint8_t>(ShellActionKind::DeleteGame));
+    P5_EXPECT_EQ(del.game_index, 0u);
 }
 
 P5_TEST(ge_hd_stencil_and_pixel_mask_hud_bars) {

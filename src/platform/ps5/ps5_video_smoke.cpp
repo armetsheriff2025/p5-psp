@@ -8,6 +8,7 @@
 #include <cstring>
 #include <string_view>
 
+#include "core/cheats/cwcheat.hpp"
 #include "core/config/game_config.hpp"
 #include "core/state/save_state.hpp"
 #include "core/cpu/allegrex.hpp"
@@ -115,6 +116,7 @@ std::uint32_t* g_video_frames[kVideoBufCount]{};
 // Keep large emulator/blitter state in BSS instead of the PS5 main thread stack.
 p5psp::hle::PspHleKernel g_hle{};
 p5psp::core::AdhocHubClient g_adhoc_hub{};
+p5psp::core::CwCheatEngine g_cheats{};
 p5psp::core::DiscCache g_disc_cache{};
 p5psp::platform::GuestMemoryBlock g_hd_mem{};
 p5psp::gpu::PspGe::HdRenderContext* g_hd_ctx = nullptr;
@@ -1053,6 +1055,17 @@ bool run_ingame_pause_overlay(int video,
         p5psp::core::SaveStateSlotInfo sinfo{};
         g_os->control_center.set_slot_occupied(s, p5psp::core::probe_save_state_slot(disc_id, s, sinfo));
     }
+    auto sync_cc_cheats = [&]() noexcept {
+        const bool mp_locked = (g_adhoc_hub.current_room_id() != 0u && !g_adhoc_hub.current_room_allows_cheats());
+        const std::uint8_t idx = g_os->control_center.selected_cheat_index();
+        const auto* cur = g_cheats.cheat(idx);
+        g_os->control_center.set_cheat_info(g_cheats.cheat_count(),
+                                            g_cheats.enabled_count(),
+                                            cur ? cur->name : nullptr,
+                                            cur ? cur->enabled : false,
+                                            mp_locked);
+    };
+    sync_cc_cheats();
     g_os->sfx.play(p5psp::ui::UiSound::OverlayOpen);
 
     std::uint32_t test_rumble_frames = 0u;
@@ -1140,7 +1153,19 @@ bool run_ingame_pause_overlay(int video,
             std::snprintf(msg, sizeof(msg), "Exported %zu files -> %s", n, dst);
             g_os->control_center.set_status_message(msg, p5psp::ui::theme::kAccentEmerald);
             p5psp::platform::log_info(msg);
+        } else if (st.action == p5psp::ui::ControlCenterAction::ToggleCheat) {
+            if (g_cheats.toggle_cheat(st.cheat_index, true)) {
+                const auto* cur = g_cheats.cheat(st.cheat_index);
+                char msg[96];
+                std::snprintf(msg, sizeof(msg), "Cheat %s (Saved): %s",
+                              (cur && cur->enabled) ? "ON" : "OFF",
+                              cur ? cur->name : "Code");
+                g_os->control_center.set_status_message(msg,
+                    (cur && cur->enabled) ? p5psp::ui::theme::kAccentEmerald : p5psp::ui::theme::kAccentAmber);
+                p5psp::platform::log_info(msg);
+            }
         }
+        sync_cc_cheats();
 
         // Render Control Center at silky 60 fps into shadow FB -> back VideoOut buffer
         g_os->control_center.render(cc_canvas, g_os->font, game_cfg);
@@ -1522,6 +1547,7 @@ void run_live_hle_loop(int video,
     p5psp::platform::set_pad_lightbar(32u, 210u, 120u);
     apply_render_mode(g_hle.ge_mut(), render_mode);
     apply_audio_filter(g_hle, game_cfg.audio_filter);
+    (void)g_cheats.load_for_disc(disc_id, title);
     InGameDialogCtx dlg_ctx{video, frame0, frame1, &active_buf, &flip_arg, title};
     if (g_os) {
         g_hle.set_system_nickname(g_os->shell.settings().player_nickname);
@@ -1619,11 +1645,16 @@ void run_live_hle_loop(int video,
         remap_cfg.left_deadzone = 14u;
         remap_cfg.right_threshold = 48u;
         remap_cfg.reserve_touchpad_for_overlay = true;
-        g_hle.set_ctrl_input(p5psp::hle::map_pad_to_psp_ctrl(guest_pad, remap_cfg));
+        const auto mapped_ctrl = p5psp::hle::map_pad_to_psp_ctrl(guest_pad, remap_cfg);
+        g_hle.set_ctrl_input(mapped_ctrl);
 
         const std::uint64_t t0 = p5psp::platform::monotonic_time_us();
         g_adhoc_hub.poll_tick(t0);
         const bool running = g_hle.run_frame(mem, cpu, 5550000u);
+        if (g_cheats.enabled_count() > 0u &&
+            (g_adhoc_hub.current_room_id() == 0u || g_adhoc_hub.current_room_allows_cheats())) {
+            g_cheats.apply_frame(mem, mapped_ctrl.buttons);
+        }
         const std::uint64_t t1 = p5psp::platform::monotonic_time_us();
         const std::uint32_t emu_us = static_cast<std::uint32_t>(t1 - t0);
         avg_emu_us = (played_frames == 0u) ? emu_us : ((avg_emu_us * 7u + emu_us) >> 3);
@@ -2862,8 +2893,7 @@ void populate_game_list(p5psp::platform::GameEntry* games,
         "/data/psp",
     };
 
-    const std::size_t reserve_for_builtin = max_games > 1u ? 1u : 0u;
-    const std::size_t scan_cap = max_games - reserve_for_builtin;
+    const std::size_t scan_cap = max_games;
 
     std::size_t scanned = p5psp::platform::scan_psp_games(
         primary_roots, sizeof(primary_roots) / sizeof(primary_roots[0]), games, scan_cap);
@@ -2878,54 +2908,24 @@ void populate_game_list(p5psp::platform::GameEntry* games,
             fallback_roots, sizeof(fallback_roots) / sizeof(fallback_roots[0]), games, scan_cap);
     }
 
-    // Direct file probe for bundled P5BREW in case a mount hides directory entries from getdents.
-    if (scanned == 0u && scan_cap > 0u) {
-        const char* direct_candidates[] = {
-            "/app0/memstick/PSP/GAME/P5BREW/EBOOT.PBP",
-            "/data/homebrew/PPSA99201/memstick/PSP/GAME/P5BREW/EBOOT.PBP",
-        };
-        for (const char* cand : direct_candidates) {
-            auto fs = p5psp::platform::open_file_stream(cand);
-            char probe_msg[256];
-            std::snprintf(probe_msg,
-                          sizeof(probe_msg),
-                          "Direct probe %s -> handle=%lld size=%llu",
-                          cand,
-                          static_cast<long long>(fs.handle),
-                          static_cast<unsigned long long>(fs.size));
-            p5psp::platform::log_info(probe_msg);
-            if (fs.handle >= 0 && fs.size >= 40u) {
-                p5psp::platform::close_file_stream(fs);
-                auto& g = games[scanned++];
-                std::snprintf(g.title, sizeof(g.title), "P5BREW");
-                std::snprintf(g.path, sizeof(g.path), "%s", cand);
-                g.from_eboot_dir = true;
-                break;
-            }
-            p5psp::platform::close_file_stream(fs);
-        }
-    }
-
+    // Filter out built-in P5BREW Neon Pong demo so only the user's real games appear in the launcher.
+    std::size_t kept = 0u;
     for (std::size_t i = 0u; i < scanned; ++i) {
-        enrich_game_title(games[i], i);
-    }
-    out_count = scanned;
-
-    if (out_count < max_games) {
-        const std::size_t bidx = out_count++;
-        auto& builtin = games[bidx];
-        std::snprintf(builtin.title, sizeof(builtin.title), "BUILTIN: CLEAN-ROOM PRX+ELF32+VFPU DEMO");
-        std::snprintf(builtin.path, sizeof(builtin.path), "__BUILTIN__");
-        builtin.from_eboot_dir = false;
-        if (g_art_cache && bidx < LauncherArtCache::kMaxGames) {
-            g_art_cache->meta[bidx] = LauncherArtCache::GameMeta{};
-            std::snprintf(g_art_cache->meta[bidx].clean_title,
-                          sizeof(g_art_cache->meta[bidx].clean_title),
-                          "BUILTIN CLEAN-ROOM DEMO");
-            std::snprintf(g_art_cache->meta[bidx].disc_id, sizeof(g_art_cache->meta[bidx].disc_id), "BUILTIN");
-            std::snprintf(g_art_cache->meta[bidx].region_tag, sizeof(g_art_cache->meta[bidx].region_tag), "BREW");
+        const bool is_p5brew = (std::strstr(games[i].path, "/P5BREW/") != nullptr) ||
+                               (std::strstr(games[i].path, "/p5brew/") != nullptr) ||
+                               (std::strcmp(games[i].title, "P5BREW") == 0) ||
+                               (std::strstr(games[i].title, "Neon Pong") != nullptr);
+        if (is_p5brew) continue;
+        if (kept != i) {
+            games[kept] = games[i];
         }
+        enrich_game_title(games[kept], kept);
+        const bool enriched_p5brew = (std::strstr(games[kept].title, "Neon Pong") != nullptr) ||
+                                     (std::strstr(games[kept].title, "P5BREW") != nullptr);
+        if (enriched_p5brew) continue;
+        ++kept;
     }
+    out_count = kept;
 
     refresh_game_badges(out_count);
 
@@ -3129,7 +3129,7 @@ int main() {
             g_is_4k_videoout = true;
             g_rdna2_gpu.set_videoout_dimensions(kVideo4kWidth, kVideo4kHeight);
             registered_video = true;
-            p5psp::platform::log_info("VideoOut: Native 4K (3840x2160) Triple-Buffered + 2-Stage Binned RDNA2 8K-RGSS LIVE!");
+            p5psp::platform::log_info("VideoOut: Native 4K (3840x2160) Triple-Buffered + 32x32 Chained RDNA2 4X-HD LIVE!");
         }
     }
     if (!registered_video) {
@@ -3270,6 +3270,7 @@ int main() {
             hs.online_players = g_adhoc_hub.online_players();
             hs.active_room_id = g_adhoc_hub.current_room_id();
             hs.active_room_peers = static_cast<std::uint8_t>(g_adhoc_hub.peer_count());
+            hs.active_room_allow_cheats = g_adhoc_hub.current_room_allows_cheats();
             std::snprintf(hs.active_room_disc, sizeof(hs.active_room_disc), "%s", g_adhoc_hub.current_room_disc_id());
             std::snprintf(hs.active_room_title, sizeof(hs.active_room_title), "%s", g_adhoc_hub.current_room_title());
             std::snprintf(hs.hub_host, sizeof(hs.hub_host), "%s", g_adhoc_hub.hub_host());
@@ -3310,6 +3311,20 @@ int main() {
             hs.room_count = rn;
             for (std::size_t i = 0u; i < rn; ++i) {
                 hs.rooms[i] = g_adhoc_hub.rooms()[i];
+            }
+            const std::size_t sn = g_adhoc_hub.social_count() < p5psp::ui::ShellHubState::kMaxSocialEntries
+                                       ? g_adhoc_hub.social_count()
+                                       : p5psp::ui::ShellHubState::kMaxSocialEntries;
+            hs.social_count = sn;
+            for (std::size_t i = 0u; i < sn; ++i) {
+                hs.social_entries[i] = g_adhoc_hub.social_entries()[i];
+            }
+            const std::size_t cn = g_adhoc_hub.chat_count() < p5psp::ui::ShellHubState::kMaxChatMessages
+                                       ? g_adhoc_hub.chat_count()
+                                       : p5psp::ui::ShellHubState::kMaxChatMessages;
+            hs.chat_count = cn;
+            for (std::size_t i = 0u; i < cn; ++i) {
+                hs.chat_messages[i] = g_adhoc_hub.chat_messages()[i];
             }
             g_os->shell.set_hub_state(hs);
         }
@@ -3388,15 +3403,36 @@ int main() {
             g_os->shell.show_toast("ROOMS REFRESHED",
                                    g_adhoc_hub.is_connected() ? "Synced live lobbies from Hub" : "Broadcasting LAN scan",
                                    p5psp::ui::theme::kAccentPsBlue);
+        } else if (step.action == p5psp::ui::ShellActionKind::DeleteGame && step.game_index < game_count) {
+            g_os->sfx.stop_music();
+            char del_title[64]{};
+            char del_path[256]{};
+            std::snprintf(del_title, sizeof(del_title), "%s", games[step.game_index].title);
+            std::snprintf(del_path, sizeof(del_path), "%s", games[step.game_index].path);
+            if (del_path[0] != '\0' && std::strcmp(del_path, "__BUILTIN__") != 0 &&
+                p5psp::platform::delete_file(del_path)) {
+                populate_game_list(games.data(), games.size(), game_count);
+                sync_shell_library_and_saves(games.data(), game_count);
+                refresh_shell_pic1_crossfade(games.data(), game_count, g_os->shell.selected_game(), false);
+                refresh_shell_save_states(games.data(), game_count, g_os->shell.selected_game());
+                std::snprintf(action_line, sizeof(action_line), "Deleted %s", del_title);
+                p5psp::platform::log_info(action_line);
+                g_os->shell.show_toast("GAME DELETED", del_title, p5psp::ui::theme::kAccentAmber);
+                g_os->sfx.play(p5psp::ui::UiSound::Toast);
+            } else {
+                g_os->shell.show_toast("DELETE FAILED", "Read-only storage or file locked", p5psp::ui::theme::kAccentRose);
+                g_os->sfx.play(p5psp::ui::UiSound::Error);
+            }
         } else if (step.action == p5psp::ui::ShellActionKind::HubHostRoom) {
             const std::size_t gi = step.game_index < game_count ? step.game_index : 0u;
             const char* did = (g_art_cache && gi < game_count && gi < LauncherArtCache::kMaxGames &&
                                g_art_cache->meta[gi].disc_id[0] != '\0')
                                   ? g_art_cache->meta[gi].disc_id
-                                  : "P5BREW";
+                                  : "PSP";
             const char* ttl = (gi < game_count && games[gi].title[0] != '\0') ? games[gi].title : did;
-            g_adhoc_hub.host_or_join_room(did, ttl, 0u, 4u);
-            g_os->shell.show_toast("HOSTING AD-HOC ROOM", ttl, p5psp::ui::theme::kAccentEmerald);
+            g_adhoc_hub.host_or_join_room(did, ttl, 0u, 4u, step.hub_allow_cheats);
+            g_os->shell.show_toast(step.hub_allow_cheats ? "HOSTING ROOM (CHEATS ON)" : "HOSTING FAIR PLAY ROOM",
+                                   ttl, p5psp::ui::theme::kAccentEmerald);
             g_os->sfx.play(p5psp::ui::UiSound::Toast);
         } else if (step.action == p5psp::ui::ShellActionKind::HubJoinRoom) {
             const char* did = "P5BREW";
@@ -3438,6 +3474,26 @@ int main() {
             }
         } else if (step.action == p5psp::ui::ShellActionKind::HubAuthLogout) {
             g_adhoc_hub.auth_logout();
+        } else if (step.action == p5psp::ui::ShellActionKind::HubSocialSync) {
+            g_adhoc_hub.request_social_sync();
+        } else if (step.action == p5psp::ui::ShellActionKind::HubSendChat) {
+            const std::uint8_t ch_type = (g_adhoc_hub.current_room_id() != 0u) ? 1u : 0u;
+            if (g_adhoc_hub.send_chat(ch_type, "", step.chat_text)) {
+                g_os->shell.show_toast("CHAT SENT", step.chat_text, p5psp::ui::theme::kAccentPsBlue);
+            } else {
+                g_os->shell.show_toast("CHAT FAILED", "Connect to P5PSP Online Hub first", p5psp::ui::theme::kAccentRose);
+            }
+        } else if (step.action == p5psp::ui::ShellActionKind::HubFriendAction) {
+            if (g_adhoc_hub.send_friend_action(step.friend_action, step.social_target)) {
+                const char* flbl = (step.friend_action == 0u) ? "FRIEND REQUEST SENT"
+                                 : (step.friend_action == 1u) ? "FRIEND ACCEPTED"
+                                 : (step.friend_action == 2u) ? "REQUEST DECLINED"
+                                                              : "FRIEND REMOVED";
+                g_os->shell.show_toast(flbl, step.social_target, p5psp::ui::theme::kAccentEmerald);
+                g_adhoc_hub.request_social_sync();
+            } else {
+                g_os->shell.show_toast("SOCIAL ACTION FAILED", "Sign in & connect to Hub first", p5psp::ui::theme::kAccentRose);
+            }
         } else if (step.action == p5psp::ui::ShellActionKind::DeleteSaveState && step.game_index < game_count) {
             const char* key = (g_art_cache && step.game_index < LauncherArtCache::kMaxGames &&
                                g_art_cache->meta[step.game_index].disc_id[0] != '\0')
@@ -3533,7 +3589,7 @@ int main() {
         last_blit_us = static_cast<std::uint32_t>(t_ui2 - t_ui1);
         last_gpu_bg_ok = gpu_bg_ok;
         last_blur_ok = blur_ok;
-        if (ui_frame_counter == 60u || (ui_frame_counter % 300u) == 0u) {
+        if (ui_frame_counter == 60u) {
             char ui_perf[160];
             std::snprintf(ui_perf,
                           sizeof(ui_perf),

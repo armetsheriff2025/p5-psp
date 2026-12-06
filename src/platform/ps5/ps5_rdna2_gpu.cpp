@@ -960,17 +960,18 @@ bool Ps5Rdna2Gpu::rasterize_ge_hd_batch(uint32_t* dst_fb,
     const uint32_t tiles_w = tile_x1 - tile_x0 + 1u;
     const uint32_t tiles_h = tile_y1 - tile_y0 + 1u;
 
-    const uint32_t bins_x = (dst_w + 63u) >> 6;
-    const uint32_t bins_y = (dst_h + 63u) >> 6;
-    const bool use_bins = (prim_count > 32u) && (bins_x * bins_y <= kMaxCoarseBins);
+    const uint32_t bins_x = (dst_w + 31u) >> 5;
+    const uint32_t bins_y = (dst_h + 31u) >> 5;
+    const bool use_bins = (prim_count > 24u) && (bins_x * bins_y <= kMaxCoarseBins);
 
-    uint64_t bin_us = 0u;
+    GeBinKernarg bka{};
+    uint32_t bin_grid_x = 0u;
+    uint32_t bin_grid_y = 0u;
     if (use_bins) {
-        const uint32_t bin_x0 = static_cast<uint32_t>(bmin_x) >> 6;
-        const uint32_t bin_x1 = static_cast<uint32_t>(bmax_x) >> 6;
-        const uint32_t bin_y0 = static_cast<uint32_t>(bmin_y) >> 6;
-        const uint32_t bin_y1 = static_cast<uint32_t>(bmax_y) >> 6;
-        GeBinKernarg bka{};
+        const uint32_t bin_x0 = static_cast<uint32_t>(bmin_x) >> 5;
+        const uint32_t bin_x1 = static_cast<uint32_t>(bmax_x) >> 5;
+        const uint32_t bin_y0 = static_cast<uint32_t>(bmin_y) >> 5;
+        const uint32_t bin_y1 = static_cast<uint32_t>(bmax_y) >> 5;
         bka.prims = reinterpret_cast<uint64_t>(prims);
         bka.bin_counts = reinterpret_cast<uint64_t>(arena->ge_bin_counts);
         bka.bin_prims = reinterpret_cast<uint64_t>(arena->ge_bin_prims);
@@ -978,18 +979,8 @@ bool Ps5Rdna2Gpu::rasterize_ge_hd_batch(uint32_t* dst_fb,
         bka.bins_x = bins_x;
         bka.bin_x_off = bin_x0;
         bka.bin_y_off = bin_y0;
-        if (!submit_compute_2d_sync(arena,
-                                    slot_idx_,
-                                    fence_seq_,
-                                    kKernelGeBinCoarse,
-                                    bin_x1 - bin_x0 + 1u,
-                                    bin_y1 - bin_y0 + 1u,
-                                    &bka,
-                                    sizeof(bka),
-                                    bin_us)) {
-            return false;
-        }
-        ++total_dispatches_;
+        bin_grid_x = bin_x1 - bin_x0 + 1u;
+        bin_grid_y = bin_y1 - bin_y0 + 1u;
     }
 
     GeRasterKernarg ka{};
@@ -1008,18 +999,117 @@ bool Ps5Rdna2Gpu::rasterize_ge_hd_batch(uint32_t* dst_fb,
     ka.bins_x = bins_x;
     ka.use_bins = use_bins ? 1u : 0u;
 
-    uint64_t rast_us = 0u;
-    const bool ok = submit_compute_2d_sync(arena,
-                                           slot_idx_,
-                                           fence_seq_,
-                                           kKernelGeRasterizeHd,
-                                           tiles_w,
-                                           tiles_h,
-                                           &ka,
-                                           sizeof(ka),
-                                           rast_us);
+    uint64_t elapsed_us = 0u;
+    bool ok = false;
+    if (use_bins) {
+        // Single-DCB chained dispatch: Stage 1 (32x32 binner) -> CS_PARTIAL_FLUSH -> Stage 2 (8x8 rasterizer) -> EOP!
+        // Eliminates the mid-batch CPU spin-wait and second kernel DCB submission.
+        const uint32_t s_bin = slot_idx_ & 1u;
+        const uint32_t s_rast = s_bin ^ 1u;
+        const uint64_t target_fence = ++fence_seq_;
+
+        std::memcpy(arena->kernarg[s_bin], &bka, sizeof(bka));
+        flush_range(arena->kernarg[s_bin], sizeof(bka));
+        std::memcpy(arena->kernarg[s_rast], &ka, sizeof(ka));
+        flush_range(arena->kernarg[s_rast], sizeof(ka));
+
+        arena->fence[s_bin][0] = 0u;
+        flush_range(&arena->fence[s_bin][0], 64u);
+
+        const auto emit_stage = [&](uint32_t* c, KernelSlot kslot, uint64_t ka_addr, uint32_t gx, uint32_t gy) -> uint32_t* {
+            const auto& km = kernel_meta(kslot);
+            const uint64_t shader_addr = reinterpret_cast<uint64_t>(arena->shaders[kslot]);
+            const uint32_t start_xyz[3] = {0u, 0u, 0u};
+            c = emit_sh_compute(c, kShComputeStartX, start_xyz, 3u);
+            const uint32_t num_threads[3] = {km.group_x, km.group_y, km.group_z};
+            c = emit_sh_compute(c, kShComputeNumThreadX, num_threads, 3u);
+            const uint32_t pgm_regs[2] = {
+                static_cast<uint32_t>(shader_addr >> 8),
+                static_cast<uint32_t>(shader_addr >> 40),
+            };
+            c = emit_sh_compute(c, kShComputePgmLo, pgm_regs, 2u);
+            const uint32_t rsrc12[2] = {km.pgm_rsrc1, km.pgm_rsrc2};
+            c = emit_sh_compute(c, kShComputePgmRsrc1, rsrc12, 2u);
+            const uint32_t res_and_se[6] = {0u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0u, 0xFFFFFFFFu, 0xFFFFFFFFu};
+            c = emit_sh_compute(c, kShComputeResourceLimits, res_and_se, 6u);
+            const uint32_t rsrc3 = km.pgm_rsrc3;
+            c = emit_sh_compute(c, kShComputePgmRsrc3, &rsrc3, 1u);
+            const uint32_t user_data[6] = {
+                0u, 0u, 0u, 0u,
+                static_cast<uint32_t>(ka_addr & 0xFFFFFFFFULL),
+                static_cast<uint32_t>(ka_addr >> 32),
+            };
+            c = emit_sh_compute(c, kShComputeUserData0, user_data, 6u);
+            *c++ = pm4_type3(kPm4DispatchDirect, 5u, 1u);
+            *c++ = gx;
+            *c++ = gy;
+            *c++ = 1u;
+            *c++ = kDispatchInitiatorWave32;
+            *c++ = pm4_type3(kPm4EventWrite, 2u, 0u);
+            *c++ = 0x07u | (4u << 8);  // CS_PARTIAL_FLUSH
+            return c;
+        };
+
+        uint32_t* c = arena->dcb[s_bin];
+        c = emit_stage(c, kKernelGeBinCoarse, reinterpret_cast<uint64_t>(arena->kernarg[s_bin]), bin_grid_x, bin_grid_y);
+        // Invalidate GFX10 L0/L1 vector caches (GLV_INV | GL1_INV) while keeping bin tables HOT in GL2!
+        *c++ = pm4_type3(0x58u, 8u, 0u);  // ACQUIRE_MEM
+        *c++ = 0u;
+        *c++ = 0xFFFFFFFFu;
+        *c++ = 0x00FFFFFFu;
+        *c++ = 0u;
+        *c++ = 0u;
+        *c++ = 0x0000000Au;
+        *c++ = 0x00000600u;  // GLV_INV | GL1_INV
+        c = emit_stage(c, kKernelGeRasterizeHd, reinterpret_cast<uint64_t>(arena->kernarg[s_rast]), tiles_w, tiles_h);
+        const uint64_t fence_addr = reinterpret_cast<uint64_t>(const_cast<uint64_t*>(&arena->fence[s_bin][0]));
+        c = emit_release_mem_eop64(c, fence_addr, target_fence);
+        c = pad_8dw(arena->dcb[s_bin], c);
+
+        const uint32_t dwords = static_cast<uint32_t>(c - arena->dcb[s_bin]);
+        flush_range(arena->dcb[s_bin], static_cast<size_t>(dwords) * 4u);
+
+        const uint64_t t0 = monotonic_time_us();
+        Rdna2DcbSubmitDesc desc{};
+        desc.command_address = reinterpret_cast<uint64_t>(arena->dcb[s_bin]);
+        desc.dword_count = dwords;
+        desc.flags = 0u;
+        if (sceAgcDriverSubmitDcb(&desc) == 0) {
+            (void)sceAgcSuspendPoint();
+            for (uint32_t spin = 0u; spin < 32000u; ++spin) {
+                invalidate_line(&arena->fence[s_bin][0]);
+                if (arena->fence[s_bin][0] == target_fence) {
+                    elapsed_us = monotonic_time_us() - t0;
+                    ok = true;
+                    break;
+                }
+                __asm__ volatile("pause" ::: "memory");
+            }
+            if (!ok) {
+                for (uint32_t wait = 0u; wait < 200u; ++wait) {
+                    invalidate_line(&arena->fence[s_bin][0]);
+                    if (arena->fence[s_bin][0] == target_fence) {
+                        elapsed_us = monotonic_time_us() - t0;
+                        ok = true;
+                        break;
+                    }
+                    (void)sceKernelUsleep(100u);
+                }
+            }
+        }
+    } else {
+        ok = submit_compute_2d_sync(arena,
+                                    slot_idx_,
+                                    fence_seq_,
+                                    kKernelGeRasterizeHd,
+                                    tiles_w,
+                                    tiles_h,
+                                    &ka,
+                                    sizeof(ka),
+                                    elapsed_us);
+    }
     if (ok) {
-        last_ge_us_ = bin_us + rast_us;
+        last_ge_us_ = elapsed_us;
         last_dispatch_us_ = last_ge_us_;
         ++total_dispatches_;
         ++ge_dispatches_;

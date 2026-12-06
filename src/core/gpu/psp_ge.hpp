@@ -13,12 +13,11 @@ class PspGe {
 public:
     static constexpr uint32_t kScreenWidth = 480u;
     static constexpr uint32_t kScreenHeight = 272u;
-    /// Maximum HD scale (backing-store geometry). The active scale is runtime-selectable
-    /// (8x = 3840x2176 Native 4K + 8K-class RGSS on RDNA2, 4x = 1920x1088, 2x = 960x544, 1.5x = 720x408, 1x = 480x272)
-    /// via set_hd_scale(); HD buffers always use a fixed row stride of kHdWidth pixels regardless of the active scale.
-    static constexpr uint32_t kHdScale = 8u;
-    static constexpr uint32_t kHdWidth = kScreenWidth * kHdScale;    // 3840 (row stride)
-    static constexpr uint32_t kHdHeight = kScreenHeight * kHdScale;  // 2176 (max rows)
+    /// Maximum HD scale (backing-store geometry). 4x = 1920x1088 tight-stride HD backing store
+    /// presented natively to 4K (3840x2160) or 1080p PS5 VideoOut via RDNA2 compute.
+    static constexpr uint32_t kHdScale = 4u;
+    static constexpr uint32_t kHdWidth = kScreenWidth * kHdScale;    // 1920 (tight 4x row stride)
+    static constexpr uint32_t kHdHeight = kScreenHeight * kHdScale;  // 1088 (max rows)
     static constexpr uint32_t kHdStrips = 16u;                       // parallel strip count
 
     /// Compact queued primitive for parallel 16-strip 2x HD (960x544 RGBA8888) rasterization.

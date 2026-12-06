@@ -21,6 +21,11 @@ constexpr uint8_t kOpAuthLogin = 0x31u;
 constexpr uint8_t kOpAuthToken = 0x32u;
 constexpr uint8_t kOpAuthLogout = 0x33u;
 constexpr uint8_t kOpAuthResult = 0x34u;
+constexpr uint8_t kOpChatSend = 0x35u;
+constexpr uint8_t kOpChatMsg = 0x36u;
+constexpr uint8_t kOpSocialSync = 0x37u;
+constexpr uint8_t kOpSocialState = 0x38u;
+constexpr uint8_t kOpFriendAction = 0x39u;
 constexpr size_t kHeaderSize = 16u;
 
 void copy_cstr(char* dst, size_t cap, const char* src) noexcept {
@@ -422,12 +427,14 @@ void AdhocHubClient::request_room_list(const char* disc_id_filter) noexcept {
 void AdhocHubClient::host_or_join_room(const char* disc_id,
                                        const char* game_title,
                                        uint32_t room_id,
-                                       uint8_t max_players) noexcept {
+                                       uint8_t max_players,
+                                       bool allow_cheats) noexcept {
     const char* did = (disc_id && disc_id[0] != '\0') ? disc_id : "P5BREW";
     const char* gtitle = (game_title && game_title[0] != '\0') ? game_title : did;
     copy_cstr(current_room_disc_, sizeof(current_room_disc_), did);
     copy_cstr(current_room_title_, sizeof(current_room_title_), gtitle);
     current_max_players_ = (max_players >= 2u && max_players <= 8u) ? max_players : 4u;
+    current_room_allows_cheats_ = allow_cheats;
 
     if (mode_ == HubMode::LocalLan) {
         lan_hosting_ = true;
@@ -441,8 +448,30 @@ void AdhocHubClient::host_or_join_room(const char* disc_id,
     write_padded_str(payload + 0u, 16u, did);
     write_padded_str(payload + 16u, 48u, gtitle);
     write_u32_le(payload + 64u, room_id);
-    payload[68] = current_max_players_;
+    payload[68] = static_cast<uint8_t>((current_max_players_ & 0x7Fu) | (allow_cheats ? 0x80u : 0x00u));
     (void)queue_tcp_packet(kOpJoinOrHost, payload, sizeof(payload));
+}
+
+void AdhocHubClient::request_social_sync() noexcept {
+    if (conn_state_ != HubConnState::Connected) return;
+    (void)queue_tcp_packet(kOpSocialSync, nullptr, 0u);
+}
+
+bool AdhocHubClient::send_chat(uint8_t channel_type, const char* target, const char* text) noexcept {
+    if (conn_state_ != HubConnState::Connected || !text || text[0] == '\0') return false;
+    uint8_t payload[145]{};
+    payload[0] = channel_type;
+    write_padded_str(payload + 1u, 24u, target ? target : "");
+    write_padded_str(payload + 25u, 120u, text);
+    return queue_tcp_packet(kOpChatSend, payload, sizeof(payload));
+}
+
+bool AdhocHubClient::send_friend_action(uint8_t action, const char* username) noexcept {
+    if (conn_state_ != HubConnState::Connected || !username || username[0] == '\0') return false;
+    uint8_t payload[25]{};
+    payload[0] = action;
+    write_padded_str(payload + 1u, 24u, username);
+    return queue_tcp_packet(kOpFriendAction, payload, sizeof(payload));
 }
 
 void AdhocHubClient::leave_room() noexcept {
@@ -629,11 +658,43 @@ void AdhocHubClient::handle_hub_packet(uint8_t opcode,
             r.players = payload[off + 92u];
             r.max_players = payload[off + 93u];
             r.mode = payload[off + 94u];
+            r.allow_cheats = (payload[off + 95u] & 1u) != 0u;
             r.last_seen_us = now_us;
             off += 96u;
         }
         room_count_ = out_n;
         active_hub_rooms_ = static_cast<uint32_t>(out_n);
+        return;
+    }
+
+    if (opcode == kOpSocialState && payload_len >= 2u) {
+        size_t out_n = 0u;
+        size_t off = 2u;
+        while (out_n < kMaxSocialEntries && off + 57u <= payload_len) {
+            HubSocialEntry& e = social_entries_[out_n++];
+            e = HubSocialEntry{};
+            read_padded_str(e.username, sizeof(e.username), payload + off, 24u);
+            e.status = payload[off + 24u];
+            read_padded_str(e.playing, sizeof(e.playing), payload + off + 25u, 32u);
+            off += 57u;
+        }
+        social_count_ = out_n;
+        return;
+    }
+
+    if (opcode == kOpChatMsg && payload_len >= 145u) {
+        HubChatMessage m{};
+        m.channel_type = payload[0];
+        read_padded_str(m.sender, sizeof(m.sender), payload + 1u, 24u);
+        read_padded_str(m.text, sizeof(m.text), payload + 25u, 120u);
+        if (chat_count_ < kMaxChatMessages) {
+            chat_messages_[chat_count_++] = m;
+        } else {
+            for (size_t i = 1u; i < kMaxChatMessages; ++i) {
+                chat_messages_[i - 1u] = chat_messages_[i];
+            }
+            chat_messages_[kMaxChatMessages - 1u] = m;
+        }
         return;
     }
 

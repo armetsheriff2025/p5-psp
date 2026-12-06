@@ -213,17 +213,51 @@ test('P5PSP User Accounts: register, login, binary P5NH auth, web 1-click consol
     assert.equal(auth2.hdr.opcode, Opcode.AUTH_RESULT);
     assert.equal(auth2.payload.readUInt8(0), 1);
 
-    // 6. Add friend & verify presence!
-    const frRes = await fetch(`http://127.0.0.1:${httpPort}/api/auth/friends`, {
+    // 6. Real 2-way Friend Request -> Accept -> Mutual Profile Inspection -> Chat!
+    const frReq = await fetch(`http://127.0.0.1:${httpPort}/api/auth/friends/request`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', authorization: `Bearer ${webToken}` },
       body: JSON.stringify({ username: 'KratosPS5' }),
     });
-    assert.equal(frRes.status, 200);
-    const frJson = await frRes.json();
-    assert.equal(frJson.action, 'added');
-    assert.equal(frJson.friendProfiles[0].online, true);
-    assert.equal(frJson.friendProfiles[0].playingGame, 'God of War');
+    assert.equal(frReq.status, 200);
+    assert.equal((await frReq.json()).action, 'requested');
+
+    // Kratos logs in on web and accepts Armet's friend request
+    const kLogin = await fetch(`http://127.0.0.1:${httpPort}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ username: 'KratosPS5', password: 'sparta99' }),
+    });
+    const kToken = (await kLogin.json()).token;
+    const accRes = await fetch(`http://127.0.0.1:${httpPort}/api/auth/friends/accept`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${kToken}` },
+      body: JSON.stringify({ username: 'ArmetPS5' }),
+    });
+    assert.equal(accRes.status, 200);
+    assert.equal((await accRes.json()).action, 'accepted');
+
+    // View Kratos's full profile as Armet -> verify relation=friends & live game
+    const profRes = await fetch(`http://127.0.0.1:${httpPort}/api/accounts/profile/KratosPS5`, {
+      headers: { authorization: `Bearer ${webToken}` },
+    });
+    assert.equal(profRes.status, 200);
+    const profJson = await profRes.json();
+    assert.equal(profJson.account.relation, 'friends');
+    assert.equal(profJson.account.online, true);
+    assert.equal(profJson.account.playingGame, 'God of War');
+
+    // Send Global Social Chat -> verify persisted & broadcast
+    const chatRes = await fetch(`http://127.0.0.1:${httpPort}/api/chat`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${webToken}` },
+      body: JSON.stringify({ channel: 'global', text: 'Who wants to play Mortal Kombat?' }),
+    });
+    assert.equal(chatRes.status, 201);
+    const histRes = await fetch(`http://127.0.0.1:${httpPort}/api/chat?channel=global`);
+    const histJson = await histRes.json();
+    assert.equal(histJson.messages.length, 1);
+    assert.equal(histJson.messages[0].sender, 'ArmetPS5');
 
     sock.destroy();
     sock2.destroy();
