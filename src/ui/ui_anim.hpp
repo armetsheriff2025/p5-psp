@@ -29,22 +29,26 @@ namespace p5psp::ui {
     return r | (g << 8) | (bl << 16) | (al << 24);
 }
 
-/// P5PSP Console OS (PS5 + PSP XMB Fusion) canonical color tokens.
+/// P5PSP Custom Console OS — Obsidian & Liquid Amber/Cyan canonical color tokens.
 namespace theme {
-inline constexpr uint32_t kBgAbyss       = rgba(7, 11, 22, 255);
-inline constexpr uint32_t kBgDeep        = rgba(14, 24, 50, 255);
-inline constexpr uint32_t kGlassSurface  = rgba(15, 23, 42, 200);   // 78%
-inline constexpr uint32_t kGlassElevated = rgba(22, 34, 60, 226);   // 88%
-inline constexpr uint32_t kGlassFocus    = rgba(32, 54, 96, 236);
-inline constexpr uint32_t kGlassBorder   = rgba(255, 255, 255, 36); // 14%
-inline constexpr uint32_t kAccentPsBlue  = rgba(58, 168, 255, 255);
-inline constexpr uint32_t kAccentEmerald = rgba(60, 224, 140, 255);
-inline constexpr uint32_t kAccentViolet  = rgba(158, 107, 255, 255);
-inline constexpr uint32_t kAccentAmber   = rgba(255, 200, 87, 255);
-inline constexpr uint32_t kAccentRose    = rgba(245, 86, 108, 255);
-inline constexpr uint32_t kTextPrimary   = rgba(244, 248, 255, 255);
-inline constexpr uint32_t kTextSecondary = rgba(159, 180, 212, 255);
-inline constexpr uint32_t kTextMuted     = rgba(100, 122, 158, 255);
+inline constexpr uint32_t kBgAbyss       = rgba(7, 8, 13, 255);      // Pure matte obsidian
+inline constexpr uint32_t kBgDeep        = rgba(14, 16, 24, 255);    // Brushed slate-obsidian
+inline constexpr uint32_t kObsidianDock  = rgba(11, 13, 20, 224);    // Floating bottom dock tray (88%)
+inline constexpr uint32_t kGlassSurface  = rgba(15, 17, 26, 214);    // Smoked obsidian glass (84%)
+inline constexpr uint32_t kGlassElevated = rgba(24, 27, 39, 234);    // Elevated titanium glass (92%)
+inline constexpr uint32_t kGlassFocus    = rgba(42, 34, 22, 238);    // Warm amber-lit obsidian focus
+inline constexpr uint32_t kGlassBorder   = rgba(255, 255, 255, 32);  // Subtle specular hairline
+inline constexpr uint32_t kSpecularTop   = rgba(255, 248, 230, 52);  // Warm top-edge highlight
+inline constexpr uint32_t kAccentAmber   = rgba(255, 184, 56, 255);  // Molten liquid amber (primary)
+inline constexpr uint32_t kAccentGold    = rgba(255, 212, 112, 255); // Bright liquid gold crest
+inline constexpr uint32_t kAccentCyan    = rgba(56, 217, 245, 255);  // Electric RDNA2 cyan (secondary)
+inline constexpr uint32_t kAccentPsBlue  = rgba(56, 217, 245, 255);  // Alias -> Electric RDNA2 cyan
+inline constexpr uint32_t kAccentEmerald = rgba(68, 224, 152, 255);  // Verified / Save OK emerald
+inline constexpr uint32_t kAccentViolet  = rgba(168, 122, 255, 255); // Audio / Multiplayer violet
+inline constexpr uint32_t kAccentRose    = rgba(245, 86, 108, 255);  // Error / warning rose
+inline constexpr uint32_t kTextPrimary   = rgba(247, 248, 252, 255); // Alabaster white
+inline constexpr uint32_t kTextSecondary = rgba(176, 184, 200, 255); // Warm silver-grey
+inline constexpr uint32_t kTextMuted     = rgba(112, 120, 138, 255); // Muted graphite
 }  // namespace theme
 
 [[nodiscard]] inline float clamp_01(float v) noexcept {

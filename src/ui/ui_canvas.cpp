@@ -133,23 +133,24 @@ void xmb_backdrop_strip_worker(uint32_t strip, void* ctx_ptr) noexcept {
         const uint32_t yx = tiled ? ps5_y_xor(y) : 0u;
         uint32_t* linear_row = tiled ? nullptr : (reinterpret_cast<uint32_t*>(job->dst_bytes) + static_cast<size_t>(y) * w);
 
-        // Midnight PlayStation fallback gradient (top #080E1E -> mid #101D3D -> bottom #070B16).
-        const uint32_t grad_r = 7u + ((y < h / 2u ? y : (h - y)) * 18u) / h;
-        const uint32_t grad_g = 11u + ((y < h / 2u ? y : (h - y)) * 32u) / h;
-        const uint32_t grad_b = 22u + ((y < h / 2u ? y : (h - y)) * 74u) / h;
+        // Obsidian & Liquid Amber/Cyan fallback gradient (deep matte obsidian -> warm dark slate horizon).
+        const uint32_t ym = (y < h / 2u) ? y : (h - y);
+        const uint32_t grad_r = 7u + (ym * 13u) / h;
+        const uint32_t grad_g = 8u + (ym * 14u) / h;
+        const uint32_t grad_b = 13u + (ym * 24u) / h;
         const uint32_t base_grad = rgba(static_cast<uint8_t>(grad_r),
                                         static_cast<uint8_t>(grad_g),
                                         static_cast<uint8_t>(grad_b));
 
-        // Vertical cinematic vignette: keeps top bright for artwork, deepens smoothly toward bottom action bar.
+        // Cinematic Bottom-Dock vignette: keeps upper 55% PIC1 artwork vivid, fades lower stage into obsidian.
         const uint32_t y_norm = (y * 256u) / h_den;
-        uint32_t vig = 212u;
-        if (y_norm < 32u) {
-            vig = 148u + (y_norm * 2u);
-        } else if (y_norm > 110u) {
-            const uint32_t t = y_norm - 110u;  // 0..146
-            const uint32_t drop = (t * 164u) / 146u;
-            vig = (212u > drop) ? (212u - drop) : 48u;
+        uint32_t vig = 232u;
+        if (y_norm < 26u) {
+            vig = 160u + (y_norm * 72u) / 26u;
+        } else if (y_norm > 134u) {
+            const uint32_t t = y_norm - 134u;  // 0..122
+            const uint32_t drop = (t * 198u) / 122u;
+            vig = (232u > drop) ? (232u - drop) : 34u;
         }
 
         const uint32_t curr_fy = has_curr ? ((y * ((job->curr_h - 1u) << 8)) / h_den) : 0u;
@@ -175,33 +176,33 @@ void xmb_backdrop_strip_worker(uint32_t strip, void* ctx_ptr) noexcept {
                 }
                 // Apply cinematic vignette + slight left-edge darkening for Hero Title legibility.
                 uint32_t lv = vig;
-                if (x < 640u && y > 460u) {
-                    const uint32_t lfade = ((640u - x) * 35u) >> 9;
-                    lv = (lv > lfade + 38u) ? (lv - lfade) : 38u;
+                if (x < 720u && y > 500u) {
+                    const uint32_t lfade = ((720u - x) * 28u) >> 9;
+                    lv = (lv > lfade + 30u) ? (lv - lfade) : 30u;
                 }
                 const uint32_t ilv = 256u - lv;
                 const uint32_t r = (((col & 0xFFu) * lv) + (8u * ilv)) >> 8;
-                const uint32_t g = ((((col >> 8) & 0xFFu) * lv) + (13u * ilv)) >> 8;
-                const uint32_t b = ((((col >> 16) & 0xFFu) * lv) + (26u * ilv)) >> 8;
+                const uint32_t g = ((((col >> 8) & 0xFFu) * lv) + (9u * ilv)) >> 8;
+                const uint32_t b = ((((col >> 16) & 0xFFu) * lv) + (15u * ilv)) >> 8;
                 col = 0xFF000000u | (b << 16) | (g << 8) | r;
             }
 
-            // PSP XMB flowing silk waves overlay (2 counter-phase translucent ribbons with bright crest).
+            // Dual-tone Liquid Amber & Electric Cyan RDNA2 aurora ribbons.
             if (job->show_waves && x < UiCanvas::kDefaultWidth) {
                 const float d1 = fy - job->wave1_y[x];
                 const float h1 = job->wave1_h[x];
                 if (d1 >= -4.0f && d1 <= h1) {
                     if (d1 < 0.0f) {
-                        const uint32_t edge_a = static_cast<uint32_t>((4.0f + d1) * 18.0f);
-                        col = add_glow(col, rgba(130, 210, 255), edge_a);
+                        const uint32_t edge_a = static_cast<uint32_t>((4.0f + d1) * 16.0f);
+                        col = add_glow(col, rgba(255, 206, 112), edge_a);
                     } else {
                         const float u = 1.0f - (d1 * job->wave1_inv_h[x]);
                         const float falloff = u * u;
-                        uint32_t a = static_cast<uint32_t>(falloff * 68.0f);
+                        uint32_t a = static_cast<uint32_t>(falloff * 56.0f);
                         if (d1 < 3.5f) {
-                            a += static_cast<uint32_t>((3.5f - d1) * 20.0f);
+                            a += static_cast<uint32_t>((3.5f - d1) * 18.0f);
                         }
-                        col = add_glow(col, rgba(58, 158, 255), a);
+                        col = add_glow(col, rgba(245, 152, 42), a);
                     }
                 }
                 const float d2 = fy - job->wave2_y[x];
@@ -209,15 +210,15 @@ void xmb_backdrop_strip_worker(uint32_t strip, void* ctx_ptr) noexcept {
                 if (d2 >= -4.0f && d2 <= h2) {
                     if (d2 < 0.0f) {
                         const uint32_t edge_a = static_cast<uint32_t>((4.0f + d2) * 14.0f);
-                        col = add_glow(col, rgba(180, 145, 255), edge_a);
+                        col = add_glow(col, rgba(128, 236, 255), edge_a);
                     } else {
                         const float u = 1.0f - (d2 * job->wave2_inv_h[x]);
                         const float falloff = u * u;
-                        uint32_t a = static_cast<uint32_t>(falloff * 50.0f);
+                        uint32_t a = static_cast<uint32_t>(falloff * 44.0f);
                         if (d2 < 3.0f) {
-                            a += static_cast<uint32_t>((3.0f - d2) * 16.0f);
+                            a += static_cast<uint32_t>((3.0f - d2) * 15.0f);
                         }
-                        col = add_glow(col, rgba(128, 92, 255), a);
+                        col = add_glow(col, rgba(42, 198, 236), a);
                     }
                 }
             }

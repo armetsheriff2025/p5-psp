@@ -158,10 +158,10 @@ void UiShell::sync_selected_game_config() noexcept {
 
 void UiShell::apply_hub_lightbar() const noexcept {
     switch (hub_) {
-        case ConsoleHub::Games:       platform::set_pad_lightbar(30u, 110u, 255u); break;
-        case ConsoleHub::Saves:       platform::set_pad_lightbar(32u, 200u, 145u); break;
-        case ConsoleHub::Multiplayer: platform::set_pad_lightbar(148u, 86u, 255u); break;
-        case ConsoleHub::System:      platform::set_pad_lightbar(65u, 165u, 220u); break;
+        case ConsoleHub::Games:       platform::set_pad_lightbar(255u, 150u, 28u); break;
+        case ConsoleHub::Saves:       platform::set_pad_lightbar(40u, 210u, 140u); break;
+        case ConsoleHub::Multiplayer: platform::set_pad_lightbar(160u, 100u, 255u); break;
+        case ConsoleHub::System:      platform::set_pad_lightbar(36u, 205u, 245u); break;
         default: break;
     }
 }
@@ -319,7 +319,7 @@ ShellStepResult UiShell::update_60hz(const platform::PadState& pad, UiSoundscape
                 }
                 sync_selected_game_config();
                 res.need_pic1_refresh = true;
-            } else if (p_down && game_count_ > 0u) {
+            } else if ((p_up || p_down) && game_count_ > 0u) {
                 games_row_ = 1u;
                 hero_btn_ = 0u;
                 if (sfx) sfx->play(UiSound::Move);
@@ -347,7 +347,7 @@ ShellStepResult UiShell::update_60hz(const platform::PadState& pad, UiSoundscape
             }
         } else {
             // Row 1: Hero Action Bar [0=PLAY, 1=SETTINGS, 2=FAVORITE, 3=RESCAN]
-            if (p_up || p_circ) {
+            if (p_down || p_up || p_circ) {
                 games_row_ = 0u;
                 if (sfx) sfx->play(p_circ ? UiSound::Back : UiSound::Move);
             } else if (p_left) {
@@ -486,57 +486,189 @@ ShellStepResult UiShell::update_60hz(const platform::PadState& pad, UiSoundscape
 }
 
 void UiShell::draw_top_bar(UiCanvas& canvas, const UiFontAtlas& font) const noexcept {
-    canvas.fill_gradient_v(0, 0, 1920, 134, rgba(7, 11, 22, 224), rgba(7, 11, 22, 0));
+    // Feather top obsidian veil for unobstructed upper PIC1 artwork
+    canvas.fill_gradient_v(0, 0, 1920, 126, rgba(7, 8, 13, 214), rgba(7, 8, 13, 0));
 
-    int32_t tx = 96;
+    // Left: Custom Sculpted P5PSP Obsidian Brand Emblem Pill (dual Amber + Cyan dots)
+    canvas.draw_drop_shadow(72, 34, 176, 48, 24, 10, 90u);
+    canvas.fill_pill(72, 34, 176, 48, theme::kGlassElevated);
+    canvas.stroke_rounded_rect(72, 34, 176, 48, 24, 1, with_alpha(theme::kAccentAmber, 120u));
+    canvas.fill_circle(98.0f, 54.0f, 5.5f, theme::kAccentAmber);
+    canvas.fill_circle(107.0f, 62.0f, 4.5f, theme::kAccentCyan);
+    font.draw_text(canvas, 124, 46, "P5PSP", FontSize::Body, theme::kTextPrimary);
+
+    // Center: Floating Obsidian Glass Hub Switcher Pill
     const uint8_t active_idx = static_cast<uint8_t>(hub_);
+    int32_t tab_widths[4]{};
+    int32_t total_tabs_w = 16;
+    for (uint8_t i = 0u; i < 4u; ++i) {
+        tab_widths[i] = font.measure_text(kHubNames[i], FontSize::Body) + 44;
+        total_tabs_w += tab_widths[i] + 8;
+    }
+    const int32_t pill_x = (1920 - total_tabs_w) / 2;
+    canvas.draw_drop_shadow(pill_x, 32, total_tabs_w, 52, 26, 12, 100u);
+    canvas.fill_pill(pill_x, 32, total_tabs_w, 52, theme::kObsidianDock);
+    canvas.stroke_rounded_rect(pill_x, 32, total_tabs_w, 52, 26, 1, theme::kGlassBorder);
+
+    uint32_t hub_accent = theme::kAccentAmber;
+    if (hub_ == ConsoleHub::Saves) hub_accent = theme::kAccentEmerald;
+    else if (hub_ == ConsoleHub::Multiplayer) hub_accent = theme::kAccentViolet;
+    else if (hub_ == ConsoleHub::System) hub_accent = theme::kAccentCyan;
+
+    int32_t tx = pill_x + 8;
     for (uint8_t i = 0u; i < 4u; ++i) {
         const bool is_cur = (i == active_idx);
-        const int32_t tw = font.measure_text(kHubNames[i], FontSize::Heading);
-        font.draw_text_shadow(canvas,
-                              tx,
-                              54,
-                              kHubNames[i],
-                              FontSize::Heading,
-                              is_cur ? theme::kTextPrimary : theme::kTextSecondary);
         if (is_cur) {
-            uint32_t bar_col = theme::kAccentPsBlue;
-            if (hub_ == ConsoleHub::Saves) bar_col = theme::kAccentEmerald;
-            else if (hub_ == ConsoleHub::Multiplayer) bar_col = theme::kAccentViolet;
-            canvas.fill_pill(tx, 92, tw, 4, bar_col);
+            canvas.fill_pill(tx, 38, tab_widths[i], 40, hub_accent);
         }
-        tx += tw + 52;
+        const int32_t tw = font.measure_text(kHubNames[i], FontSize::Body);
+        const int32_t text_x = tx + (tab_widths[i] - tw) / 2;
+        font.draw_text(canvas,
+                       text_x,
+                       47,
+                       kHubNames[i],
+                       FontSize::Body,
+                       is_cur ? theme::kBgAbyss : theme::kTextSecondary);
+        tx += tab_widths[i] + 8;
     }
 
-    // Compact living-room status pills (right-aligned)
-    canvas.fill_pill(1446, 50, 174, 36, theme::kGlassSurface);
-    canvas.stroke_rounded_rect(1446, 50, 174, 36, 18, 1, theme::kGlassBorder);
-    canvas.fill_circle(1468.0f, 68.0f, 5.5f, diag_.audio_ready ? theme::kAccentEmerald : theme::kAccentAmber);
-    font.draw_text(canvas, 1484, 60, diag_.audio_ready ? "48KHZ PRO" : "SILENT", FontSize::Caption, theme::kTextPrimary);
+    // Right: Compact Obsidian Hardware Status Strip (RDNA2 + 48kHz + P1)
+    canvas.fill_pill(1494, 38, 128, 40, theme::kGlassSurface);
+    canvas.stroke_rounded_rect(1494, 38, 128, 40, 20, 1, with_alpha(theme::kAccentCyan, 100u));
+    canvas.fill_circle(1515.0f, 58.0f, 4.5f, theme::kAccentCyan);
+    font.draw_text(canvas, 1529, 50, "RDNA2", FontSize::Caption, theme::kTextPrimary);
 
-    canvas.fill_pill(1636, 50, 92, 36, theme::kGlassSurface);
-    canvas.stroke_rounded_rect(1636, 50, 92, 36, 18, 1, theme::kGlassBorder);
-    canvas.fill_circle(1656.0f, 68.0f, 4.5f, diag_.pad_connected ? theme::kAccentPsBlue : theme::kTextMuted);
-    font.draw_text(canvas, 1670, 60, "P1", FontSize::Caption, diag_.pad_connected ? theme::kTextPrimary : theme::kTextMuted);
+    canvas.fill_pill(1632, 38, 120, 40, theme::kGlassSurface);
+    canvas.stroke_rounded_rect(1632, 38, 120, 40, 20, 1, theme::kGlassBorder);
+    canvas.fill_circle(1652.0f, 58.0f, 4.5f, diag_.audio_ready ? theme::kAccentEmerald : theme::kAccentAmber);
+    font.draw_text(canvas, 1666, 50, diag_.audio_ready ? "48KHZ" : "MUTE", FontSize::Caption, theme::kTextPrimary);
 
-    canvas.fill_pill(1742, 50, 82, 36, theme::kGlassSurface);
-    canvas.stroke_rounded_rect(1742, 50, 82, 36, 18, 1, theme::kGlassBorder);
-    font.draw_text(canvas, 1759, 60, "PS5", FontSize::Caption, theme::kAccentPsBlue);
+    canvas.fill_pill(1762, 38, 86, 40, theme::kGlassSurface);
+    canvas.stroke_rounded_rect(1762, 38, 86, 40, 20, 1, theme::kGlassBorder);
+    canvas.fill_circle(1783.0f, 58.0f, 4.5f, diag_.pad_connected ? theme::kAccentAmber : theme::kTextMuted);
+    font.draw_text(canvas, 1797, 50, "P1", FontSize::Caption, diag_.pad_connected ? theme::kTextPrimary : theme::kTextMuted);
 }
 
 void UiShell::draw_games_hub(UiCanvas& canvas, const UiFontAtlas& font, const UiSoundscape* sfx) const noexcept {
-    // Bottom readability gradient scrim (keeps hints crisp over any PIC1 copyright text)
-    canvas.fill_gradient_v(0, 910, 1920, 170, rgba(7, 11, 22, 0), rgba(7, 11, 22, 232));
+    // Rich two-stage bottom-dock obsidian scrim (upper showcase stays vivid, hero & dock get crisp readability)
+    canvas.fill_gradient_v(0, 440, 1920, 260, rgba(7, 8, 13, 0), rgba(7, 8, 13, 196));
+    canvas.fill_gradient_v(0, 700, 1920, 380, rgba(7, 8, 13, 196), rgba(7, 8, 13, 248));
 
-    // 1. Smooth horizontal ICON0.PNG carousel
-    constexpr int32_t kFocusW = 324;
-    constexpr int32_t kFocusH = 180;
-    constexpr int32_t kCardW = 256;
-    constexpr int32_t kCardH = 142;
-    constexpr int32_t kCardGap = 24;
-    constexpr int32_t kAnchorX = 96;
-    constexpr int32_t kAnchorY = 432;
+    // 1. Cinematic Hero Stage (anchored directly above the Floating Bottom Dock)
+    if (selected_game_ < game_count_) {
+        const auto& g = games_[selected_game_];
 
+        // Eyebrow badge in smoked obsidian pill with glowing amber pip
+        const char* eyebrow = g.favorite ? "FAVORITE TITLE" : (g.is_builtin ? "BUILT-IN HOMEBREW" : "PSP LIBRARY");
+        const int32_t ew = font.measure_text(eyebrow, FontSize::Caption) + 40;
+        canvas.fill_pill(80, 540, ew, 28, rgba(10, 11, 17, 215));
+        canvas.stroke_rounded_rect(80, 540, ew, 28, 14, 1, with_alpha(theme::kAccentAmber, 125u));
+        canvas.fill_circle(96.0f, 554.0f, 4.0f, theme::kAccentAmber);
+        font.draw_text(canvas, 108, 546, eyebrow, FontSize::Caption, theme::kAccentGold);
+
+        // Bold Hero Game Title
+        font.draw_text_ellipsis(canvas, 80, 578, 1080, g.title, FontSize::Hero, theme::kTextPrimary, true);
+
+        // Technical Metadata Chips
+        int32_t px = 80;
+        auto draw_pill = [&](const char* label, uint32_t col, bool with_music_icon = false) {
+            const int32_t ic_w = with_music_icon ? (font.icon_width(UiIcon::Music, FontSize::Caption) + 6) : 0;
+            const int32_t tw = font.measure_text(label, FontSize::Caption);
+            const int32_t bw = ic_w + tw + 26;
+            canvas.fill_pill(px, 646, bw, 32, rgba(13, 15, 23, 224));
+            canvas.stroke_rounded_rect(px, 646, bw, 32, 16, 1, with_alpha(col, 135u));
+            int32_t tx = px + 13;
+            if (with_music_icon) {
+                font.draw_icon(canvas, tx, 654, UiIcon::Music, FontSize::Caption, col);
+                tx += ic_w;
+            }
+            font.draw_text(canvas, tx, 654, label, FontSize::Caption, col);
+            px += bw + 10;
+        };
+
+        draw_pill(g.disc_id[0] ? g.disc_id : "LOCAL", theme::kTextSecondary);
+        draw_pill(render_mode_short(active_game_cfg_.render_mode), theme::kAccentCyan);
+        draw_pill(audio_filter_name(active_game_cfg_.audio_filter), theme::kAccentViolet);
+        if (g.has_save) draw_pill("SAVE", theme::kAccentEmerald);
+        if (g.has_cfg) draw_pill("CFG", theme::kAccentAmber);
+        if (sfx && sfx->is_music_playing()) draw_pill("THEME", theme::kAccentGold, true);
+
+        // Sculpted Right-Aligned Hero Action Bar (PLAY GAME + compact icon pills)
+        struct BtnSpec {
+            UiIcon icon;
+            const char* label;
+            int32_t w;
+        };
+        const BtnSpec btns[4] = {
+            {UiIcon::Play,   "PLAY GAME", 224},
+            {UiIcon::Gear,   "SETTINGS",  164},
+            {UiIcon::Star,   g.favorite ? "SAVED" : "FAV", 118},
+            {UiIcon::Rewind, "SCAN",      118},
+        };
+        const int32_t bar_total_w = btns[0].w + btns[1].w + btns[2].w + btns[3].w + 3 * 12;
+        int32_t bx = 1840 - bar_total_w;
+        constexpr int32_t by = 626;
+        for (uint8_t b = 0u; b < 4u; ++b) {
+            const bool primary = (b == 0u);
+            const bool focused = (games_row_ == 1u && hero_btn_ == b);
+            const uint32_t fill = focused ? theme::kAccentGold
+                                          : (primary ? theme::kAccentAmber : theme::kGlassElevated);
+            const uint32_t fg = (focused || primary) ? theme::kBgAbyss : theme::kTextPrimary;
+            if (focused || primary) {
+                canvas.draw_drop_shadow(bx, by, btns[b].w, 56, 28, focused ? 16 : 10, 120u);
+            }
+            canvas.fill_pill(bx, by, btns[b].w, 56, fill);
+            if (focused) {
+                canvas.stroke_rounded_rect(bx - 3, by - 3, btns[b].w + 6, 62, 31, 2, theme::kTextPrimary);
+            } else if (!primary) {
+                canvas.stroke_rounded_rect(bx, by, btns[b].w, 56, 28, 1, theme::kGlassBorder);
+            }
+            const int32_t ic_w = font.icon_width(btns[b].icon, FontSize::Body);
+            const int32_t lw = font.measure_text(btns[b].label, FontSize::Body);
+            const int32_t content_x = bx + (btns[b].w - (ic_w + 10 + lw)) / 2;
+            font.draw_icon(canvas, content_x, by + 17, btns[b].icon, FontSize::Body, fg);
+            font.draw_text(canvas, content_x + ic_w + 10, by + 17, btns[b].label, FontSize::Body, fg);
+            bx += btns[b].w + 12;
+        }
+    }
+
+    // 2. Floating Smoked-Obsidian Bottom Game Dock
+    constexpr int32_t kDockX = 72;
+    constexpr int32_t kDockY = 726;
+    constexpr int32_t kDockW = 1776;
+    constexpr int32_t kDockH = 244;
+    canvas.draw_drop_shadow(kDockX, kDockY, kDockW, kDockH, 28, 18, 140u);
+    canvas.fill_rounded_rect(kDockX, kDockY, kDockW, kDockH, 28, theme::kObsidianDock);
+    canvas.stroke_rounded_rect(kDockX,
+                               kDockY,
+                               kDockW,
+                               kDockH,
+                               28,
+                               1,
+                               games_row_ == 0u ? with_alpha(theme::kAccentAmber, 110u) : theme::kGlassBorder);
+    // Subtle warm top specular highlight line across dock roof
+    canvas.fill_rect(kDockX + 48, kDockY + 1, kDockW - 96, 1, theme::kSpecularTop);
+
+    // Dock header strip (compact counter on top-right)
+    if (game_count_ > 0u) {
+        char cnt_buf[32];
+        std::snprintf(cnt_buf, sizeof(cnt_buf), "%02u / %02u",
+                      static_cast<unsigned>(selected_game_ + 1u),
+                      static_cast<unsigned>(game_count_));
+        const int32_t cw = font.measure_text(cnt_buf, FontSize::Caption);
+        font.draw_text(canvas, kDockX + kDockW - cw - 28, kDockY + 14, cnt_buf, FontSize::Caption, theme::kTextMuted);
+    }
+
+    // Smooth horizontal ICON0.PNG cards inside the floating bottom dock
+    constexpr int32_t kFocusW = 312;
+    constexpr int32_t kFocusH = 174;
+    constexpr int32_t kCardW = 248;
+    constexpr int32_t kCardH = 138;
+    constexpr int32_t kCardGap = 22;
+    constexpr int32_t kAnchorX = kDockX + 34;
+    constexpr int32_t kAnchorY = kDockY + 35;
+
+    canvas.set_scissor(kDockX + 16, kDockY + 8, kDockW - 32, kDockH - 16);
     const float scroll = carousel_scroll_.value;
     for (size_t i = 0u; i < game_count_; ++i) {
         const float rel = static_cast<float>(i) - scroll;
@@ -558,14 +690,14 @@ void UiShell::draw_games_hub(UiCanvas& canvas, const UiFontAtlas& font, const Ui
         } else {
             cx = kAnchorX + static_cast<int32_t>(rel * static_cast<float>(kCardW + kCardGap));
         }
-        const int32_t cy = kAnchorY + (kFocusH - ch) / 2;
+        const int32_t cy = kAnchorY + (kFocusH - ch) / 2 - (is_sel ? 4 : 0);
 
-        canvas.draw_drop_shadow(cx, cy, cw, ch, 18, is_sel ? 16 : 8, is_sel ? 128u : 80u);
+        canvas.draw_drop_shadow(cx, cy, cw, ch, 18, is_sel ? 16 : 8, is_sel ? 136u : 75u);
         if (games_[i].has_icon && games_[i].icon_rgba) {
             canvas.blit_image_rounded(
-                cx, cy, cw, ch, games_[i].icon_rgba, games_[i].icon_w, games_[i].icon_h, 16, is_sel ? 255u : 220u);
+                cx, cy, cw, ch, games_[i].icon_rgba, games_[i].icon_w, games_[i].icon_h, 16, is_sel ? 255u : 200u);
         } else {
-            canvas.fill_rounded_rect(cx, cy, cw, ch, 16, is_sel ? theme::kGlassElevated : theme::kGlassSurface);
+            canvas.fill_rounded_rect(cx, cy, cw, ch, 16, is_sel ? theme::kGlassFocus : theme::kGlassSurface);
             font.draw_text_ellipsis(canvas,
                                     cx + 18,
                                     cy + (ch / 2) - 11,
@@ -576,92 +708,34 @@ void UiShell::draw_games_hub(UiCanvas& canvas, const UiFontAtlas& font, const Ui
                                     true);
         }
         if (is_sel) {
-            const uint32_t ring = (games_row_ == 0u) ? theme::kAccentPsBlue : with_alpha(theme::kAccentPsBlue, 140u);
+            const uint32_t ring = (games_row_ == 0u) ? theme::kAccentAmber : with_alpha(theme::kAccentAmber, 130u);
             canvas.stroke_rounded_rect(cx - 3, cy - 3, cw + 6, ch + 6, 19, 3, ring);
+            // Glowing amber indicator pip centered under the focused card
+            canvas.fill_pill(cx + (cw - 48) / 2, cy + ch + 10, 48, 4, ring);
         } else {
             canvas.stroke_rounded_rect(cx, cy, cw, ch, 16, 1, theme::kGlassBorder);
         }
         if (games_[i].favorite) {
-            canvas.fill_circle(static_cast<float>(cx + cw - 20), static_cast<float>(cy + 20), 12.0f, rgba(7, 11, 22, 190));
+            canvas.fill_circle(static_cast<float>(cx + cw - 20), static_cast<float>(cy + 20), 12.0f, rgba(7, 8, 13, 210));
             font.draw_icon(canvas, cx + cw - 28, cy + 12, UiIcon::Star, FontSize::Caption, theme::kAccentAmber);
         }
     }
+    canvas.reset_scissor();
 
-    // 2. Hero Title + Metadata Pills + Hero Action Bar
-    if (selected_game_ < game_count_) {
-        const auto& g = games_[selected_game_];
-        font.draw_text_ellipsis(canvas, 96, 646, 1460, g.title, FontSize::Hero, theme::kTextPrimary, true);
-
-        int32_t px = 96;
-        auto draw_pill = [&](const char* label, uint32_t col, bool with_music_icon = false) {
-            const int32_t ic_w = with_music_icon ? (font.icon_width(UiIcon::Music, FontSize::Caption) + 6) : 0;
-            const int32_t tw = font.measure_text(label, FontSize::Caption);
-            const int32_t bw = ic_w + tw + 28;
-            canvas.fill_pill(px, 708, bw, 32, rgba(12, 19, 36, 218));
-            canvas.stroke_rounded_rect(px, 708, bw, 32, 16, 1, with_alpha(col, 130u));
-            int32_t tx = px + 14;
-            if (with_music_icon) {
-                font.draw_icon(canvas, tx, 716, UiIcon::Music, FontSize::Caption, col);
-                tx += ic_w;
-            }
-            font.draw_text(canvas, tx, 716, label, FontSize::Caption, col);
-            px += bw + 12;
-        };
-
-        draw_pill(g.disc_id[0] ? g.disc_id : "LOCAL", theme::kTextSecondary);
-        draw_pill(render_mode_short(active_game_cfg_.render_mode), theme::kAccentPsBlue);
-        draw_pill(audio_filter_name(active_game_cfg_.audio_filter), theme::kAccentViolet);
-        if (g.has_save) draw_pill("SAVE OK", theme::kAccentEmerald);
-        if (g.has_cfg) draw_pill("PER-GAME CFG", theme::kAccentPsBlue);
-        if (sfx && sfx->is_music_playing()) draw_pill("THEME", theme::kAccentAmber, true);
-
-        // Hero Action Bar
-        struct BtnSpec {
-            UiIcon icon;
-            const char* label;
-            int32_t w;
-        };
-        const BtnSpec btns[4] = {
-            {UiIcon::Play,   "PLAY GAME", 218},
-            {UiIcon::Gear,   "SETTINGS",  196},
-            {UiIcon::Star,   g.favorite ? "FAVORITED" : "FAVORITE", 204},
-            {UiIcon::Rewind, "RESCAN",    176},
-        };
-        int32_t bx = 96;
-        for (uint8_t b = 0u; b < 4u; ++b) {
-            const bool primary = (b == 0u);
-            const bool focused = (games_row_ == 1u && hero_btn_ == b);
-            const uint32_t fill = focused ? theme::kAccentPsBlue
-                                          : (primary ? with_alpha(theme::kAccentPsBlue, 220u) : theme::kGlassElevated);
-            const uint32_t fg = (focused || primary) ? theme::kBgAbyss : theme::kTextPrimary;
-            if (focused || primary) {
-                canvas.draw_drop_shadow(bx, 768, btns[b].w, 56, 28, focused ? 14 : 8, 100u);
-            }
-            canvas.fill_pill(bx, 768, btns[b].w, 56, fill);
-            if (focused) {
-                canvas.stroke_rounded_rect(bx - 2, 766, btns[b].w + 4, 60, 30, 2, theme::kTextPrimary);
-            } else if (!primary) {
-                canvas.stroke_rounded_rect(bx, 768, btns[b].w, 56, 28, 1, theme::kGlassBorder);
-            }
-            font.draw_icon(canvas, bx + 24, 785, btns[b].icon, FontSize::Body, fg);
-            font.draw_text(canvas, bx + 56, 785, btns[b].label, FontSize::Body, fg);
-            bx += btns[b].w + 16;
-        }
-    }
-
-    // 3. Subtle Bottom Console Hints
-    int32_t hx = 96;
-    auto hint = [&](UiIcon ic, const char* label) {
-        font.draw_icon(canvas, hx, 996, ic, FontSize::Caption, theme::kAccentPsBlue);
-        hx += font.icon_width(ic, FontSize::Caption) + 6;
-        font.draw_text_shadow(canvas, hx, 996, label, FontSize::Caption, theme::kTextSecondary);
+    // 3. Minimal Bottom Console Legend
+    int32_t hx = 80;
+    auto hint = [&](UiIcon ic, const char* label, uint32_t col) {
+        font.draw_icon(canvas, hx, 1006, ic, FontSize::Caption, col);
+        hx += font.icon_width(ic, FontSize::Caption) + 7;
+        font.draw_text_shadow(canvas, hx, 1006, label, FontSize::Caption, theme::kTextSecondary);
         hx += font.measure_text(label, FontSize::Caption) + 28;
     };
-    hint(UiIcon::Cross, "Play");
-    hint(UiIcon::Triangle, "Rescan");
-    hint(UiIcon::Square, "Favorite");
-    font.draw_text_shadow(canvas, hx, 996, "OPT  Game Settings", FontSize::Caption, theme::kTextSecondary);
-    font.draw_text_shadow(canvas, 1556, 996, "L1 / R1  Switch Hub", FontSize::Caption, theme::kTextSecondary);
+    hint(UiIcon::Cross, "Launch", theme::kAccentAmber);
+    hint(UiIcon::Triangle, "Rescan", theme::kAccentCyan);
+    hint(UiIcon::Square, "Favorite", theme::kAccentGold);
+    font.draw_text_shadow(canvas, hx, 1006, "UP  Action Bar     OPT  Game Settings", FontSize::Caption, theme::kTextSecondary);
+    const char* hub_hint = "L1 / R1  Switch Hub";
+    font.draw_text_shadow(canvas, 1848 - font.measure_text(hub_hint, FontSize::Caption), 1006, hub_hint, FontSize::Caption, theme::kTextSecondary);
 
     if (drawer_slide_.value > 0.01f) {
         draw_game_settings_drawer(canvas, font);
@@ -670,16 +744,16 @@ void UiShell::draw_games_hub(UiCanvas& canvas, const UiFontAtlas& font, const Ui
 
 void UiShell::draw_game_settings_drawer(UiCanvas& canvas, const UiFontAtlas& font) const noexcept {
     const float t = clamp_01(drawer_slide_.value);
-    const uint8_t scrim_a = static_cast<uint8_t>(t * 140.0f);
-    canvas.fill_rect(0, 0, 1920, 1080, rgba(4, 7, 15, scrim_a));
+    const uint8_t scrim_a = static_cast<uint8_t>(t * 155.0f);
+    canvas.fill_rect(0, 0, 1920, 1080, rgba(4, 5, 10, scrim_a));
 
     constexpr int32_t kDW = 660;
     const int32_t dx = 1920 - static_cast<int32_t>(static_cast<float>(kDW) * t);
-    canvas.draw_drop_shadow(dx, 0, kDW, 1080, 0, 24, 150u);
-    canvas.fill_rect(dx, 0, kDW, 1080, rgba(13, 21, 39, 244));
-    canvas.fill_rect(dx, 0, 2, 1080, with_alpha(theme::kAccentPsBlue, 180u));
+    canvas.draw_drop_shadow(dx, 0, kDW, 1080, 0, 24, 160u);
+    canvas.fill_rect(dx, 0, kDW, 1080, rgba(11, 13, 20, 246));
+    canvas.fill_rect(dx, 0, 2, 1080, with_alpha(theme::kAccentAmber, 200u));
 
-    font.draw_icon(canvas, dx + 42, 62, UiIcon::Gear, FontSize::Heading, theme::kAccentPsBlue);
+    font.draw_icon(canvas, dx + 42, 62, UiIcon::Gear, FontSize::Heading, theme::kAccentAmber);
     font.draw_text_shadow(canvas, dx + 82, 60, "GAME SETTINGS", FontSize::Heading, theme::kTextPrimary);
     if (selected_game_ < game_count_) {
         font.draw_text_ellipsis(
@@ -707,18 +781,18 @@ void UiShell::draw_game_settings_drawer(UiCanvas& canvas, const UiFontAtlas& fon
         const bool sel = (r == game_drawer_row_);
         canvas.fill_rounded_rect(dx + 36, ry, kDW - 72, 84, 14, sel ? theme::kGlassFocus : theme::kGlassSurface);
         if (sel) {
-            canvas.stroke_rounded_rect(dx + 36, ry, kDW - 72, 84, 14, 2, theme::kAccentPsBlue);
+            canvas.stroke_rounded_rect(dx + 36, ry, kDW - 72, 84, 14, 2, theme::kAccentAmber);
         } else {
             canvas.stroke_rounded_rect(dx + 36, ry, kDW - 72, 84, 14, 1, theme::kGlassBorder);
         }
         font.draw_text(canvas, dx + 58, ry + 14, labels[r], FontSize::Caption, theme::kTextSecondary);
         char vbuf[64];
         std::snprintf(vbuf, sizeof(vbuf), sel ? "<  %s  >" : "%s", vals[r]);
-        font.draw_text(canvas, dx + 58, ry + 42, vbuf, FontSize::Body, sel ? theme::kAccentEmerald : theme::kTextPrimary);
+        font.draw_text(canvas, dx + 58, ry + 42, vbuf, FontSize::Body, sel ? theme::kAccentGold : theme::kTextPrimary);
     }
 
     font.draw_text(canvas, dx + 42, 980, "Changes auto-save to /download0/config/", FontSize::Caption, theme::kTextMuted);
-    font.draw_text(canvas, dx + 42, 1010, "Left/Right/X: Adjust    Circle/OPT: Close", FontSize::Caption, theme::kAccentPsBlue);
+    font.draw_text(canvas, dx + 42, 1010, "Left/Right/X: Adjust    Circle/OPT: Close", FontSize::Caption, theme::kAccentCyan);
 }
 
 void UiShell::draw_saves_hub(UiCanvas& canvas, const UiFontAtlas& font) const noexcept {
@@ -742,7 +816,7 @@ void UiShell::draw_saves_hub(UiCanvas& canvas, const UiFontAtlas& font) const no
             const size_t idx = top + row;
             const int32_t ry = 248 + static_cast<int32_t>(row) * 92;
             const bool sel = (saves_focus_col_ == 0u && idx == selected_save_);
-            canvas.fill_rounded_rect(124, ry, 904, 78, 14, sel ? theme::kGlassFocus : rgba(10, 16, 30, 160));
+            canvas.fill_rounded_rect(124, ry, 904, 78, 14, sel ? theme::kGlassFocus : rgba(10, 11, 17, 170));
             if (sel) {
                 canvas.stroke_rounded_rect(124, ry, 904, 78, 14, 2, theme::kAccentEmerald);
             }
@@ -761,7 +835,7 @@ void UiShell::draw_saves_hub(UiCanvas& canvas, const UiFontAtlas& font) const no
     canvas.draw_drop_shadow(1088, 152, 736, 816, 20, 14, 110u);
     canvas.fill_rounded_rect(1088, 152, 736, 816, 20, theme::kGlassSurface);
     canvas.stroke_rounded_rect(1088, 152, 736, 816, 20, saves_focus_col_ == 1u ? 2 : 1,
-                               saves_focus_col_ == 1u ? theme::kAccentPsBlue : theme::kGlassBorder);
+                               saves_focus_col_ == 1u ? theme::kAccentAmber : theme::kGlassBorder);
 
     font.draw_text_shadow(canvas, 1122, 182, "BACKUP & SAVE STATES", FontSize::Heading, theme::kTextPrimary);
     canvas.fill_rect(1122, 226, 668, 1, theme::kGlassBorder);
@@ -770,15 +844,15 @@ void UiShell::draw_saves_hub(UiCanvas& canvas, const UiFontAtlas& font) const no
     for (size_t a = 0u; a < 2u; ++a) {
         const int32_t ay = 252 + static_cast<int32_t>(a) * 86;
         const bool sel = (saves_focus_col_ == 1u && ((selected_save_ & 1u) == a));
-        canvas.fill_rounded_rect(1122, ay, 668, 68, 14, sel ? theme::kAccentPsBlue : theme::kGlassElevated);
+        canvas.fill_rounded_rect(1122, ay, 668, 68, 14, sel ? theme::kAccentAmber : theme::kGlassElevated);
         if (!sel) canvas.stroke_rounded_rect(1122, ay, 668, 68, 14, 1, theme::kGlassBorder);
         font.draw_text(canvas, 1150, ay + 23, acts[a], FontSize::Body, sel ? theme::kBgAbyss : theme::kTextPrimary);
     }
 
-    font.draw_text(canvas, 1122, 460, "INSTANT SAVE STATES (5 SLOTS)", FontSize::Body, theme::kAccentViolet);
+    font.draw_text(canvas, 1122, 460, "INSTANT SAVE STATES (5 SLOTS)", FontSize::Body, theme::kAccentGold);
     for (int s = 0; s < 5; ++s) {
         const int32_t sy = 502 + s * 78;
-        canvas.fill_rounded_rect(1122, sy, 668, 64, 12, rgba(11, 18, 34, 175));
+        canvas.fill_rounded_rect(1122, sy, 668, 64, 12, rgba(10, 11, 17, 185));
         canvas.stroke_rounded_rect(1122, sy, 668, 64, 12, 1, theme::kGlassBorder);
         char slot_lbl[64];
         std::snprintf(slot_lbl, sizeof(slot_lbl), "Slot %d  —  Empty (Unlocks in Milestone 4)", s + 1);
@@ -809,7 +883,7 @@ void UiShell::draw_multiplayer_hub(UiCanvas& canvas, const UiFontAtlas& font) co
     kv(468, "PS5 Network Stack", "libSceNet + libSceNetCtl Verified", theme::kAccentEmerald);
     kv(544, "Interop Protocol", "Local LAN + PRO Ad-Hoc (PPSSPP / PSP)", theme::kAccentPsBlue);
 
-    canvas.fill_rounded_rect(128, 646, 476, 142, 16, rgba(16, 24, 48, 190));
+    canvas.fill_rounded_rect(128, 646, 476, 142, 16, rgba(16, 17, 25, 195));
     canvas.stroke_rounded_rect(128, 646, 476, 142, 16, 1, with_alpha(theme::kAccentViolet, 120u));
     font.draw_text(canvas, 152, 668, "LOCAL CO-OP (ROADMAP)", FontSize::Caption, theme::kAccentViolet);
     font.draw_text(canvas, 152, 700, "2-Controller split-screen local", FontSize::Caption, theme::kTextSecondary);
@@ -836,7 +910,7 @@ void UiShell::draw_multiplayer_hub(UiCanvas& canvas, const UiFontAtlas& font) co
                                 : "Connect to open PRO Ad-Hoc relay servers (e.g. socom.cc:27312)";
     font.draw_text(canvas, 704, 264, mode_desc, FontSize::Body, theme::kTextSecondary);
 
-    canvas.fill_rounded_rect(704, 326, 1084, 360, 18, rgba(10, 16, 32, 180));
+    canvas.fill_rounded_rect(704, 326, 1084, 360, 18, rgba(10, 11, 17, 190));
     canvas.stroke_rounded_rect(704, 326, 1084, 360, 18, 1, theme::kGlassBorder);
     font.draw_text_shadow(canvas, 744, 376, "Multiplayer Hub Shell Ready", FontSize::Heading, theme::kTextPrimary);
     font.draw_text(canvas, 744, 426, "Games auto-match by DISC_ID when you enter an in-game Ad-Hoc lobby.", FontSize::Body, theme::kTextSecondary);
@@ -863,9 +937,9 @@ void UiShell::draw_system_hub(UiCanvas& canvas, const UiFontAtlas& font) const n
     for (uint8_t c = 0u; c < 5u; ++c) {
         const int32_t cy = 192 + static_cast<int32_t>(c) * 86;
         const bool sel = (c == sys_category_);
-        canvas.fill_rounded_rect(122, cy, 408, 68, 14, sel ? theme::kGlassFocus : rgba(10, 16, 30, 120));
+        canvas.fill_rounded_rect(122, cy, 408, 68, 14, sel ? rgba(18, 34, 46, 232) : rgba(10, 11, 17, 140));
         if (sel) {
-            canvas.fill_pill(122, cy + 12, 5, 44, theme::kAccentPsBlue);
+            canvas.fill_pill(122, cy + 12, 5, 44, theme::kAccentCyan);
         }
         font.draw_text(canvas, 148, cy + 22, cats[c], FontSize::Body, sel ? theme::kTextPrimary : theme::kTextSecondary);
     }
@@ -882,13 +956,13 @@ void UiShell::draw_system_hub(UiCanvas& canvas, const UiFontAtlas& font) const n
     auto draw_setting_row = [&](uint8_t idx, const char* name, const char* val) {
         const int32_t ry = 256 + static_cast<int32_t>(idx) * 100;
         const bool sel = sys_focus_right_ && (sys_item_ == idx);
-        canvas.fill_rounded_rect(632, ry, 1148, 82, 14, sel ? theme::kGlassFocus : rgba(10, 16, 32, 160));
-        if (sel) canvas.stroke_rounded_rect(632, ry, 1148, 82, 14, 2, theme::kAccentPsBlue);
+        canvas.fill_rounded_rect(632, ry, 1148, 82, 14, sel ? theme::kGlassFocus : rgba(10, 11, 17, 175));
+        if (sel) canvas.stroke_rounded_rect(632, ry, 1148, 82, 14, 2, theme::kAccentAmber);
         font.draw_text(canvas, 662, ry + 29, name, FontSize::Body, theme::kTextPrimary);
         char vbuf[64];
         std::snprintf(vbuf, sizeof(vbuf), sel ? "<  %s  >" : "%s", val);
         const int32_t vw = font.measure_text(vbuf, FontSize::Body);
-        font.draw_text(canvas, 1750 - vw, ry + 29, vbuf, FontSize::Body, sel ? theme::kAccentEmerald : theme::kAccentPsBlue);
+        font.draw_text(canvas, 1750 - vw, ry + 29, vbuf, FontSize::Body, sel ? theme::kAccentGold : theme::kAccentCyan);
     };
 
     if (sys_category_ == 0u) {
@@ -941,7 +1015,7 @@ void UiShell::draw_system_hub(UiCanvas& canvas, const UiFontAtlas& font) const n
                       diag_.pad_rx,
                       diag_.pad_ry);
 
-        canvas.fill_rounded_rect(632, 260, 1148, 410, 16, rgba(10, 16, 32, 185));
+        canvas.fill_rounded_rect(632, 260, 1148, 410, 16, rgba(10, 11, 17, 190));
         canvas.stroke_rounded_rect(632, 260, 1148, 410, 16, 1, theme::kGlassBorder);
         font.draw_text(canvas, 664, 296, line1, FontSize::Body, diag_.self_test_passed() ? theme::kAccentEmerald : theme::kAccentRose);
         font.draw_text(canvas, 664, 354, line2, FontSize::Body, theme::kTextPrimary);
@@ -973,8 +1047,8 @@ void UiShell::draw_toast(UiCanvas& canvas, const UiFontAtlas& font) const noexce
     const int32_t tx = 1920 - static_cast<int32_t>(static_cast<float>(kTW + 48) * t);
     constexpr int32_t ty = 112;
 
-    canvas.draw_drop_shadow(tx, ty, kTW, kTH, 16, 12, 110u);
-    canvas.fill_rounded_rect(tx, ty, kTW, kTH, 16, rgba(18, 28, 52, 238));
+    canvas.draw_drop_shadow(tx, ty, kTW, kTH, 16, 12, 130u);
+    canvas.fill_rounded_rect(tx, ty, kTW, kTH, 16, rgba(16, 18, 28, 242));
     canvas.stroke_rounded_rect(tx, ty, kTW, kTH, 16, 1, with_alpha(toast_accent_, 180u));
     canvas.fill_pill(tx + 12, ty + 14, 5, kTH - 28, toast_accent_);
     font.draw_text_ellipsis(canvas, tx + 30, ty + 16, kTW - 48, toast_title_, FontSize::Body, theme::kTextPrimary, false);
@@ -993,12 +1067,23 @@ void UiShell::draw_boot_splash(UiCanvas& canvas, const UiFontAtlas& font, bool b
     const float alpha_f = (progress < 0.7f) ? clamp_01(progress / 0.35f) : clamp_01((1.0f - progress) / 0.3f);
     const uint8_t a = static_cast<uint8_t>(alpha_f * 255.0f);
 
-    const char* brand = "P5PSP PRO";
-    const char* sub = "PLAYSTATION PORTABLE CONSOLE OS";
+    // Sculpted Obsidian Emblem Card with dual Amber/Cyan rim accents
+    constexpr int32_t kEW = 560;
+    constexpr int32_t kEH = 210;
+    constexpr int32_t kEX = (1920 - kEW) / 2;
+    constexpr int32_t kEY = (1080 - kEH) / 2;
+    canvas.draw_drop_shadow(kEX, kEY, kEW, kEH, 30, 20, static_cast<uint8_t>((a * 120u) / 255u));
+    canvas.fill_rounded_rect(kEX, kEY, kEW, kEH, 30, with_alpha(theme::kObsidianDock, static_cast<uint8_t>((a * 230u) / 255u)));
+    canvas.stroke_rounded_rect(kEX, kEY, kEW, kEH, 30, 2, with_alpha(theme::kAccentAmber, static_cast<uint8_t>((a * 180u) / 255u)));
+    canvas.fill_pill(kEX + 120, kEY + 24, 150, 4, with_alpha(theme::kAccentAmber, a));
+    canvas.fill_pill(kEX + 290, kEY + 24, 150, 4, with_alpha(theme::kAccentCyan, a));
+
+    const char* brand = "P5PSP";
+    const char* sub = "OBSIDIAN RDNA2 CONSOLE OS";
     const int32_t bw = font.measure_text(brand, FontSize::Hero);
     const int32_t sw = font.measure_text(sub, FontSize::Body);
-    font.draw_text_shadow(canvas, (1920 - bw) / 2, 470, brand, FontSize::Hero, with_alpha(theme::kTextPrimary, a));
-    font.draw_text_shadow(canvas, (1920 - sw) / 2, 534, sub, FontSize::Body, with_alpha(theme::kAccentPsBlue, a));
+    font.draw_text_shadow(canvas, (1920 - bw) / 2, kEY + 66, brand, FontSize::Hero, with_alpha(theme::kTextPrimary, a));
+    font.draw_text_shadow(canvas, (1920 - sw) / 2, kEY + 138, sub, FontSize::Body, with_alpha(theme::kAccentGold, a));
 }
 
 void UiShell::render(UiCanvas& canvas,

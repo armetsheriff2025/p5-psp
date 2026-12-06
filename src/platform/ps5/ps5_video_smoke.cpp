@@ -1278,10 +1278,10 @@ void blit_hd_to_3x_centered_parallel(std::uint32_t* ps5_fb, const std::uint32_t*
 }
 
 void draw_game_hud_frame(std::uint32_t* ps5_fb, const char* title) noexcept {
-    const std::uint32_t bg = rgba(9, 14, 26);
-    const std::uint32_t border = rgba(58, 168, 255);
-    const std::uint32_t white = rgba(242, 247, 255);
-    const std::uint32_t accent = rgba(66, 224, 140);
+    const std::uint32_t bg = rgba(7, 8, 13);
+    const std::uint32_t border = rgba(255, 184, 56);
+    const std::uint32_t white = rgba(247, 248, 252);
+    const std::uint32_t accent = rgba(56, 217, 245);
 
     fill_rect(ps5_fb, 0u, 0u, kFrameWidth, kFrameHeight, bg);
     // Thin cyan bezel around the 3x 1440x816 viewport.
@@ -1304,8 +1304,8 @@ void draw_game_hud_footer(std::uint32_t* ps5_fb,
                           std::uint32_t blit_us,
                           std::uint64_t blocks,
                           std::uint64_t faults) noexcept {
-    const std::uint32_t bg = rgba(9, 14, 26);
-    const std::uint32_t dim = rgba(154, 174, 204);
+    const std::uint32_t bg = rgba(7, 8, 13);
+    const std::uint32_t dim = rgba(176, 184, 200);
     fill_rect(ps5_fb, 240u, 974u, 1440u, 40u, bg);
     const char* mode_str = hd_active ? render_mode_hud_short(render_mode)
                                      : ((render_mode != RenderMode::Native1x) ? "SMOOTH" : "PIXEL ");
@@ -1352,13 +1352,13 @@ void draw_pause_overlay_card(std::uint32_t* ps5_fb,
     constexpr unsigned kCardW = 1240u;
     constexpr unsigned kCardH = 860u;
 
-    const std::uint32_t border = rgba(155, 92, 255);
-    const std::uint32_t card_bg = rgba(15, 22, 42);
-    const std::uint32_t row_hi = rgba(44, 34, 88);
-    const std::uint32_t white = rgba(242, 247, 255);
-    const std::uint32_t dim = rgba(164, 182, 212);
-    const std::uint32_t accent = rgba(66, 224, 140);
-    const std::uint32_t warn_col = rgba(255, 198, 88);
+    const std::uint32_t border = rgba(255, 184, 56);
+    const std::uint32_t card_bg = rgba(11, 13, 20);
+    const std::uint32_t row_hi = rgba(42, 34, 22);
+    const std::uint32_t white = rgba(247, 248, 252);
+    const std::uint32_t dim = rgba(176, 184, 200);
+    const std::uint32_t accent = rgba(255, 212, 112);
+    const std::uint32_t warn_col = rgba(56, 217, 245);
 
     fill_rect(ps5_fb, kCardX - 4u, kCardY - 4u, kCardW + 8u, kCardH + 8u, border);
     fill_rect(ps5_fb, kCardX, kCardY, kCardW, kCardH, card_bg);
@@ -1428,7 +1428,7 @@ bool run_ingame_pause_overlay(int video,
                               RenderMode& render_mode) noexcept {
     p5psp::platform::clear_audio_queue();
     p5psp::platform::set_pad_vibration(0u, 0u);
-    p5psp::platform::set_pad_lightbar(150u, 80u, 255u);
+    p5psp::platform::set_pad_lightbar(255u, 150u, 28u);
 
     std::size_t selected = 0u;
     char overlay_msg[128]{};

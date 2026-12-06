@@ -83,10 +83,11 @@ kernel void xmb_backdrop_1080p(global u32* dst,
     const u32 y = __builtin_amdgcn_workgroup_id_y() * 8u + __builtin_amdgcn_workitem_id_y();
     if (x >= dst_w || y >= dst_h) return;
 
+    // Custom Obsidian & Liquid Amber/Cyan Console OS backdrop gradient
     const u32 ym = (y < (dst_h >> 1)) ? y : (dst_h - y);
-    const u32 grad_r = 7u + (ym * 18u) / dst_h;
-    const u32 grad_g = 11u + (ym * 32u) / dst_h;
-    const u32 grad_b = 22u + (ym * 74u) / dst_h;
+    const u32 grad_r = 7u + (ym * 13u) / dst_h;
+    const u32 grad_g = 8u + (ym * 14u) / dst_h;
+    const u32 grad_b = 13u + (ym * 24u) / dst_h;
     u32 col = 0xFF000000u | (grad_b << 16) | (grad_g << 8) | grad_r;
 
     const int has_curr = (pic_curr != 0 && curr_w > 1u && curr_h > 1u);
@@ -115,39 +116,41 @@ kernel void xmb_backdrop_1080p(global u32* dst,
             col = c_curr;
         }
 
+        // Cinematic Bottom-Dock vignette: keep upper 55% PIC1 artwork vivid, fade lower stage into matte obsidian
         const u32 y_norm = (y * 256u) / h_den;
-        u32 vig = 212u;
-        if (y_norm < 32u) {
-            vig = 148u + (y_norm * 2u);
-        } else if (y_norm > 110u) {
-            const u32 drop = ((y_norm - 110u) * 164u) / 146u;
-            vig = (212u > drop) ? (212u - drop) : 48u;
+        u32 vig = 232u;
+        if (y_norm < 26u) {
+            vig = 160u + (y_norm * 72u) / 26u;
+        } else if (y_norm > 134u) {
+            const u32 drop = ((y_norm - 134u) * 198u) / 122u;
+            vig = (232u > drop) ? (232u - drop) : 34u;
         }
         u32 lv = vig;
-        if (x < 640u && y > 460u) {
-            const u32 lfade = ((640u - x) * 35u) >> 9;
-            lv = (lv > lfade + 38u) ? (lv - lfade) : 38u;
+        if (x < 720u && y > 500u) {
+            const u32 lfade = ((720u - x) * 28u) >> 9;
+            lv = (lv > lfade + 30u) ? (lv - lfade) : 30u;
         }
         const u32 ilv = 256u - lv;
         const u32 r = (((col & 0xFFu) * lv) + (8u * ilv)) >> 8;
-        const u32 g = ((((col >> 8) & 0xFFu) * lv) + (13u * ilv)) >> 8;
-        const u32 b = ((((col >> 16) & 0xFFu) * lv) + (26u * ilv)) >> 8;
+        const u32 g = ((((col >> 8) & 0xFFu) * lv) + (9u * ilv)) >> 8;
+        const u32 b = ((((col >> 16) & 0xFFu) * lv) + (15u * ilv)) >> 8;
         col = 0xFF000000u | (b << 16) | (g << 8) | r;
     }
 
+    // Dual-tone Liquid Amber & Electric Cyan RDNA2 aurora ribbons
     if ((flags & 1u) != 0u && wave_lut != 0 && x < 1920u) {
         const float fy = (float)y;
         const float d1 = fy - wave_lut[x];
         const float h1 = wave_lut[1920u + x];
         if (d1 >= -4.0f && d1 <= h1) {
             if (d1 < 0.0f) {
-                const u32 ea = (u32)((4.0f + d1) * 18.0f);
-                col = add_glow_rgba(col, 130u, 210u, 255u, ea);
+                const u32 ea = (u32)((4.0f + d1) * 16.0f);
+                col = add_glow_rgba(col, 255u, 206u, 112u, ea);
             } else {
                 const float u = 1.0f - (d1 * wave_lut[3840u + x]);
-                u32 a = (u32)((u * u) * 68.0f);
-                if (d1 < 3.5f) a += (u32)((3.5f - d1) * 20.0f);
-                col = add_glow_rgba(col, 58u, 158u, 255u, a);
+                u32 a = (u32)((u * u) * 56.0f);
+                if (d1 < 3.5f) a += (u32)((3.5f - d1) * 18.0f);
+                col = add_glow_rgba(col, 245u, 152u, 42u, a);
             }
         }
         const float d2 = fy - wave_lut[5760u + x];
@@ -155,12 +158,12 @@ kernel void xmb_backdrop_1080p(global u32* dst,
         if (d2 >= -4.0f && d2 <= h2) {
             if (d2 < 0.0f) {
                 const u32 ea = (u32)((4.0f + d2) * 14.0f);
-                col = add_glow_rgba(col, 180u, 145u, 255u, ea);
+                col = add_glow_rgba(col, 128u, 236u, 255u, ea);
             } else {
                 const float u = 1.0f - (d2 * wave_lut[9600u + x]);
-                u32 a = (u32)((u * u) * 50.0f);
-                if (d2 < 3.0f) a += (u32)((3.0f - d2) * 16.0f);
-                col = add_glow_rgba(col, 128u, 92u, 255u, a);
+                u32 a = (u32)((u * u) * 44.0f);
+                if (d2 < 3.0f) a += (u32)((3.0f - d2) * 15.0f);
+                col = add_glow_rgba(col, 42u, 198u, 236u, a);
             }
         }
     }
