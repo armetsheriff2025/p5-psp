@@ -345,7 +345,10 @@ private:
                                    uint32_t func_pc,
                                    uint32_t arg0,
                                    uint32_t arg1,
-                                   uint32_t arg2 = 0u) noexcept;
+                                   uint32_t arg2 = 0u,
+                                   uint32_t arg3 = 0u,
+                                   uint32_t arg4 = 0u) noexcept;
+    void tick_adhoc_matching(core::PspMemory& mem, core::AllegrexCpu& cpu) noexcept;
     bool dispatch_nid(core::AllegrexState& st,
                       core::PspMemory& mem,
                       const char* lib,
@@ -455,6 +458,36 @@ private:
     void* save_picker_user_ = nullptr;
     char system_nickname_[24]{'P','L','A','Y','E','R','_','P','S','5','\0'};
     uint16_t adhoc_pdp_ports_[8]{};
+    struct AdhocCtlHandler {
+        bool used = false;
+        int32_t id = 0;
+        uint32_t pc = 0u;
+        uint32_t userdata = 0u;
+        uint32_t gp = 0u;
+        int32_t pending_event = -1;
+    };
+    struct AdhocMatchingCtx {
+        bool used = false;
+        bool started = false;
+        int32_t id = 0;
+        int32_t mode = 0;       // 1=HOST, 2=CLIENT, 3=PTP
+        int32_t max_peers = 4;
+        uint16_t port = 0u;
+        uint32_t callback_pc = 0u;
+        uint32_t gp = 0u;
+        uint16_t hello_opt_len = 0u;
+        uint8_t hello_opt[256]{};
+        uint64_t last_hello_vblank = 0u;
+        uint8_t members[8][6]{};
+        uint32_t member_count = 0u;
+    };
+    AdhocCtlHandler adhoc_ctl_handlers_[4]{};
+    AdhocMatchingCtx adhoc_matching_{};
+    char adhoc_group_name_[16]{};
+    uint32_t adhoc_ctl_state_ = 0u;
+    core::AdhocPacket adhoc_pdp_rx_[16]{};
+    uint32_t adhoc_pdp_rx_head_ = 0u;
+    uint32_t adhoc_pdp_rx_tail_ = 0u;
     uint32_t last_frame_cycles_ = 0u;
     uint64_t frame_start_cycles_ = 0u;
     bool vblank_waited_this_frame_ = false;

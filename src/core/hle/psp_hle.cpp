@@ -323,6 +323,13 @@ void PspHleKernel::reset(core::PspMemory& mem) noexcept {
     yield_requested_ = false;
     last_frame_cycles_ = 0u;
     total_cycles_ = 0u;
+    for (auto& p : adhoc_pdp_ports_) p = 0u;
+    for (auto& h : adhoc_ctl_handlers_) h = AdhocCtlHandler{};
+    adhoc_matching_ = AdhocMatchingCtx{};
+    std::memset(adhoc_group_name_, 0, sizeof(adhoc_group_name_));
+    adhoc_ctl_state_ = 0u;
+    adhoc_pdp_rx_head_ = 0u;
+    adhoc_pdp_rx_tail_ = 0u;
 
     // Install thread-return trampoline (`addi $a0, $v0, 0; syscall kThreadReturnSyscall`)
     // and callback-return trampoline (`syscall kCallbackReturnSyscall; nop`).
@@ -734,6 +741,7 @@ bool PspHleKernel::run_frame(core::PspMemory& mem,
             cpu.state() = orig_st;
         }
     }
+    tick_adhoc_matching(mem, cpu);
     active_cpu_ = nullptr;
 
     if (!switch_to_next_ready_thread(cpu.state())) {
@@ -998,7 +1006,9 @@ uint32_t PspHleKernel::invoke_guest_callback(core::AllegrexState& st,
                                              uint32_t func_pc,
                                              uint32_t arg0,
                                              uint32_t arg1,
-                                             uint32_t arg2) noexcept {
+                                             uint32_t arg2,
+                                             uint32_t arg3,
+                                             uint32_t arg4) noexcept {
     if (!active_cpu_ || in_callback_ || func_pc == 0u || !mem.is_valid_range(func_pc, 4u)) {
         return 0u;
     }
@@ -1017,6 +1027,8 @@ uint32_t PspHleKernel::invoke_guest_callback(core::AllegrexState& st,
     st.set_reg(4u, arg0);
     st.set_reg(5u, arg1);
     st.set_reg(6u, arg2);
+    st.set_reg(7u, arg3);
+    st.set_reg(8u, arg4);
     st.set_reg(29u, cb_sp);
     st.set_reg(31u, kCallbackReturnTrampoline);
 
@@ -1032,6 +1044,141 @@ uint32_t PspHleKernel::invoke_guest_callback(core::AllegrexState& st,
     yield_requested_ = saved_yield;
     stop_slice_ = saved_stop;
     return ret_v0;
+}
+
+void PspHleKernel::tick_adhoc_matching(core::PspMemory& mem, core::AllegrexCpu& cpu) noexcept {
+    const uint32_t ram_top = 0x08000000u + mem.main_ram_size();
+    const uint32_t cb_stack = ram_top - 0x400u;
+    const uint32_t scratch_mac = ram_top - 0xC00u;
+    const uint32_t scratch_opt = ram_top - 0xBE0u;
+
+    // 1. Deliver pending sceNetAdhocctl state-change handler callbacks (CONNECTED=1 / DISCONNECTED=2)
+    for (auto& h : adhoc_ctl_handlers_) {
+        if (h.used && h.pc != 0u && h.pending_event >= 0) {
+            const int32_t ev = h.pending_event;
+            h.pending_event = -1;
+            const core::AllegrexState orig_st = cpu.state();
+            cpu.state().set_reg(28u, h.gp);
+            cpu.state().set_reg(29u, cb_stack);
+            (void)invoke_guest_callback(cpu.state(), mem, h.pc, static_cast<uint32_t>(ev), 0u, h.userdata);
+            cpu.state() = orig_st;
+        }
+    }
+
+    if (!adhoc_hub_) return;
+
+    auto send_matching_pkt = [&](const uint8_t dst_mac[6], uint8_t msg_type, const uint8_t* opt, uint16_t opt_len) noexcept {
+        if (!adhoc_matching_.used || adhoc_matching_.port == 0u) return;
+        const uint16_t clamped = (opt && opt_len > 0u) ? ((opt_len <= 1024u) ? opt_len : 1024u) : 0u;
+        uint8_t buf[8u + 1024u]{};
+        buf[0] = 'P';
+        buf[1] = '5';
+        buf[2] = 'A';
+        buf[3] = 'M';
+        buf[4] = msg_type;
+        buf[5] = static_cast<uint8_t>(adhoc_matching_.mode & 0xFF);
+        buf[6] = static_cast<uint8_t>(clamped & 0xFFu);
+        buf[7] = static_cast<uint8_t>((clamped >> 8u) & 0xFFu);
+        if (clamped > 0u) {
+            std::memcpy(buf + 8u, opt, clamped);
+        }
+        (void)adhoc_hub_->send_adhoc_packet(dst_mac, adhoc_matching_.port, adhoc_matching_.port, buf, 8u + clamped);
+    };
+
+    // 2. Broadcast periodic HELLO advertisement when Matching is started in HOST (1) or PTP (3) mode
+    if (adhoc_matching_.used && adhoc_matching_.started &&
+        (adhoc_matching_.mode == 1 || adhoc_matching_.mode == 3) &&
+        adhoc_hub_->current_room_id() != 0u) {
+        if (adhoc_matching_.last_hello_vblank == 0u ||
+            display_.vblank_count >= adhoc_matching_.last_hello_vblank + 60u) {
+            adhoc_matching_.last_hello_vblank = display_.vblank_count;
+            static constexpr uint8_t kBcast[6]{0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu};
+            send_matching_pkt(kBcast, 1u /*HELLO*/, adhoc_matching_.hello_opt, adhoc_matching_.hello_opt_len);
+        }
+    }
+
+    // 3. Drain incoming hub packets: dispatch "P5AM" matching frames to callback, preserve raw PDP frames in ring!
+    auto invoke_matching_cb = [&](uint32_t event_id, const uint8_t mac[6], const uint8_t* opt, uint16_t opt_len) noexcept {
+        if (!adhoc_matching_.used || !adhoc_matching_.started || adhoc_matching_.callback_pc == 0u) return;
+        for (uint32_t i = 0u; i < 6u; ++i) (void)mem.write8(scratch_mac + i, mac[i]);
+        const uint16_t clamped = (opt && opt_len > 0u) ? ((opt_len <= 1024u) ? opt_len : 1024u) : 0u;
+        for (uint32_t i = 0u; i < clamped; ++i) (void)mem.write8(scratch_opt + i, opt[i]);
+        const core::AllegrexState orig_st = cpu.state();
+        cpu.state().set_reg(28u, adhoc_matching_.gp);
+        cpu.state().set_reg(29u, cb_stack);
+        (void)invoke_guest_callback(cpu.state(),
+                                    mem,
+                                    adhoc_matching_.callback_pc,
+                                    static_cast<uint32_t>(adhoc_matching_.id),
+                                    event_id,
+                                    scratch_mac,
+                                    clamped,
+                                    clamped > 0u ? scratch_opt : 0u);
+        cpu.state() = orig_st;
+    };
+
+    auto add_member = [&](const uint8_t mac[6]) noexcept {
+        for (uint32_t i = 0u; i < adhoc_matching_.member_count; ++i) {
+            if (std::memcmp(adhoc_matching_.members[i], mac, 6u) == 0) return;
+        }
+        if (adhoc_matching_.member_count < 8u) {
+            std::memcpy(adhoc_matching_.members[adhoc_matching_.member_count++], mac, 6u);
+        }
+    };
+
+    auto remove_member = [&](const uint8_t mac[6]) noexcept {
+        for (uint32_t i = 0u; i < adhoc_matching_.member_count; ++i) {
+            if (std::memcmp(adhoc_matching_.members[i], mac, 6u) == 0) {
+                for (uint32_t j = i + 1u; j < adhoc_matching_.member_count; ++j) {
+                    std::memcpy(adhoc_matching_.members[j - 1u], adhoc_matching_.members[j], 6u);
+                }
+                --adhoc_matching_.member_count;
+                return;
+            }
+        }
+    };
+
+    core::AdhocPacket pkt{};
+    for (int iter = 0; iter < 16 && adhoc_hub_->pop_adhoc_packet(pkt); ++iter) {
+        const bool is_matching =
+            adhoc_matching_.used && adhoc_matching_.started &&
+            pkt.dport == adhoc_matching_.port && pkt.len >= 8u &&
+            pkt.data[0] == 'P' && pkt.data[1] == '5' && pkt.data[2] == 'A' && pkt.data[3] == 'M';
+        if (is_matching) {
+            const uint8_t mtype = pkt.data[4];
+            const uint16_t olen = static_cast<uint16_t>(pkt.data[6]) | (static_cast<uint16_t>(pkt.data[7]) << 8u);
+            const uint16_t safe_len = (static_cast<size_t>(8u + olen) <= pkt.len) ? olen : static_cast<uint16_t>(pkt.len - 8u);
+            const uint8_t* opt_ptr = (safe_len > 0u) ? (pkt.data + 8u) : nullptr;
+            if (mtype == 1u) {          // HELLO -> PSP_ADHOC_MATCHING_EVENT_HELLO (1)
+                invoke_matching_cb(1u, pkt.src_mac, opt_ptr, safe_len);
+            } else if (mtype == 2u) {   // JOIN -> PSP_ADHOC_MATCHING_EVENT_JOIN (2)
+                invoke_matching_cb(2u, pkt.src_mac, opt_ptr, safe_len);
+            } else if (mtype == 3u) {   // ACCEPT -> ACCEPT (4) + ESTABLISHED (10)
+                add_member(pkt.src_mac);
+                invoke_matching_cb(4u, pkt.src_mac, opt_ptr, safe_len);
+                invoke_matching_cb(10u, pkt.src_mac, nullptr, 0u);
+            } else if (mtype == 4u) {   // CANCEL/REJECT -> REJECT (5)
+                remove_member(pkt.src_mac);
+                invoke_matching_cb(5u, pkt.src_mac, opt_ptr, safe_len);
+            } else if (mtype == 5u) {   // DATA -> DATA (7) + send DATA_ACK (6)
+                invoke_matching_cb(7u, pkt.src_mac, opt_ptr, safe_len);
+                send_matching_pkt(pkt.src_mac, 6u, nullptr, 0u);
+            } else if (mtype == 6u) {   // DATA_ACK -> DATA_CONFIRM (9)
+                invoke_matching_cb(9u, pkt.src_mac, nullptr, 0u);
+            } else if (mtype == 7u) {   // LEFT -> LEFT (3)
+                remove_member(pkt.src_mac);
+                invoke_matching_cb(3u, pkt.src_mac, nullptr, 0u);
+            }
+            continue;
+        }
+        // Raw PDP packet -> buffer for sceNetAdhocPdpRecv!
+        const uint32_t next_tail = (adhoc_pdp_rx_tail_ + 1u) % 16u;
+        if (next_tail == adhoc_pdp_rx_head_) {
+            adhoc_pdp_rx_head_ = (adhoc_pdp_rx_head_ + 1u) % 16u;
+        }
+        adhoc_pdp_rx_[adhoc_pdp_rx_tail_] = pkt;
+        adhoc_pdp_rx_tail_ = next_tail;
+    }
 }
 
 void PspHleKernel::handle_syscall(core::AllegrexState& st, core::PspMemory& mem, uint32_t code) noexcept {
@@ -4220,7 +4367,15 @@ bool PspHleKernel::dispatch_nid(core::AllegrexState& st,
             }
             if (nid == 0xDFE53E03u) {  // sceNetAdhocPdpRecv(id, srcMacAddr, portAddr, dataAddr, lenAddr, timeout, flag)
                 core::AdhocPacket pkt{};
-                if (adhoc_hub_ && adhoc_hub_->pop_adhoc_packet(pkt)) {
+                bool has_pkt = false;
+                if (adhoc_pdp_rx_head_ != adhoc_pdp_rx_tail_) {
+                    pkt = adhoc_pdp_rx_[adhoc_pdp_rx_head_];
+                    adhoc_pdp_rx_head_ = (adhoc_pdp_rx_head_ + 1u) % 16u;
+                    has_pkt = true;
+                } else if (adhoc_hub_ && adhoc_hub_->pop_adhoc_packet(pkt)) {
+                    has_pkt = true;
+                }
+                if (has_pkt) {
                     uint32_t cap = pkt.len;
                     if (t0 != 0u) {
                         const uint32_t guest_cap = mem.read32(t0);
@@ -4242,29 +4397,101 @@ bool PspHleKernel::dispatch_nid(core::AllegrexState& st,
             }
         }
         if (std::strcmp(lib, "sceNetAdhocctl") == 0) {
-            if (nid == 0x20B317A0u) {  // AddHandler
-                st.set_reg(2u, static_cast<uint32_t>(next_uid_++));
+            if (nid == 0x20B317A0u) {  // sceNetAdhocctlAddHandler(handler, userdata)
+                for (uint32_t i = 0u; i < 4u; ++i) {
+                    if (!adhoc_ctl_handlers_[i].used) {
+                        adhoc_ctl_handlers_[i].used = true;
+                        adhoc_ctl_handlers_[i].id = static_cast<int32_t>(i + 1u);
+                        adhoc_ctl_handlers_[i].pc = a0;
+                        adhoc_ctl_handlers_[i].userdata = a1;
+                        adhoc_ctl_handlers_[i].gp = st.reg(28u);
+                        adhoc_ctl_handlers_[i].pending_event = (adhoc_ctl_state_ == 1u) ? 1 : -1;
+                        st.set_reg(2u, static_cast<uint32_t>(adhoc_ctl_handlers_[i].id));
+                        return true;
+                    }
+                }
+                st.set_reg(2u, 0x80410B03u);
                 return true;
             }
-            if (nid == 0x0AD043EDu || nid == 0xEC0635C1u) {  // Connect / Create
+            if (nid == 0x6402490Bu) {  // sceNetAdhocctlDelHandler(id)
+                for (auto& h : adhoc_ctl_handlers_) {
+                    if (h.used && h.id == static_cast<int32_t>(a0)) h = AdhocCtlHandler{};
+                }
+                st.set_reg(2u, 0u);
+                return true;
+            }
+            if (nid == 0x0AD043EDu || nid == 0xEC0635C1u || nid == 0xA5C055CEu || nid == 0x1FF89745u) {
+                // Connect / Create / CreateEnterGameMode / JoinEnterGameMode
+                std::memset(adhoc_group_name_, 0, sizeof(adhoc_group_name_));
+                if (a0 != 0u) {
+                    for (uint32_t i = 0u; i < 8u && mem.is_valid_range(a0 + i, 1u); ++i) {
+                        const uint8_t ch = mem.read8(a0 + i);
+                        adhoc_group_name_[i] = static_cast<char>(ch);
+                        if (ch == 0u) break;
+                    }
+                }
                 if (adhoc_hub_) {
-                    const char* did = adhoc_hub_->current_room_disc_id()[0] ? adhoc_hub_->current_room_disc_id() : "P5BREW";
+                    const char* did = adhoc_hub_->current_room_disc_id()[0] ? adhoc_hub_->current_room_disc_id() : "PSP";
                     const char* ttl = adhoc_hub_->current_room_title()[0] ? adhoc_hub_->current_room_title() : did;
                     if (adhoc_hub_->current_room_id() == 0u) {
                         adhoc_hub_->host_or_join_room(did, ttl, 0u, 4u);
                     }
                 }
+                adhoc_ctl_state_ = 1u;
+                for (auto& h : adhoc_ctl_handlers_) {
+                    if (h.used) h.pending_event = 1;  // PSP_ADHOCCTL_EVENT_CONNECT
+                }
                 st.set_reg(2u, 0u);
                 return true;
             }
-            if (nid == 0x34401D65u) {  // Disconnect
-                if (adhoc_hub_) adhoc_hub_->leave_room();
+            if (nid == 0x34401D65u) {  // sceNetAdhocctlDisconnect
+                adhoc_ctl_state_ = 0u;
+                for (auto& h : adhoc_ctl_handlers_) {
+                    if (h.used) h.pending_event = 2;  // PSP_ADHOCCTL_EVENT_DISCONNECT
+                }
                 st.set_reg(2u, 0u);
                 return true;
             }
-            if (nid == 0x75ECD386u) {  // GetState(int* state)
-                const uint32_t state = (adhoc_hub_ && adhoc_hub_->current_room_id() != 0u) ? 1u : 0u;
+            if (nid == 0x75ECD386u) {  // sceNetAdhocctlGetState(int* state)
+                const uint32_t state = (adhoc_ctl_state_ != 0u || (adhoc_hub_ && adhoc_hub_->current_room_id() != 0u)) ? 1u : 0u;
                 if (a0 != 0u) (void)mem.write32(a0, state);
+                st.set_reg(2u, 0u);
+                return true;
+            }
+            if (nid == 0x8916C003u) {  // sceNetAdhocctlGetNameByAddr(mac, nickname_out)
+                if (a0 != 0u && a1 != 0u && adhoc_hub_) {
+                    uint8_t mac[6]{};
+                    for (uint32_t i = 0u; i < 6u; ++i) mac[i] = mem.read8(a0 + i);
+                    const char* nick = system_nickname_;
+                    const auto* peers = adhoc_hub_->peers();
+                    for (size_t i = 0u; i < adhoc_hub_->peer_count() && peers; ++i) {
+                        if (std::memcmp(peers[i].mac, mac, 6u) == 0 && peers[i].nickname[0] != '\0') {
+                            nick = peers[i].nickname;
+                            break;
+                        }
+                    }
+                    for (uint32_t i = 0u; i < 128u; ++i) (void)mem.write8(a1 + i, 0u);
+                    for (uint32_t i = 0u; i < 24u && nick[i] != '\0'; ++i) {
+                        (void)mem.write8(a1 + i, static_cast<uint8_t>(nick[i]));
+                    }
+                }
+                st.set_reg(2u, 0u);
+                return true;
+            }
+            if (nid == 0xDED9D28Eu) {  // sceNetAdhocctlGetParameter(SceNetAdhocctlParams* params)
+                if (a0 != 0u && mem.is_valid_range(a0, 148u)) {
+                    for (uint32_t i = 0u; i < 148u; i += 4u) (void)mem.write32(a0 + i, 0u);
+                    (void)mem.write32(a0 + 0u, 1u);  // channel 1
+                    for (uint32_t i = 0u; i < 8u && adhoc_group_name_[i] != '\0'; ++i) {
+                        (void)mem.write8(a0 + 4u + i, static_cast<uint8_t>(adhoc_group_name_[i]));
+                    }
+                    for (uint32_t i = 0u; i < 24u && system_nickname_[i] != '\0'; ++i) {
+                        (void)mem.write8(a0 + 12u + i, static_cast<uint8_t>(system_nickname_[i]));
+                    }
+                    if (adhoc_hub_) {
+                        for (uint32_t m = 0u; m < 6u; ++m) (void)mem.write8(a0 + 140u + m, adhoc_hub_->local_mac()[m]);
+                    }
+                }
                 st.set_reg(2u, 0u);
                 return true;
             }
@@ -4294,6 +4521,154 @@ bool PspHleKernel::dispatch_nid(core::AllegrexState& st,
                     }
                 }
                 if (a0 != 0u) (void)mem.write32(a0, write_n * kPeerStructSize);
+                st.set_reg(2u, 0u);
+                return true;
+            }
+        }
+        if (std::strcmp(lib, "sceNetAdhocMatching") == 0) {
+            auto send_match_wire = [&](const uint8_t dst_mac[6], uint8_t msg_type, uint32_t opt_len, uint32_t opt_va) noexcept {
+                if (!adhoc_hub_ || !adhoc_matching_.used || adhoc_matching_.port == 0u) return;
+                const uint16_t clamped = (opt_va != 0u && opt_len > 0u)
+                                             ? static_cast<uint16_t>((opt_len <= 1024u) ? opt_len : 1024u)
+                                             : 0u;
+                uint8_t buf[8u + 1024u]{};
+                buf[0] = 'P';
+                buf[1] = '5';
+                buf[2] = 'A';
+                buf[3] = 'M';
+                buf[4] = msg_type;
+                buf[5] = static_cast<uint8_t>(adhoc_matching_.mode & 0xFF);
+                buf[6] = static_cast<uint8_t>(clamped & 0xFFu);
+                buf[7] = static_cast<uint8_t>((clamped >> 8u) & 0xFFu);
+                for (uint32_t i = 0u; i < clamped; ++i) buf[8u + i] = mem.read8(opt_va + i);
+                (void)adhoc_hub_->send_adhoc_packet(dst_mac, adhoc_matching_.port, adhoc_matching_.port, buf, 8u + clamped);
+            };
+
+            if (nid == 0xCA5EDA6Fu) {  // sceNetAdhocMatchingCreate(mode, maxPeers, port, bufSize, hello, ping, init, msg, cb)
+                const uint32_t sp = st.reg(29u);
+                const uint32_t cb_pc = mem.is_valid_range(sp, 4u) ? mem.read32(sp) : 0u;
+                adhoc_matching_ = AdhocMatchingCtx{};
+                adhoc_matching_.used = true;
+                adhoc_matching_.started = false;
+                adhoc_matching_.id = 1;
+                adhoc_matching_.mode = static_cast<int32_t>(a0);
+                adhoc_matching_.max_peers = (a1 >= 2u && a1 <= 8u) ? static_cast<int32_t>(a1) : 4;
+                adhoc_matching_.port = static_cast<uint16_t>(a2 & 0xFFFFu);
+                adhoc_matching_.callback_pc = cb_pc;
+                adhoc_matching_.gp = st.reg(28u);
+                if (adhoc_hub_) {
+                    std::memcpy(adhoc_matching_.members[0], adhoc_hub_->local_mac(), 6u);
+                    adhoc_matching_.member_count = 1u;
+                }
+                st.set_reg(2u, static_cast<uint32_t>(adhoc_matching_.id));
+                return true;
+            }
+            if (nid == 0x93EF3843u) {  // sceNetAdhocMatchingStart(id, evPri, evStk, inPri, inStk, optLen, optData)
+                const uint32_t opt_len = st.reg(9u);   // $t1 (arg 5)
+                const uint32_t opt_va = st.reg(10u);   // $t2 (arg 6)
+                adhoc_matching_.started = true;
+                adhoc_matching_.last_hello_vblank = 0u;  // broadcast HELLO on next VBlank tick!
+                const uint16_t clamped = (opt_va != 0u && opt_len > 0u)
+                                             ? static_cast<uint16_t>((opt_len <= sizeof(adhoc_matching_.hello_opt)) ? opt_len : sizeof(adhoc_matching_.hello_opt))
+                                             : 0u;
+                adhoc_matching_.hello_opt_len = clamped;
+                for (uint32_t i = 0u; i < clamped; ++i) adhoc_matching_.hello_opt[i] = mem.read8(opt_va + i);
+                st.set_reg(2u, 0u);
+                return true;
+            }
+            if (nid == 0x32B156B3u || nid == 0xF16EAF4Fu) {  // Stop / Delete
+                if (adhoc_matching_.started) {
+                    static constexpr uint8_t kBcast[6]{0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu};
+                    send_match_wire(kBcast, 7u /*LEFT*/, 0u, 0u);
+                }
+                adhoc_matching_.started = false;
+                if (nid == 0xF16EAF4Fu) adhoc_matching_ = AdhocMatchingCtx{};
+                st.set_reg(2u, 0u);
+                return true;
+            }
+            if (nid == 0x5E3D4B79u) {  // sceNetAdhocMatchingSelectTarget(id, targetMac, optLen, optData)
+                if (a1 != 0u) {
+                    uint8_t tmac[6]{};
+                    for (uint32_t i = 0u; i < 6u; ++i) tmac[i] = mem.read8(a1 + i);
+                    const bool is_host = (adhoc_matching_.mode == 1);
+                    send_match_wire(tmac, is_host ? 3u /*ACCEPT*/ : 2u /*JOIN*/, a2, a3);
+                    if (is_host) {
+                        bool exists = false;
+                        for (uint32_t i = 0u; i < adhoc_matching_.member_count; ++i) {
+                            if (std::memcmp(adhoc_matching_.members[i], tmac, 6u) == 0) exists = true;
+                        }
+                        if (!exists && adhoc_matching_.member_count < 8u) {
+                            std::memcpy(adhoc_matching_.members[adhoc_matching_.member_count++], tmac, 6u);
+                        }
+                        // Host notifies itself ESTABLISHED (10)
+                        if (adhoc_matching_.callback_pc != 0u && active_cpu_ && !in_callback_) {
+                            const uint32_t scratch_mac = 0x08000000u + mem.main_ram_size() - 0xC00u;
+                            for (uint32_t i = 0u; i < 6u; ++i) (void)mem.write8(scratch_mac + i, tmac[i]);
+                            (void)invoke_guest_callback(st, mem, adhoc_matching_.callback_pc,
+                                                        static_cast<uint32_t>(adhoc_matching_.id), 10u /*ESTABLISHED*/, scratch_mac, 0u, 0u);
+                        }
+                    }
+                }
+                st.set_reg(2u, 0u);
+                return true;
+            }
+            if (nid == 0xEA3C6108u || nid == 0x8F5878ACu) {  // CancelTarget / CancelTargetWithOpt
+                if (a1 != 0u) {
+                    uint8_t tmac[6]{};
+                    for (uint32_t i = 0u; i < 6u; ++i) tmac[i] = mem.read8(a1 + i);
+                    send_match_wire(tmac, 4u /*CANCEL*/, (nid == 0x8F5878ACu) ? a2 : 0u, (nid == 0x8F5878ACu) ? a3 : 0u);
+                }
+                st.set_reg(2u, 0u);
+                return true;
+            }
+            if (nid == 0xF79472D7u) {  // sceNetAdhocMatchingSendData(id, targetMac, dataLen, data)
+                if (a1 != 0u && a2 > 0u && a3 != 0u) {
+                    uint8_t tmac[6]{};
+                    for (uint32_t i = 0u; i < 6u; ++i) tmac[i] = mem.read8(a1 + i);
+                    send_match_wire(tmac, 5u /*DATA*/, a2, a3);
+                }
+                st.set_reg(2u, 0u);
+                return true;
+            }
+            if (nid == 0xB58E61B7u) {  // sceNetAdhocMatchingSetHelloOpt(id, optLen, optData)
+                const uint16_t clamped = (a2 != 0u && a1 > 0u)
+                                             ? static_cast<uint16_t>((a1 <= sizeof(adhoc_matching_.hello_opt)) ? a1 : sizeof(adhoc_matching_.hello_opt))
+                                             : 0u;
+                adhoc_matching_.hello_opt_len = clamped;
+                for (uint32_t i = 0u; i < clamped; ++i) adhoc_matching_.hello_opt[i] = mem.read8(a2 + i);
+                st.set_reg(2u, 0u);
+                return true;
+            }
+            if (nid == 0xB5D96C2Au) {  // sceNetAdhocMatchingGetHelloOpt(id, optLenPtr, optData)
+                if (a1 != 0u && mem.is_valid_range(a1, 4u)) {
+                    const uint32_t cap = mem.read32(a1);
+                    const uint32_t n = (a2 != 0u && cap < adhoc_matching_.hello_opt_len) ? cap : adhoc_matching_.hello_opt_len;
+                    if (a2 != 0u) {
+                        for (uint32_t i = 0u; i < n; ++i) (void)mem.write8(a2 + i, adhoc_matching_.hello_opt[i]);
+                    }
+                    (void)mem.write32(a1, n);
+                }
+                st.set_reg(2u, 0u);
+                return true;
+            }
+            if (nid == 0xC58BCD9Eu) {  // sceNetAdhocMatchingGetMembers(id, buflenPtr, buf)
+                constexpr uint32_t kMemberSize = 12u;  // next(4) + mac(6) + pad(2)
+                const uint32_t total = adhoc_matching_.member_count * kMemberSize;
+                if (a2 == 0u) {
+                    if (a1 != 0u) (void)mem.write32(a1, total);
+                    st.set_reg(2u, 0u);
+                    return true;
+                }
+                uint32_t avail = total;
+                if (a1 != 0u) avail = mem.read32(a1);
+                const uint32_t n = (avail / kMemberSize < adhoc_matching_.member_count) ? (avail / kMemberSize) : adhoc_matching_.member_count;
+                for (uint32_t i = 0u; i < n; ++i) {
+                    const uint32_t base = a2 + i * kMemberSize;
+                    (void)mem.write32(base + 0u, (i + 1u < n) ? (base + kMemberSize) : 0u);
+                    for (uint32_t m = 0u; m < 6u; ++m) (void)mem.write8(base + 4u + m, adhoc_matching_.members[i][m]);
+                    (void)mem.write16(base + 10u, 0u);
+                }
+                if (a1 != 0u) (void)mem.write32(a1, n * kMemberSize);
                 st.set_reg(2u, 0u);
                 return true;
             }
