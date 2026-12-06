@@ -254,7 +254,7 @@ P5_TEST(rdna2_shaders_and_shell_prerendered_backdrop) {
     P5_EXPECT_TRUE(kKernel_blit_linear_to_ps5_tiled.isa_dword_count > 16u);
     P5_EXPECT_EQ(kKernel_blit_linear_to_ps5_tiled.group_x, 8u);
     P5_EXPECT_EQ(kKernel_blit_linear_to_ps5_tiled.group_y, 8u);
-    P5_EXPECT_EQ(kKernel_blit_linear_to_ps5_tiled.kernarg_size, 24u);
+    P5_EXPECT_EQ(kKernel_blit_linear_to_ps5_tiled.kernarg_size, 32u);
 
     P5_EXPECT_TRUE(kKernel_psp_present_upscale_tiled.isa_dword_count > 64u);
     P5_EXPECT_EQ(kKernel_psp_present_upscale_tiled.group_x, 8u);

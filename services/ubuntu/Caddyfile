@@ -1,0 +1,42 @@
+# P5PSP Production Reverse Proxy (Caddy 2)
+#
+# Default (LAN / IP without domain):
+#   SITE_DOMAIN=:80
+#
+# Custom Domain with automatic Let's Encrypt HTTPS:
+#   SITE_DOMAIN=p5psp.yourdomain.com
+#   (Optional: add `{ email you@yourdomain.com }` global block for ACME expiry notices)
+
+{$SITE_DOMAIN::80} {
+	encode zstd gzip
+
+	header {
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "SAMEORIGIN"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+	}
+
+	# Unbuffered SSE stream for real-time PS5 lobbies & Discord sync
+	handle /api/events {
+		reverse_proxy hub-server:8080 {
+			flush_interval -1
+			header_up X-Real-IP {remote_host}
+		}
+	}
+
+	# API + Website + .ffpfsc releases
+	handle {
+		reverse_proxy hub-server:8080 {
+			header_up X-Real-IP {remote_host}
+		}
+	}
+
+	log {
+		output file /var/log/caddy/access.log {
+			roll_size 25mb
+			roll_keep 5
+			roll_keep_for 168h
+		}
+	}
+}

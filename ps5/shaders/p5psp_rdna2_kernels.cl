@@ -5,15 +5,20 @@
 typedef unsigned int u32;
 typedef unsigned long u64;
 
-inline u32 ps5_tiled_dword_offset(u32 x, u32 y) {
-    // Verified pixel-exact PS5 VideoOut 1920x1080 RGBA8 4x4 macro-tile addressing (64 KiB macro-tiles).
-    // Matches y_tile_blk/y_tile_xor/g_x_blk/g_x_xor in src/platform/ps5/ps5_video_smoke.cpp.
-    const u32 y_blk = (y >> 7) * (15u << 16);
+inline u32 ps5_tiled_dword_offset_w(u32 x, u32 y, u32 dst_w) {
+    // Verified pixel-exact PS5 VideoOut RGBA8 4x4 macro-tile addressing (64 KiB = 128x128 macro-tiles).
+    // Supports both 1920x1080 (15 tiles/row) and Native 4K 3840x2160 (30 tiles/row).
+    const u32 tiles_x = dst_w >> 7;
+    const u32 y_blk = (y >> 7) * (tiles_x << 16);
     const u32 y_xor = ((y << 4) & 0x70u) ^ ((y << 5) & 0xF00u) ^ ((y << 9) & 0x1000u) ^ ((y << 8) & 0x4000u);
     const u32 x_blk = (x >> 7) << 16;
     const u32 x_xor = ((x << 2) & 0xCu) ^ ((x << 5) & 0x380u) ^ ((x << 4) & 0x400u) ^
                       ((x << 6) & 0x800u) ^ ((x << 9) & 0xA000u);
     return (y_blk + x_blk + (y_xor ^ x_xor)) >> 2;
+}
+
+inline u32 ps5_tiled_dword_offset(u32 x, u32 y) {
+    return ps5_tiled_dword_offset_w(x, y, 1920u);
 }
 
 inline u32 sample_bilinear_rgba(const global u32* src, u32 sw, u32 sh, u32 stride, u32 fx8, u32 fy8) {
@@ -230,13 +235,13 @@ kernel void xmb_backdrop_1080p(global u32* dst,
     }
 
     if ((flags & 2u) != 0u) {
-        dst[ps5_tiled_dword_offset(x, y)] = col;
+        dst[ps5_tiled_dword_offset_w(x, y, dst_w)] = col;
     } else {
         dst[y * dst_w + x] = col;
     }
 }
 
-// Kernel 1b: RDNA2 Frosted-Glass Half-Res Horizontal Gaussian Blur (1920x1080 -> 960x540).
+// Kernel 1b: RDNA2 Frosted-Glass Horizontal Gaussian Blur (1920x1080 or Native 4K 3840x2160 -> 960x540).
 // Supports both linear RGBA8888 (ui_linear_fb) and PS5 RDNA2-tiled VideoOut frames (Control Center!).
 __attribute__((reqd_work_group_size(8, 8, 1)))
 kernel void ui_blur_downsample_h(global u32* dst_half,
@@ -246,23 +251,25 @@ kernel void ui_blur_downsample_h(global u32* dst_half,
                                  u32 src_is_tiled) {
     const u32 hx = __builtin_amdgcn_workgroup_id_x() * 8u + __builtin_amdgcn_workitem_id_x();
     const u32 hy = __builtin_amdgcn_workgroup_id_y() * 8u + __builtin_amdgcn_workitem_id_y();
-    const u32 hw = src_w >> 1;
-    const u32 hh = src_h >> 1;
+    const u32 step = (src_w >= 3840u) ? 4u : 2u;
+    const u32 hw = (src_w >= 3840u) ? (src_w >> 2) : (src_w >> 1);
+    const u32 hh = (src_h >= 2160u) ? (src_h >> 2) : (src_h >> 1);
     if (hx >= hw || hy >= hh) return;
 
-    // 9-tap wide Gaussian kernel spanning +-16 full-res pixels horizontally (sum of weights = 256)
+    // 9-tap wide Gaussian kernel spanning +-16 logical pixels horizontally (sum of weights = 256)
+    const int scale = (src_w >= 3840u) ? 2 : 1;
     const int offs[9] = {-16, -12, -8, -4, 0, 4, 8, 12, 16};
     const u32 wts[9] = {8u, 18u, 32u, 46u, 48u, 46u, 32u, 18u, 8u};
-    const int cx = (int)(hx * 2u);
-    const u32 cy = hy * 2u;
+    const int cx = (int)(hx * step);
+    const u32 cy = hy * step;
     const int max_x = (int)src_w - 1;
 
     u32 sr = 0u, sg = 0u, sb = 0u;
     for (int i = 0; i < 9; ++i) {
-        int sx = cx + offs[i];
+        int sx = cx + offs[i] * scale;
         if (sx < 0) sx = 0;
         if (sx > max_x) sx = max_x;
-        const u32 px = (src_is_tiled != 0u) ? src_full[ps5_tiled_dword_offset((u32)sx, cy)]
+        const u32 px = (src_is_tiled != 0u) ? src_full[ps5_tiled_dword_offset_w((u32)sx, cy, src_w)]
                                             : src_full[cy * src_w + (u32)sx];
         const u32 wt = wts[i];
         sr += (px & 0xFFu) * wt;
@@ -312,16 +319,26 @@ kernel void ui_blur_v(global u32* dst_half,
     dst_half[hy * half_w + hx] = 0xFF000000u | ((u32)b << 16) | ((u32)g << 8) | (u32)r;
 }
 
-// Kernel 1: Linear 1920x1080 RGBA8888 -> PS5 VideoOut 4x4 RDNA2-Tiled Blitter.
+// Kernel 1: Linear 1920x1080 RGBA8888 -> PS5 VideoOut 4x4 RDNA2-Tiled Blitter (supports 1080p & Native 4K 3840x2160!).
 __attribute__((reqd_work_group_size(8, 8, 1)))
 kernel void blit_linear_to_ps5_tiled(global u32* dst_tiled,
                                      const global u32* src_linear,
                                      u32 dst_w,
-                                     u32 dst_h) {
+                                     u32 dst_h,
+                                     u32 src_w,
+                                     u32 src_h) {
     const u32 x = __builtin_amdgcn_workgroup_id_x() * 8u + __builtin_amdgcn_workitem_id_x();
     const u32 y = __builtin_amdgcn_workgroup_id_y() * 8u + __builtin_amdgcn_workitem_id_y();
     if (x >= dst_w || y >= dst_h) return;
-    dst_tiled[ps5_tiled_dword_offset(x, y)] = src_linear[y * dst_w + x];
+    u32 col;
+    if (dst_w == src_w && dst_h == src_h) {
+        col = src_linear[y * src_w + x];
+    } else {
+        const u32 fx8 = (x * ((src_w - 1u) << 8)) / (dst_w - 1u);
+        const u32 fy8 = (y * ((src_h - 1u) << 8)) / (dst_h - 1u);
+        col = sample_bilinear_rgba(src_linear, src_w, src_h, src_w, fx8, fy8);
+    }
+    dst_tiled[ps5_tiled_dword_offset_w(x, y, dst_w)] = col;
 }
 
 // Kernel 2: Hardware-Accelerated PSP Gameplay Upscaler + Live Presentation Shaders -> PS5 VideoOut RDNA2-Tiled.
@@ -350,7 +367,7 @@ kernel void psp_present_upscale_tiled(global u32* dst_tiled,
     const int in_vp = (x >= vp_x && x < (vp_x + vp_w) && y >= vp_y && y < (vp_y + vp_h));
     if (!in_vp) {
         if ((flags & 4u) != 0u) return;
-        dst_tiled[ps5_tiled_dword_offset(x, y)] = 0xFF000000u;
+        dst_tiled[ps5_tiled_dword_offset_w(x, y, dst_w)] = 0xFF000000u;
         return;
     }
 
@@ -400,7 +417,7 @@ kernel void psp_present_upscale_tiled(global u32* dst_tiled,
         if (b > 255u) b = 255u;
         col = 0xFF000000u | (b << 16) | (g << 8) | r;
     }
-    dst_tiled[ps5_tiled_dword_offset(x, y)] = col;
+    dst_tiled[ps5_tiled_dword_offset_w(x, y, dst_w)] = col;
 }
 
 // ============================================================================
@@ -902,6 +919,7 @@ kernel void ge_rasterize_hd_tiles(global u32* fb,
                 u32 vert_abgr;
                 float u_tex = 0.0f;
                 float v_tex = 0.0f;
+                u32 ssaa_cov = 4u;
 
                 if (kind == 1u) {
                     z16 = cz_tl & 0xFFFFu;
@@ -924,9 +942,44 @@ kernel void ge_rasterize_hd_tiles(global u32* fb,
                     const float e1 = p->e1_init + dx * p->a1 + dy * p->b1;
                     const float e2 = p->e2_init + dx * p->a2 + dy * p->b2;
                     const u32 tlm = (cz_tl >> 16) & 0xFFu;
-                    if (((tlm & 1u) ? (e0 < 0.0f) : (e0 <= 0.0f)) ||
-                        ((tlm & 2u) ? (e1 < 0.0f) : (e1 <= 0.0f)) ||
-                        ((tlm & 4u) ? (e2 < 0.0f) : (e2 <= 0.0f))) {
+                    // On-chip 8K-class (7680x4352) 2x2 Rotated-Grid Supersampling (RGSS) for 3D geometry
+                    // at Native 4K (3840w): evaluates 4 sub-samples per 4K pixel strictly in VGPRs with
+                    // zero extra VRAM allocation! Interior pixels take the zero-overhead cov==4 fast path.
+                    if (dst_w >= 3840u && (fl & 0x02u) != 0u && !ablend && !stencil_en && !atest) {
+                        u32 cov = 0u;
+                        const float s0x = -0.125f, s0y = -0.375f;
+                        const float s1x =  0.375f, s1y = -0.125f;
+                        const float s2x =  0.125f, s2y =  0.375f;
+                        const float s3x = -0.375f, s3y =  0.125f;
+                        const float e0_0 = e0 + s0x * p->a0 + s0y * p->b0;
+                        const float e1_0 = e1 + s0x * p->a1 + s0y * p->b1;
+                        const float e2_0 = e2 + s0x * p->a2 + s0y * p->b2;
+                        if (((tlm & 1u) ? (e0_0 >= 0.0f) : (e0_0 > 0.0f)) &&
+                            ((tlm & 2u) ? (e1_0 >= 0.0f) : (e1_0 > 0.0f)) &&
+                            ((tlm & 4u) ? (e2_0 >= 0.0f) : (e2_0 > 0.0f))) ++cov;
+                        const float e0_1 = e0 + s1x * p->a0 + s1y * p->b0;
+                        const float e1_1 = e1 + s1x * p->a1 + s1y * p->b1;
+                        const float e2_1 = e2 + s1x * p->a2 + s1y * p->b2;
+                        if (((tlm & 1u) ? (e0_1 >= 0.0f) : (e0_1 > 0.0f)) &&
+                            ((tlm & 2u) ? (e1_1 >= 0.0f) : (e1_1 > 0.0f)) &&
+                            ((tlm & 4u) ? (e2_1 >= 0.0f) : (e2_1 > 0.0f))) ++cov;
+                        const float e0_2 = e0 + s2x * p->a0 + s2y * p->b0;
+                        const float e1_2 = e1 + s2x * p->a1 + s2y * p->b1;
+                        const float e2_2 = e2 + s2x * p->a2 + s2y * p->b2;
+                        if (((tlm & 1u) ? (e0_2 >= 0.0f) : (e0_2 > 0.0f)) &&
+                            ((tlm & 2u) ? (e1_2 >= 0.0f) : (e1_2 > 0.0f)) &&
+                            ((tlm & 4u) ? (e2_2 >= 0.0f) : (e2_2 > 0.0f))) ++cov;
+                        const float e0_3 = e0 + s3x * p->a0 + s3y * p->b0;
+                        const float e1_3 = e1 + s3x * p->a1 + s3y * p->b1;
+                        const float e2_3 = e2 + s3x * p->a2 + s3y * p->b2;
+                        if (((tlm & 1u) ? (e0_3 >= 0.0f) : (e0_3 > 0.0f)) &&
+                            ((tlm & 2u) ? (e1_3 >= 0.0f) : (e1_3 > 0.0f)) &&
+                            ((tlm & 4u) ? (e2_3 >= 0.0f) : (e2_3 > 0.0f))) ++cov;
+                        if (cov == 0u) continue;
+                        ssaa_cov = cov;
+                    } else if (((tlm & 1u) ? (e0 < 0.0f) : (e0 <= 0.0f)) ||
+                               ((tlm & 2u) ? (e1 < 0.0f) : (e1 <= 0.0f)) ||
+                               ((tlm & 4u) ? (e2 < 0.0f) : (e2 <= 0.0f))) {
                         continue;
                     }
                     float zf = p->z_init + dx * p->dz_dx + dy * p->dz_dy;
@@ -1009,11 +1062,19 @@ kernel void ge_rasterize_hd_tiles(global u32* fb,
                     continue;
                 }
 
-                if (ztest && !zmask) {
+                if (ztest && !zmask && ssaa_cov >= 2u) {
                     cur_z = z16;
                 }
-                const u32 out_col = ablend ? ge_apply_alpha_blend(frag, cur_col, std_blend, p->alpha_blend, p->blend_fix_a, p->blend_fix_b)
-                                           : frag;
+                u32 out_col = ablend ? ge_apply_alpha_blend(frag, cur_col, std_blend, p->alpha_blend, p->blend_fix_a, p->blend_fix_b)
+                                     : frag;
+                if (ssaa_cov < 4u) {
+                    const u32 wt = ssaa_cov << 6;  // 64, 128, or 192 out of 256
+                    const u32 iwt = 256u - wt;
+                    const u32 rr = ((out_col & 0xFFu) * wt + (cur_col & 0xFFu) * iwt) >> 8;
+                    const u32 rg = (((out_col >> 8) & 0xFFu) * wt + ((cur_col >> 8) & 0xFFu) * iwt) >> 8;
+                    const u32 rb = (((out_col >> 16) & 0xFFu) * wt + ((cur_col >> 16) & 0xFFu) * iwt) >> 8;
+                    out_col = (cur_col & 0xFF000000u) | (rb << 16) | (rg << 8) | rr;
+                }
                 cur_col = (pmsk == 0u) ? out_col : ((cur_col & pmsk) | (out_col & ~pmsk));
             }
         }

@@ -96,13 +96,19 @@ namespace {
 
 constexpr unsigned kFrameWidth = 1920u;
 constexpr unsigned kFrameHeight = 1080u;
-constexpr std::size_t kFrameBytes = 0x1000000u;
-constexpr std::size_t kActiveFrameBytes = 0x870000u;  // 9 x 15 64KiB macro-tiles covering 1920x1080
-constexpr std::size_t kMemoryBytes = kFrameBytes * 2u;
+constexpr unsigned kVideo4kWidth = 3840u;
+constexpr unsigned kVideo4kHeight = 2160u;
+constexpr std::size_t kFrameBytes = 0x2000000u;        // 32 MiB per buffer (fits Native 4K 30x17 64KiB tiles = 0x1FE0000)
+constexpr std::size_t kActiveFrameBytes = 0x870000u;   // 9 x 15 64KiB macro-tiles covering 1920x1080
+constexpr std::size_t kMemoryBytes = kFrameBytes * 2u; // 64 MiB double-buffered WC_GARLIC VideoOut
 constexpr std::size_t kMemoryAlign = 0x200000u;
 constexpr int kMemTypeWcGarlic = 3;
 constexpr int kMapProtRwGpu = 0x33;
 constexpr std::uint64_t kPixelFormatRgba8Srgb = UINT64_C(0x8000000022000000);
+
+unsigned g_video_w = kFrameWidth;
+unsigned g_video_h = kFrameHeight;
+bool g_is_4k_videoout = false;
 
 // Keep large emulator/blitter state in BSS instead of the PS5 main thread stack.
 p5psp::hle::PspHleKernel g_hle{};
@@ -294,6 +300,16 @@ struct SelfTestReport {
 
 [[nodiscard]] constexpr std::uint32_t y_tile_xor(unsigned y) noexcept {
     return ((y << 4) & 0x70u) ^ ((y << 5) & 0xf00u) ^ ((y << 9) & 0x1000u) ^ ((y << 8) & 0x4000u);
+}
+
+[[nodiscard]] inline std::size_t ps5_tiled_byte_offset_live(unsigned x, unsigned y) noexcept {
+    const std::uint32_t blocks_per_row = (g_video_w + 127u) >> 7;
+    const std::uint32_t yb = ((y >> 7) * blocks_per_row) << 16;
+    const std::uint32_t yx = y_tile_xor(y);
+    const std::uint32_t xb = (x >> 7) << 16;
+    const std::uint32_t xx = ((x << 2) & 0xcu) ^ ((x << 5) & 0x380u) ^ ((x << 4) & 0x400u) ^
+                             ((x << 6) & 0x800u) ^ ((x << 9) & 0xa000u);
+    return static_cast<std::size_t>(yb + xb + (yx ^ xx));
 }
 
 void init_tile_lut() noexcept {
@@ -726,7 +742,14 @@ void apply_render_mode(p5psp::gpu::PspGe& ge, RenderMode mode) noexcept {
         case RenderMode::Hd15x: (void)ge.set_hd_scale(3u, 2u); break;
         case RenderMode::Hd2x: (void)ge.set_hd_scale(2u, 1u); break;
         case RenderMode::Native1x: (void)ge.set_hd_scale(1u, 1u); break;
-        case RenderMode::Hd4x: (void)ge.set_hd_scale(4u, 1u); break;
+        case RenderMode::Hd4x:
+            if (g_is_4k_videoout && g_rdna2_gpu.ready()) {
+                // Native 4K (3840x2176 = 8x PSP) + On-Chip 8K-Class (7680x4352) 2x2 RGSS Supersampling!
+                (void)ge.set_hd_scale(8u, 1u);
+            } else {
+                (void)ge.set_hd_scale(4u, 1u);
+            }
+            break;
     }
 }
 
@@ -735,7 +758,7 @@ const char* render_mode_tag(RenderMode mode) noexcept {
         case RenderMode::Hd15x: return "HD1.5X";
         case RenderMode::Hd2x: return "HD2X";
         case RenderMode::Native1x: return "1XPAR";
-        case RenderMode::Hd4x: return "HD4X";
+        case RenderMode::Hd4x: return g_is_4k_videoout ? "4K/8K-SSAA" : "HD4X";
     }
     return "HD4X";
 }
@@ -925,20 +948,26 @@ void blit_hd_to_1080p_parallel(std::uint32_t* ps5_fb, const std::uint32_t* hd_pi
 
 void blit_linear_1080p_to_ps5_tiled_parallel(std::uint32_t* ps5_fb, const std::uint32_t* linear_src) noexcept;
 
-// Capture a clean 480x272 PNG screenshot from the live 1920x1080 RDNA2-tiled PS5 VideoOut buffer.
-bool capture_gameplay_screenshot(const std::uint32_t* front_tiled_1080p,
+void present_ui_linear_to_videoout(std::uint32_t* back_ptr, const std::uint32_t* linear_1080p) noexcept {
+    if (g_rdna2_gpu.ready() && g_rdna2_gpu.blit_ui_linear_to_ps5_tiled(back_ptr, linear_1080p)) {
+        return;
+    }
+    blit_linear_1080p_to_ps5_tiled_parallel(back_ptr, linear_1080p);
+    flush_range_parallel(back_ptr, kActiveFrameBytes);
+}
+
+// Capture a clean 480x272 PNG screenshot from the live RDNA2-tiled PS5 VideoOut buffer (1080p or 4K).
+bool capture_gameplay_screenshot(const std::uint32_t* front_tiled,
                                  const char* disc_id,
                                  char* out_name,
                                  std::size_t out_cap) noexcept {
-    if (!g_os || !front_tiled_1080p) return false;
-    const auto* src_bytes = reinterpret_cast<const std::uint8_t*>(front_tiled_1080p);
+    if (!g_os || !front_tiled) return false;
+    const auto* src_bytes = reinterpret_cast<const std::uint8_t*>(front_tiled);
     for (std::uint32_t sy = 0u; sy < ConsoleOsRuntime::kShotH; ++sy) {
-        const unsigned y = (sy * kFrameHeight) / ConsoleOsRuntime::kShotH;
-        const std::uint32_t yb = y_tile_blk(y);
-        const std::uint32_t yx = y_tile_xor(y);
+        const unsigned y = (sy * g_video_h) / ConsoleOsRuntime::kShotH;
         for (std::uint32_t sx = 0u; sx < ConsoleOsRuntime::kShotW; ++sx) {
-            const unsigned x = (sx * kFrameWidth) / ConsoleOsRuntime::kShotW;
-            const std::size_t off = static_cast<std::size_t>(yb + g_x_blk[x] + (yx ^ g_x_xor[x]));
+            const unsigned x = (sx * g_video_w) / ConsoleOsRuntime::kShotW;
+            const std::size_t off = ps5_tiled_byte_offset_live(x, y);
             g_os->shot_capture_rgba[sy * ConsoleOsRuntime::kShotW + sx] =
                 (*reinterpret_cast<const std::uint32_t*>(src_bytes + off)) | 0xFF000000u;
         }
@@ -1066,15 +1095,13 @@ bool run_ingame_pause_overlay(int video,
                 g_os->control_center.set_status_message("Screenshot capture failed", p5psp::ui::theme::kAccentRose);
             }
         } else if (st.action == p5psp::ui::ControlCenterAction::SaveState) {
-            // Capture 160x90 RGBA thumbnail directly from the frozen live PS5 frame!
+            // Capture 160x90 RGBA thumbnail directly from the frozen live PS5 frame (1080p or 4K)!
             const auto* src_bytes = reinterpret_cast<const std::uint8_t*>(frozen_front);
             for (std::uint32_t ty = 0u; ty < p5psp::core::kSaveStateThumbH; ++ty) {
-                const unsigned y = (ty * kFrameHeight) / p5psp::core::kSaveStateThumbH;
-                const std::uint32_t yb = y_tile_blk(y);
-                const std::uint32_t yx = y_tile_xor(y);
+                const unsigned y = (ty * g_video_h) / p5psp::core::kSaveStateThumbH;
                 for (std::uint32_t tx = 0u; tx < p5psp::core::kSaveStateThumbW; ++tx) {
-                    const unsigned x = (tx * kFrameWidth) / p5psp::core::kSaveStateThumbW;
-                    const std::size_t off = static_cast<std::size_t>(yb + g_x_blk[x] + (yx ^ g_x_xor[x]));
+                    const unsigned x = (tx * g_video_w) / p5psp::core::kSaveStateThumbW;
+                    const std::size_t off = ps5_tiled_byte_offset_live(x, y);
                     g_os->state_capture_thumb[ty * p5psp::core::kSaveStateThumbW + tx] =
                         (*reinterpret_cast<const std::uint32_t*>(src_bytes + off)) | 0xFF000000u;
                 }
@@ -1115,8 +1142,7 @@ bool run_ingame_pause_overlay(int video,
         wait_until_flip_complete(video);
         const std::uint32_t back_buf = 1u - active_buf;
         std::uint32_t* back_ptr = (back_buf == 0u) ? frame0 : frame1;
-        blit_linear_1080p_to_ps5_tiled_parallel(back_ptr, g_os->ui_shadow_fb);
-        flush_range_parallel(back_ptr, kActiveFrameBytes);
+        present_ui_linear_to_videoout(back_ptr, g_os->ui_shadow_fb);
         if (sceVideoOutSubmitFlip(video, static_cast<std::int32_t>(back_buf), 1, flip_arg++) == 0) {
             active_buf = back_buf;
         }
@@ -1306,8 +1332,7 @@ bool ps5_in_game_osk_dialog(const char* prompt_title,
         wait_until_flip_complete(ctx->video);
         const std::uint32_t back_buf = 1u - *ctx->active_buf;
         std::uint32_t* back_ptr = (back_buf == 0u) ? ctx->frame0 : ctx->frame1;
-        blit_linear_1080p_to_ps5_tiled_parallel(back_ptr, g_os->ui_shadow_fb);
-        flush_range_parallel(back_ptr, kActiveFrameBytes);
+        present_ui_linear_to_videoout(back_ptr, g_os->ui_shadow_fb);
         if (sceVideoOutSubmitFlip(ctx->video, static_cast<std::int32_t>(back_buf), 1, (*ctx->flip_arg)++) == 0) {
             *ctx->active_buf = back_buf;
         }
@@ -1455,8 +1480,7 @@ bool ps5_in_game_save_picker_dialog(p5psp::hle::HleSavePickerKind kind,
         wait_until_flip_complete(ctx->video);
         const std::uint32_t back_buf = 1u - *ctx->active_buf;
         std::uint32_t* back_ptr = (back_buf == 0u) ? ctx->frame0 : ctx->frame1;
-        blit_linear_1080p_to_ps5_tiled_parallel(back_ptr, g_os->ui_shadow_fb);
-        flush_range_parallel(back_ptr, kActiveFrameBytes);
+        present_ui_linear_to_videoout(back_ptr, g_os->ui_shadow_fb);
         if (sceVideoOutSubmitFlip(ctx->video, static_cast<std::int32_t>(back_buf), 1, (*ctx->flip_arg)++) == 0) {
             *ctx->active_buf = back_buf;
         }
@@ -1649,7 +1673,9 @@ void run_live_hle_loop(int video,
             const std::uint32_t hd_h = g_hle.ge().hd_height();
 
             if ((chrome_dirty & buf_bit) != 0u) {
-                fill_rect(back_ptr, 0u, 0u, kFrameWidth, kFrameHeight, rgba(0, 0, 0));
+                if (!g_is_4k_videoout) {
+                    fill_rect(back_ptr, 0u, 0u, kFrameWidth, kFrameHeight, rgba(0, 0, 0));
+                }
                 chrome_dirty &= static_cast<std::uint8_t>(~buf_bit);
             }
 
@@ -1663,8 +1689,8 @@ void run_live_hle_loop(int video,
                     p5psp::gpu::PspGe::kHdWidth,
                     0u,
                     0u,
-                    kFrameWidth,
-                    kFrameHeight,
+                    g_video_w,
+                    g_video_h,
                     true,
                     false,
                     false,
@@ -1672,12 +1698,22 @@ void run_live_hle_loop(int video,
                     game_cfg.display_shader);
             }
             if (!gpu_presented) {
-                if (hd_fb) {
-                    blit_hd_to_1080p_parallel(back_ptr, hd_fb, hd_w);
+                if (g_is_4k_videoout && g_rdna2_gpu.ready()) {
+                    // Fallback 1x PSP VRAM -> RDNA2 4K tiled upscale when no HD slot exists yet (e.g. direct CPU VRAM write)
+                    static std::uint32_t s_vram_rgba[p5psp::gpu::PspGe::kScreenWidth * p5psp::gpu::PspGe::kScreenHeight]{};
+                    p5psp::gpu::PspGe::render_to_rgba480x272(
+                        mem, g_hle.display().framebuf_addr, g_hle.display().buffer_width, g_hle.display().pixel_format, s_vram_rgba);
+                    (void)g_rdna2_gpu.present_psp_frame_to_videoout(
+                        back_ptr, s_vram_rgba, p5psp::gpu::PspGe::kScreenWidth, p5psp::gpu::PspGe::kScreenHeight,
+                        p5psp::gpu::PspGe::kScreenWidth, 0u, 0u, g_video_w, g_video_h, true, false, false, false, game_cfg.display_shader);
                 } else {
-                    blit_psp_4x_fullscreen_smooth(back_ptr, mem, g_hle.display());
+                    if (hd_fb) {
+                        blit_hd_to_1080p_parallel(back_ptr, hd_fb, hd_w);
+                    } else {
+                        blit_psp_4x_fullscreen_smooth(back_ptr, mem, g_hle.display());
+                    }
+                    flush_range_parallel(back_ptr, kActiveFrameBytes);
                 }
-                flush_range_parallel(back_ptr, kActiveFrameBytes);
             }
 
             const std::uint64_t t2 = p5psp::platform::monotonic_time_us();
@@ -1685,7 +1721,7 @@ void run_live_hle_loop(int video,
             avg_blit_us = (played_frames == 1u) ? blit_us : ((avg_blit_us * 7u + blit_us) >> 3);
 
             // SteamOS-style Live Performance HUD (drawn cleanly in top-left corner when enabled)
-            if (game_cfg.perf_hud_mode > 0u && g_os) {
+            if (game_cfg.perf_hud_mode > 0u && g_os && !g_is_4k_videoout) {
                 float ordered_hist[60]{};
                 for (std::size_t k = 0u; k < 60u; ++k) {
                     ordered_hist[k] = frame_ms_hist[(frame_ms_pos + k) % 60u];
@@ -3088,10 +3124,28 @@ int main() {
     }};
     VideoAttribute attr{};
     (void)sceVideoOutSetFlipRate(video, 0);
-    sceVideoOutSetBufferAttribute2(&attr, kPixelFormatRgba8Srgb, 0, kFrameWidth, kFrameHeight, 0, 0, 0);
-
-    if (sceVideoOutRegisterBuffers2(video, 0, 0, buffers.data(), 2, &attr, 0, nullptr) < 0) {
-        halt_forever("P5PSP: register buffers failed");
+    bool registered_video = false;
+    if (g_rdna2_gpu.ready()) {
+        sceVideoOutSetBufferAttribute2(&attr, kPixelFormatRgba8Srgb, 0, kVideo4kWidth, kVideo4kHeight, 0, 0, 0);
+        if (sceVideoOutRegisterBuffers2(video, 0, 0, buffers.data(), 2, &attr, 0, nullptr) >= 0) {
+            g_video_w = kVideo4kWidth;
+            g_video_h = kVideo4kHeight;
+            g_is_4k_videoout = true;
+            g_rdna2_gpu.set_videoout_dimensions(kVideo4kWidth, kVideo4kHeight);
+            registered_video = true;
+            p5psp::platform::log_info("VideoOut: Native 4K (3840x2160) LIVE + 8K-Class On-Chip RDNA2 RGSS!");
+        }
+    }
+    if (!registered_video) {
+        g_video_w = kFrameWidth;
+        g_video_h = kFrameHeight;
+        g_is_4k_videoout = false;
+        g_rdna2_gpu.set_videoout_dimensions(kFrameWidth, kFrameHeight);
+        sceVideoOutSetBufferAttribute2(&attr, kPixelFormatRgba8Srgb, 0, kFrameWidth, kFrameHeight, 0, 0, 0);
+        if (sceVideoOutRegisterBuffers2(video, 0, 0, buffers.data(), 2, &attr, 0, nullptr) < 0) {
+            halt_forever("P5PSP: register buffers failed");
+        }
+        p5psp::platform::log_info("VideoOut: 1080p (1920x1080) active (4K fallback)");
     }
 
     std::array<p5psp::platform::GameEntry, p5psp::ui::UiShell::kMaxGames> games{};
@@ -3434,8 +3488,7 @@ int main() {
         wait_until_flip_complete(video);
         const std::uint32_t back_buf = 1u - active_buf;
         std::uint32_t* back_ptr = (back_buf == 0u) ? frame0 : frame1;
-        blit_linear_1080p_to_ps5_tiled_parallel(back_ptr, ui_linear_fb);
-        flush_range_parallel(back_ptr, kActiveFrameBytes);
+        present_ui_linear_to_videoout(back_ptr, ui_linear_fb);
         const std::uint64_t t_ui2 = p5psp::platform::monotonic_time_us();
         last_gpu_bg_us = static_cast<std::uint32_t>(t_bg1 - t_ui0);
         last_cpu_ui_us = static_cast<std::uint32_t>(t_ui1 - t_bg1);

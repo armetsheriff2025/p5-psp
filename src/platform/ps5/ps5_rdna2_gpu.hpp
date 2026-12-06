@@ -24,6 +24,16 @@ public:
 
     [[nodiscard]] bool ready() const noexcept { return ready_; }
 
+    /// Set the active PS5 VideoOut surface dimensions (1920x1080 or Native 4K 3840x2160).
+    void set_videoout_dimensions(uint32_t width, uint32_t height) noexcept {
+        if (width >= kFrameWidth && height >= kFrameHeight) {
+            video_w_ = width;
+            video_h_ = height;
+        }
+    }
+    [[nodiscard]] uint32_t videoout_width() const noexcept { return video_w_; }
+    [[nodiscard]] uint32_t videoout_height() const noexcept { return video_h_; }
+
     /// GPU+CPU shared 1920x1080 linear RGBA8888 surface inside the RDNA2 DMEM arena.
     [[nodiscard]] uint32_t* ui_linear_fb() noexcept;
 
@@ -59,8 +69,10 @@ public:
     bool build_frosted_backdrop_blur(const uint32_t* src_1080p = nullptr,
                                      bool src_is_tiled = false) noexcept;
 
-    /// Blit a 1920x1080 linear RGBA8888 buffer (from ui_linear_fb()) into PS5 VideoOut RDNA2-tiled layout on GPU.
-    bool blit_ui_linear_to_ps5_tiled(uint32_t* dst_tiled_videoout) noexcept;
+    /// Blit a 1920x1080 linear RGBA8888 buffer (from ui_linear_fb() or custom src) into PS5 VideoOut
+    /// RDNA2-tiled layout on GPU (1:1 at 1080p, or hardware bilinear 2x upscale at Native 4K 3840x2160!).
+    bool blit_ui_linear_to_ps5_tiled(uint32_t* dst_tiled_videoout,
+                                     const uint32_t* src_1080p = nullptr) noexcept;
 
     /// Hardware-accelerate PSP framebuffer upscale + optional scanlines + PS5 VideoOut RDNA2 tiling on GPU.
     /// When src_already_gpu_visible is true, reads directly from GPU-mapped DMEM (zero CPU copy!).
@@ -112,6 +124,8 @@ private:
     uint64_t last_ge_us_ = 0u;
     uint64_t ge_dispatches_ = 0u;
 
+    [[maybe_unused]] uint32_t video_w_ = kFrameWidth;
+    [[maybe_unused]] uint32_t video_h_ = kFrameHeight;
     [[maybe_unused]] uint64_t cached_curr_tag_ = 0u;
     [[maybe_unused]] uint32_t cached_curr_w_ = 0u;
     [[maybe_unused]] uint32_t cached_curr_h_ = 0u;

@@ -713,8 +713,9 @@ void PspGe::invalidate_hd_slots() noexcept {
 }
 
 bool PspGe::set_hd_scale(uint32_t num, uint32_t den) noexcept {
-    const bool supported = (num == 4u && den == 1u) || (num == 2u && den == 1u) ||
-                           (num == 3u && den == 2u) || (num == 1u && den == 1u);
+    const bool supported = (num == 8u && den == 1u) || (num == 4u && den == 1u) ||
+                           (num == 2u && den == 1u) || (num == 3u && den == 2u) ||
+                           (num == 1u && den == 1u);
     if (!supported) {
         return false;
     }

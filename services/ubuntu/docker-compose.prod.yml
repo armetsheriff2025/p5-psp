@@ -1,0 +1,116 @@
+# P5PSP Dedicated Ubuntu Backend Server Stack
+# Tuned for 8-core CPU / 8 GB RAM / 246 GB storage running 24/7.
+# Runs: Caddy HTTPS Reverse Proxy + P5PSP Website & Ad-Hoc Hub (27312 TCP/UDP) + Discord Bot.
+
+services:
+  caddy:
+    image: caddy:2-alpine
+    container_name: p5psp-caddy
+    restart: unless-stopped
+    depends_on:
+      hub-server:
+        condition: service_healthy
+    ports:
+      - "${HTTP_PORT:-80}:80/tcp"
+      - "${HTTPS_PORT:-443}:443/tcp"
+      - "${HTTPS_PORT:-443}:443/udp"
+    environment:
+      SITE_DOMAIN: "${SITE_DOMAIN:-:80}"
+      ACME_EMAIL: "${ACME_EMAIL:-}"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+      - caddy_logs:/var/log/caddy
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+    networks:
+      - p5psp-net
+
+  hub-server:
+    build:
+      context: ../hub-server
+      dockerfile: Dockerfile
+    container_name: p5psp-hub
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${PORT:-8080}:8080/tcp"
+      - "${HUB_PORT:-27312}:27312/tcp"
+      - "${HUB_PORT:-27312}:27312/udp"
+    environment:
+      NODE_ENV: "production"
+      PORT: "8080"
+      HUB_PORT: "27312"
+      BIND_HOST: "0.0.0.0"
+      HUB_API_SECRET: "${HUB_API_SECRET:-p5psp-dev-secret}"
+      DISCORD_INVITE_URL: "${DISCORD_INVITE_URL:-https://discord.gg/5FVvcs3NYj}"
+      DISCORD_LOBBY_WEBHOOK_URL: "${DISCORD_LOBBY_WEBHOOK_URL:-}"
+      WEBSITE_DIR: "/website"
+      DIST_DIR: "/dist"
+      DATA_DIR: "/data"
+    volumes:
+      - ../website:/website:ro
+      - ../../dist:/dist:ro
+      - ../data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:8080/api/status').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    deploy:
+      resources:
+        limits:
+          memory: 2G
+    logging:
+      driver: json-file
+      options:
+        max-size: "25m"
+        max-file: "5"
+    networks:
+      - p5psp-net
+
+  discord-bot:
+    build:
+      context: ../discord-bot
+      dockerfile: Dockerfile
+    container_name: p5psp-discord-bot
+    restart: unless-stopped
+    depends_on:
+      hub-server:
+        condition: service_healthy
+    environment:
+      NODE_ENV: "production"
+      DISCORD_TOKEN: "${DISCORD_TOKEN:-}"
+      DISCORD_CLIENT_ID: "${DISCORD_CLIENT_ID:-}"
+      DISCORD_GUILD_ID: "${DISCORD_GUILD_ID:-}"
+      HUB_URL: "http://hub-server:8080"
+      HUB_API_SECRET: "${HUB_API_SECRET:-p5psp-dev-secret}"
+      AUTOMOD_BLOCKED_WORDS: "${AUTOMOD_BLOCKED_WORDS:-}"
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+    logging:
+      driver: json-file
+      options:
+        max-size: "25m"
+        max-file: "5"
+    networks:
+      - p5psp-net
+
+volumes:
+  caddy_data:
+  caddy_config:
+  caddy_logs:
+
+networks:
+  p5psp-net:
+    driver: bridge

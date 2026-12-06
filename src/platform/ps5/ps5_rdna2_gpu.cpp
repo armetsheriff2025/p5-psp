@@ -120,8 +120,10 @@ struct alignas(8) BlitTiledKernarg {
     uint64_t src_linear;
     uint32_t dst_w;
     uint32_t dst_h;
+    uint32_t src_w;
+    uint32_t src_h;
 };
-static_assert(sizeof(BlitTiledKernarg) == 24u, "BlitTiledKernarg ABI mismatch");
+static_assert(sizeof(BlitTiledKernarg) == 32u, "BlitTiledKernarg ABI mismatch");
 
 struct alignas(8) PspPresentKernarg {
     uint64_t dst_tiled;
@@ -660,8 +662,8 @@ bool Ps5Rdna2Gpu::build_frosted_backdrop_blur(const uint32_t* src_1080p,
     UiBlurDownHKernarg ka_h{};
     ka_h.dst_half = reinterpret_cast<uint64_t>(arena->ui_blur_tmp);
     ka_h.src_full = reinterpret_cast<uint64_t>(src_ptr);
-    ka_h.src_w = kFrameWidth;
-    ka_h.src_h = kFrameHeight;
+    ka_h.src_w = src_is_tiled ? video_w_ : kFrameWidth;
+    ka_h.src_h = src_is_tiled ? video_h_ : kFrameHeight;
     ka_h.src_is_tiled = src_is_tiled ? 1u : 0u;
 
     uint64_t us_h = 0u;
@@ -705,24 +707,30 @@ bool Ps5Rdna2Gpu::build_frosted_backdrop_blur(const uint32_t* src_1080p,
 #endif
 }
 
-bool Ps5Rdna2Gpu::blit_ui_linear_to_ps5_tiled(uint32_t* dst_tiled_videoout) noexcept {
+bool Ps5Rdna2Gpu::blit_ui_linear_to_ps5_tiled(uint32_t* dst_tiled_videoout,
+                                              const uint32_t* src_1080p) noexcept {
 #ifdef P5PSP_PLATFORM_PS5
     if (!ready_ || !arena_va_ || !dst_tiled_videoout) return false;
     auto* arena = static_cast<Rdna2Arena*>(arena_va_);
+    if (src_1080p != nullptr && src_1080p != arena->ui_linear_fb) {
+        std::memcpy(arena->ui_linear_fb, src_1080p, sizeof(arena->ui_linear_fb));
+    }
     flush_range_parallel_gpu(arena->ui_linear_fb, sizeof(arena->ui_linear_fb));
 
     BlitTiledKernarg ka{};
     ka.dst_tiled = reinterpret_cast<uint64_t>(dst_tiled_videoout);
     ka.src_linear = reinterpret_cast<uint64_t>(arena->ui_linear_fb);
-    ka.dst_w = kFrameWidth;
-    ka.dst_h = kFrameHeight;
+    ka.dst_w = video_w_;
+    ka.dst_h = video_h_;
+    ka.src_w = kFrameWidth;
+    ka.src_h = kFrameHeight;
 
     const bool ok = submit_compute_2d_sync(arena,
                                            slot_idx_,
                                            fence_seq_,
                                            kKernelBlitLinearToTiled,
-                                           (kFrameWidth + 7u) / 8u,
-                                           (kFrameHeight + 7u) / 8u,
+                                           (video_w_ + 7u) / 8u,
+                                           (video_h_ + 7u) / 8u,
                                            &ka,
                                            sizeof(ka),
                                            last_dispatch_us_);
@@ -732,6 +740,7 @@ bool Ps5Rdna2Gpu::blit_ui_linear_to_ps5_tiled(uint32_t* dst_tiled_videoout) noex
     return ok;
 #else
     (void)dst_tiled_videoout;
+    (void)src_1080p;
     return false;
 #endif
 }
@@ -754,7 +763,7 @@ bool Ps5Rdna2Gpu::present_psp_frame_to_videoout(uint32_t* dst_tiled_videoout,
     if (!ready_ || !arena_va_ || !dst_tiled_videoout || !src_rgba) return false;
     if (src_w == 0u || src_h == 0u) return false;
     if (!src_already_gpu_visible && (src_w > kPspMaxSrcWidth || src_h > kPspMaxSrcHeight)) return false;
-    if (src_already_gpu_visible && (src_w > 1920u || src_h > 1088u)) return false;
+    if (src_already_gpu_visible && (src_w > 3840u || src_h > 2176u)) return false;
     auto* arena = static_cast<Rdna2Arena*>(arena_va_);
 
     uint64_t gpu_src_va = reinterpret_cast<uint64_t>(src_rgba);
@@ -779,8 +788,8 @@ bool Ps5Rdna2Gpu::present_psp_frame_to_videoout(uint32_t* dst_tiled_videoout,
     PspPresentKernarg ka{};
     ka.dst_tiled = reinterpret_cast<uint64_t>(dst_tiled_videoout);
     ka.src_linear = gpu_src_va;
-    ka.dst_w = kFrameWidth;
-    ka.dst_h = kFrameHeight;
+    ka.dst_w = video_w_;
+    ka.dst_h = video_h_;
     ka.vp_x = vp_x;
     ka.vp_y = vp_y;
     ka.vp_w = vp_w;
@@ -795,8 +804,8 @@ bool Ps5Rdna2Gpu::present_psp_frame_to_videoout(uint32_t* dst_tiled_videoout,
                                            slot_idx_,
                                            fence_seq_,
                                            kKernelPspPresentUpscale,
-                                           (kFrameWidth + 7u) / 8u,
-                                           (kFrameHeight + 7u) / 8u,
+                                           (video_w_ + 7u) / 8u,
+                                           (video_h_ + 7u) / 8u,
                                            &ka,
                                            sizeof(ka),
                                            last_dispatch_us_);
