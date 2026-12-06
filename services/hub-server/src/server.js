@@ -688,20 +688,71 @@ export function createP5PspHubServer(options = {}) {
     socket.on('error', cleanup);
   });
 
-  // 2. UDP Low-Latency Ad-Hoc Frame Relay (port 27312)
+  // 2. UDP Full Hub Transport + Low-Latency Ad-Hoc Frame Relay (port 27312 — powers Playit.gg Free UDP!)
+  const udpClients = new Map(); // "ip:port" -> client
   const udpServer = dgram.createSocket('udp4');
+
+  function createUdpClient(rinfo) {
+    const endpointKey = `${rinfo.address}:${rinfo.port}`;
+    const id = nextClientId++;
+    const client = {
+      id,
+      transport: 'udp',
+      udpKey: endpointKey,
+      socket: {
+        destroyed: false,
+        write(buf) {
+          if (this.destroyed || !client.udpEndpoint) return false;
+          try {
+            udpServer.send(buf, client.udpEndpoint.port, client.udpEndpoint.address);
+            return true;
+          } catch {
+            return false;
+          }
+        },
+        destroy() {
+          if (this.destroyed) return;
+          this.destroyed = true;
+          if (client.udpKey && udpClients.get(client.udpKey) === client) {
+            udpClients.delete(client.udpKey);
+          }
+          leaveCurrentRoom(client);
+          clients.delete(client.id);
+          broadcastSse('status', getStatusSnapshot());
+        },
+      },
+      mac: `02:50:55:00:00:${(id & 0xff).toString(16).padStart(2, '0').toUpperCase()}`,
+      macBytes: Buffer.from([0x02, 0x50, 0x55, 0x00, 0x00, id & 0xff]),
+      nickname: 'PS5_Player',
+      discId: '',
+      gameTitle: '',
+      roomId: 0,
+      linkCode: null,
+      accountUsername: null,
+      sessionToken: null,
+      udpEndpoint: { address: rinfo.address, port: rinfo.port },
+      lastSeen: Date.now(),
+      rxBuf: Buffer.alloc(0),
+    };
+    clients.set(client.id, client);
+    udpClients.set(endpointKey, client);
+    return client;
+  }
+
   udpServer.on('message', (msg, rinfo) => {
     const hdr = decodeHeader(msg, 0);
     if (!hdr || hdr.invalid || msg.length < HEADER_SIZE + hdr.payloadLen) return;
     const payload = msg.subarray(HEADER_SIZE, HEADER_SIZE + hdr.payloadLen);
+    const endpointKey = `${rinfo.address}:${rinfo.port}`;
 
     if (hdr.opcode === Opcode.ADHOC_DATA) {
       const frame = decodeAdhocData(payload);
       if (!frame) return;
-      // Associate sender's UDP endpoint by MAC for low-latency return routing
+      // Associate sender's UDP endpoint by MAC (supports both TCP+UDP LAN and UDP-only Playit clients)
       for (const c of clients.values()) {
         if (c.mac === frame.srcMac) {
           c.udpEndpoint = { address: rinfo.address, port: rinfo.port };
+          c.lastSeen = Date.now();
           break;
         }
       }
@@ -719,7 +770,18 @@ export function createP5PspHubServer(options = {}) {
           totalRelayedPackets++;
         }
       }
+      return;
     }
+
+    // Full Hub Control Plane over UDP (HELLO, LIST_ROOMS, JOIN_OR_HOST, AUTH_*, SOCIAL_SYNC, CHAT_SEND, FRIEND_ACTION, LEAVE_ROOM)
+    let client = udpClients.get(endpointKey);
+    if (!client || client.socket.destroyed) {
+      if (hdr.opcode !== Opcode.HELLO) return; // Require HELLO to establish a UDP client session
+      client = createUdpClient(rinfo);
+    }
+    client.udpEndpoint = { address: rinfo.address, port: rinfo.port };
+    client.lastSeen = Date.now();
+    handleClientPacket(client, hdr.opcode, payload);
   });
 
   // 3. HTTP REST API + Live SSE Stream + Official Website Server (port 8080)
@@ -1279,11 +1341,12 @@ export function createP5PspHubServer(options = {}) {
     store,
     async start() {
       await new Promise((resolve) => tcpServer.listen(hubPort, host, resolve));
-      await new Promise((resolve) => udpServer.bind(hubPort, host, resolve));
+      const boundHubPort = tcpServer.address().port;
+      await new Promise((resolve) => udpServer.bind(boundHubPort, host, resolve));
       await new Promise((resolve) => httpServer.listen(httpPort, host, resolve));
       return {
         httpPort: httpServer.address().port,
-        hubPort: tcpServer.address().port,
+        hubPort: boundHubPort,
       };
     },
     async stop() {

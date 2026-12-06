@@ -100,9 +100,9 @@ void AdhocHubClient::init(const char* nickname, const char* default_hub_ip) noex
     (void)platform::net_init();
 
     copy_cstr(nickname_, sizeof(nickname_), (nickname && nickname[0] != '\0') ? nickname : "PLAYER_PS5");
-    copy_cstr(hub_host_, sizeof(hub_host_), (default_hub_ip && default_hub_ip[0] != '\0') ? default_hub_ip : "192.168.12.171");
-    hub_port_ = kDefaultHubPort;
-    (void)platform::net_parse_ipv4(hub_host_, hub_ip_be_);
+    const char* def_ep = (default_hub_ip && default_hub_ip[0] != '\0') ? default_hub_ip : "147.185.221.218:46999";
+    const uint16_t def_port = std::strchr(def_ep, ':') ? kPublicHubPort : kDefaultHubPort;
+    (void)set_hub_endpoint(def_ep, def_port, false);
     load_saved_endpoint();
     load_saved_account();
 
@@ -235,6 +235,7 @@ bool AdhocHubClient::set_hub_endpoint(const char* ip_str, uint16_t port, bool pe
     copy_cstr(hub_host_, sizeof(hub_host_), host_only);
     hub_ip_be_ = ip_be;
     hub_port_ = parsed_port;
+    use_udp_transport_ = (parsed_port == kPublicHubPort);
 
     if (persist) {
         char path[256];
@@ -274,7 +275,7 @@ void AdhocHubClient::load_saved_endpoint() noexcept {
     }
     const char* saved = reinterpret_cast<const char*>(buf);
     if (std::strncmp(saved, "192.168.12.157", 14u) == 0) {
-        (void)set_hub_endpoint("192.168.12.171", kDefaultHubPort, true);
+        (void)set_hub_endpoint(kPublicHubIp, kPublicHubPort, true);
         return;
     }
     (void)set_hub_endpoint(saved, kDefaultHubPort, false);
@@ -386,6 +387,22 @@ void AdhocHubClient::reset_connection(uint64_t now_us) noexcept {
 
 bool AdhocHubClient::queue_tcp_packet(uint8_t opcode, const uint8_t* payload, uint16_t payload_len) noexcept {
     const size_t total = kHeaderSize + payload_len;
+    if (use_udp_transport_) {
+        if (total > (kHeaderSize + 22u + AdhocPacket::kMaxPayload) || hub_ip_be_ == 0u) return false;
+        ensure_udp_sockets();
+        if (!udp_sock_.valid()) return false;
+        uint8_t pkt[kHeaderSize + 22u + AdhocPacket::kMaxPayload];
+        write_u32_le(pkt + 0u, kMagic);
+        pkt[4] = kVersion;
+        pkt[5] = opcode;
+        write_u16_le(pkt + 6u, payload_len);
+        write_u32_le(pkt + 8u, seq_++);
+        write_u32_le(pkt + 12u, 0u);
+        if (payload && payload_len > 0u) {
+            std::memcpy(pkt + kHeaderSize, payload, payload_len);
+        }
+        return platform::net_udp_send_to(udp_sock_, hub_ip_be_, hub_port_, pkt, total) == platform::NetIoResult::Ok;
+    }
     if (tcp_tx_len_ + total > kTcpBufCap) return false;
     uint8_t* dst = tcp_tx_buf_ + tcp_tx_len_;
     write_u32_le(dst + 0u, kMagic);
@@ -429,7 +446,7 @@ void AdhocHubClient::host_or_join_room(const char* disc_id,
                                        uint32_t room_id,
                                        uint8_t max_players,
                                        bool allow_cheats) noexcept {
-    const char* did = (disc_id && disc_id[0] != '\0') ? disc_id : "P5BREW";
+    const char* did = (disc_id && disc_id[0] != '\0') ? disc_id : "PSP";
     const char* gtitle = (game_title && game_title[0] != '\0') ? game_title : did;
     copy_cstr(current_room_disc_, sizeof(current_room_disc_), did);
     copy_cstr(current_room_title_, sizeof(current_room_title_), gtitle);
@@ -590,6 +607,8 @@ void AdhocHubClient::handle_hub_packet(uint8_t opcode,
                                        uint16_t payload_len,
                                        uint64_t now_us) noexcept {
     if (opcode == kOpHelloAck && payload_len >= 20u) {
+        conn_state_ = HubConnState::Connected;
+        last_rx_us_ = now_us;
         online_players_ = read_u32_le(payload + 0u);
         active_hub_rooms_ = read_u32_le(payload + 4u);
         read_padded_str(link_code_, sizeof(link_code_), payload + 12u, 8u);
@@ -786,6 +805,7 @@ void AdhocHubClient::poll_udp_rx(uint64_t now_us) noexcept {
         const uint8_t opcode = buf[5];
         const uint16_t plen = read_u16_le(buf + 6u);
         if (magic != kMagic || ver != kVersion || kHeaderSize + plen > got) continue;
+        last_rx_us_ = now_us;
         handle_hub_packet(opcode, buf + kHeaderSize, plen, now_us);
     }
 }
@@ -894,7 +914,47 @@ void AdhocHubClient::poll_tick(uint64_t now_us) noexcept {
         return;
     }
 
-    // Online Hub mode
+    // Online Hub mode — UDP Full Hub Transport (Playit.gg Free UDP)
+    if (use_udp_transport_) {
+        ensure_udp_sockets();
+        if (conn_state_ == HubConnState::Disconnected) {
+            if (hub_ip_be_ != 0u && now_us >= next_reconnect_us_ && udp_sock_.valid()) {
+                conn_state_ = HubConnState::Connecting;
+                connect_started_us_ = now_us;
+                last_hello_us_ = now_us;
+                last_rx_us_ = now_us;
+                send_hello();
+            }
+            return;
+        }
+        poll_udp_rx(now_us);
+        if (conn_state_ == HubConnState::Connecting) {
+            if ((now_us - last_hello_us_) >= 2500000ULL) {
+                last_hello_us_ = now_us;
+                send_hello();
+            }
+            if ((now_us - connect_started_us_) > 10000000ULL) {
+                reset_connection(now_us);
+            }
+            return;
+        }
+        // Connected over UDP
+        if (last_rx_us_ != 0u && (now_us - last_rx_us_) > 35000000ULL) {
+            reset_connection(now_us);
+            return;
+        }
+        if ((now_us - last_list_req_us_) >= 3000000ULL) {
+            last_list_req_us_ = now_us;
+            request_room_list(nullptr);
+        }
+        if ((now_us - last_hello_us_) >= 15000000ULL) {
+            last_hello_us_ = now_us;
+            send_hello();
+        }
+        return;
+    }
+
+    // Online Hub mode — TCP Control + UDP Relay (Direct LAN / Self-hosted)
     if (conn_state_ == HubConnState::Disconnected) {
         if (hub_ip_be_ != 0u && now_us >= next_reconnect_us_) {
             tcp_sock_ = platform::net_tcp_connect_nb(hub_ip_be_, hub_port_);

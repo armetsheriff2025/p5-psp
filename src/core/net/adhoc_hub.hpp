@@ -68,12 +68,14 @@ public:
     static constexpr uint32_t kMagic = 0x484E3550u;  // "P5NH" LE
     static constexpr uint8_t kVersion = 1u;
     static constexpr uint16_t kDefaultHubPort = 27312u;
+    static constexpr uint16_t kPublicHubPort = 46999u;
+    static constexpr const char* kPublicHubIp = "147.185.221.218";
     static constexpr uint16_t kLanDiscoveryPort = 27313u;
     static constexpr size_t kMaxRooms = 16u;
     static constexpr size_t kMaxPeers = 8u;
     static constexpr size_t kRxPacketCap = 32u;
 
-    void init(const char* nickname, const char* default_hub_ip = "192.168.12.171") noexcept;
+    void init(const char* nickname, const char* default_hub_ip = "147.185.221.218:46999") noexcept;
     void shutdown() noexcept;
 
     void set_mode(HubMode mode) noexcept;
@@ -139,6 +141,8 @@ public:
     [[nodiscard]] bool account_last_error() const noexcept { return account_last_error_; }
     [[nodiscard]] const char* hub_host() const noexcept { return hub_host_; }
     [[nodiscard]] uint16_t hub_port() const noexcept { return hub_port_; }
+    [[nodiscard]] bool using_udp_transport() const noexcept { return use_udp_transport_; }
+    void set_udp_transport(bool enabled) noexcept { use_udp_transport_ = enabled; }
     [[nodiscard]] const uint8_t* local_mac() const noexcept { return local_mac_; }
     void format_local_mac(char* out, size_t cap) const noexcept;
 
@@ -171,7 +175,8 @@ private:
 
     char hub_host_[32]{};
     uint32_t hub_ip_be_ = 0u;
-    uint16_t hub_port_ = kDefaultHubPort;
+    uint16_t hub_port_ = kPublicHubPort;
+    bool use_udp_transport_ = true;
 
     uint8_t local_mac_[6]{0x02u, 0x50u, 0x55u, 0x13u, 0x60u, 0x01u};
     char nickname_[24]{};
@@ -215,6 +220,7 @@ private:
     uint64_t connect_started_us_ = 0u;
     uint64_t last_hello_us_ = 0u;
     uint64_t last_list_req_us_ = 0u;
+    uint64_t last_rx_us_ = 0u;
     uint64_t last_lan_beacon_us_ = 0u;
 
     platform::NetSocket tcp_sock_{};

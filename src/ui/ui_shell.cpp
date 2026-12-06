@@ -1686,7 +1686,7 @@ ShellStepResult UiShell::update_60hz(const platform::PadState& pad, UiSoundscape
                                       hub_state_.hub_host, static_cast<unsigned>(hub_state_.hub_port));
                     } else {
                         std::snprintf(osk_buf_, sizeof(osk_buf_), "%s",
-                                      hub_state_.hub_host[0] ? hub_state_.hub_host : "192.168.12.171");
+                                      hub_state_.hub_host[0] ? hub_state_.hub_host : "147.185.221.218:46999");
                     }
                     osk_row_ = 0u;
                     osk_col_ = 0u;
@@ -2838,9 +2838,9 @@ void UiShell::draw_multiplayer_hub(UiCanvas& canvas, const UiFontAtlas& font) co
                           hub_state_.hub_host, static_cast<unsigned>(hub_state_.hub_port),
                           hub_state_.online_players, hub_state_.room_count);
         } else {
-            std::snprintf(online_sub, sizeof(online_sub), "Server %s:%u  |  Live rooms, website & Discord sync",
-                          hub_state_.hub_host[0] ? hub_state_.hub_host : "192.168.12.171",
-                          static_cast<unsigned>(hub_state_.hub_port ? hub_state_.hub_port : 27312u));
+            std::snprintf(online_sub, sizeof(online_sub), "P5PSP Public Hub (%s:%u)  |  Live rooms & Discord sync",
+                          hub_state_.hub_host[0] ? hub_state_.hub_host : "147.185.221.218",
+                          static_cast<unsigned>(hub_state_.hub_port ? hub_state_.hub_port : 46999u));
         }
         const char* titles[4] = {"Player Profile", "Social, Friends & Chat", "Local LAN Lobbies", "P5PSP Online Hub"};
         const char* subs[4] = {
@@ -2961,9 +2961,8 @@ void UiShell::draw_multiplayer_hub(UiCanvas& canvas, const UiFontAtlas& font) co
         };
         char acct_val[80];
         if (hub_state_.account_signed_in) {
-            std::snprintf(acct_val, sizeof(acct_val), "@%s  (Verified on %s)",
-                          hub_state_.account_username,
-                          hub_state_.hub_host[0] ? hub_state_.hub_host : "192.168.12.171");
+            std::snprintf(acct_val, sizeof(acct_val), "@%s  (Discord Verified)",
+                          hub_state_.account_username);
         } else {
             std::snprintf(acct_val, sizeof(acct_val), "Not Signed In  (Press X on Sign In or Create Account)");
         }
@@ -3082,9 +3081,9 @@ void UiShell::draw_multiplayer_hub(UiCanvas& canvas, const UiFontAtlas& font) co
                           hub_state_.hub_host, static_cast<unsigned>(hub_state_.hub_port));
             conn_col = theme::kAccentAmber;
         } else {
-            std::snprintf(conn_lbl, sizeof(conn_lbl), "HUB OFFLINE (%s:%u)  -  Press Square to edit IP",
-                          hub_state_.hub_host[0] ? hub_state_.hub_host : "192.168.12.171",
-                          static_cast<unsigned>(hub_state_.hub_port ? hub_state_.hub_port : 27312u));
+            std::snprintf(conn_lbl, sizeof(conn_lbl), "HUB OFFLINE (%s:%u)  -  Press Square to edit endpoint",
+                          hub_state_.hub_host[0] ? hub_state_.hub_host : "147.185.221.218",
+                          static_cast<unsigned>(hub_state_.hub_port ? hub_state_.hub_port : 46999u));
             conn_col = theme::kAccentRose;
         }
         font.draw_text(canvas, px + 48, py + 104, conn_lbl, FontSize::BodyBold, conn_col);
@@ -3514,7 +3513,7 @@ void UiShell::draw_osk_modal(UiCanvas& canvas, const UiFontAtlas& font) const no
     if (osk_search_mode_) {
         osk_title = "Search Game Library";
     } else if (osk_hub_mode_) {
-        osk_title = "Hub Server IP (e.g. 192.168.12.171)";
+        osk_title = "Hub Endpoint (e.g. 147.185.221.218:46999)";
     } else if (osk_account_mode_ == 1u) {
         osk_title = "P5PSP Sign In  -  Enter Username";
     } else if (osk_account_mode_ == 2u) {

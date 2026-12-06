@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import net from 'node:net';
+import dgram from 'node:dgram';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -175,6 +176,51 @@ test('P5PSP Hub Server: Discord membership gate, platform link, Ad-Hoc relay & c
     })).json();
     assert.equal(adminOverview.rooms[0].playerCount, 1);
 
+    // 7. Full UDP-only Hub Transport (Playit.gg Free UDP): HELLO -> Discord link push -> JOIN_OR_HOST -> ADHOC_DATA
+    const udpC = dgram.createSocket('udp4');
+    await new Promise((r) => udpC.bind(0, '127.0.0.1', r));
+    const nextUdpPacket = (expectedOp) => new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`Timeout waiting for UDP opcode ${expectedOp}`)), 3000);
+      const onMsg = (buf) => {
+        const hdr = decodeHeader(buf, 0);
+        if (!hdr || hdr.invalid) return;
+        if (expectedOp === undefined || hdr.opcode === expectedOp) {
+          clearTimeout(timer);
+          udpC.off('message', onMsg);
+          resolve({ hdr, payload: buf.subarray(HEADER_SIZE, HEADER_SIZE + hdr.payloadLen) });
+        }
+      };
+      udpC.on('message', onMsg);
+    });
+
+    const udpAckProm = nextUdpPacket(Opcode.HELLO_ACK);
+    udpC.send(makeHelloPayload('02:50:55:00:00:03', 'Kakashi_UDP', 'ULUS10582', 'Naruto Shippuden'), hubPort, '127.0.0.1');
+    const udpAck = await udpAckProm;
+    const linkCodeC = udpAck.payload.subarray(12, 20).toString('utf8').replace(/\0.*$/, '');
+    assert.equal(linkCodeC.length, 6);
+
+    const udpAuthProm = nextUdpPacket(Opcode.AUTH_RESULT);
+    const linkCRes = await fetch(`http://127.0.0.1:${httpPort}/api/discord/link`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-p5psp-secret': 'test-secret' },
+      body: JSON.stringify({ code: linkCodeC, platform: 'PS5', discordUserId: '333333', discordTag: 'kakashi' }),
+    });
+    assert.equal(linkCRes.status, 200);
+    const udpAuth = await udpAuthProm;
+    assert.equal(udpAuth.payload.readUInt8(0), 1);
+
+    const udpJoinProm = nextUdpPacket(Opcode.ROOM_JOINED);
+    udpC.send(makeJoinPayload('ULUS10582', 'Naruto Shippuden: Impact', roomId, 4, false), hubPort, '127.0.0.1');
+    const udpJoin = await udpJoinProm;
+    assert.equal(udpJoin.payload.readUInt32LE(0), roomId);
+    assert.equal(udpJoin.payload.readUInt8(4), 2);
+
+    const udpRelayProm = nextUdpPacket(Opcode.ADHOC_DATA);
+    sockA.write(makeAdhocPayload(roomId, '02:50:55:00:00:01', 'FF:FF:FF:FF:FF:FF', 'CHIDORI_UDP'));
+    const udpRelayed = await udpRelayProm;
+    assert.equal(udpRelayed.payload.subarray(22).toString('utf8'), 'CHIDORI_UDP');
+
+    udpC.close();
     sockA.destroy();
     sockB.destroy();
   } finally {

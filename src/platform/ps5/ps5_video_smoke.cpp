@@ -3169,7 +3169,7 @@ int main() {
     }
     (void)p5psp::core::load_library_stats(g_os->lib_stats);
     g_os->shell.init(init_settings, true);
-    g_adhoc_hub.init(init_settings.player_nickname, "192.168.12.171");
+    g_adhoc_hub.init(init_settings.player_nickname, "147.185.221.218:46999");
     g_hle.set_adhoc_hub(&g_adhoc_hub);
     load_custom_avatar();
     sync_shell_library_and_saves(games.data(), game_count);
@@ -3455,7 +3455,7 @@ int main() {
                 g_os->shell.show_toast("HUB SERVER UPDATED", g_adhoc_hub.hub_host(), p5psp::ui::theme::kAccentEmerald);
                 g_os->sfx.play(p5psp::ui::UiSound::Toast);
             } else {
-                g_os->shell.show_toast("INVALID IP ADDRESS", "Use IPv4 format e.g. 192.168.12.171", p5psp::ui::theme::kAccentRose);
+                g_os->shell.show_toast("INVALID IP ADDRESS", "Use IPv4:Port e.g. 147.185.221.218:46999", p5psp::ui::theme::kAccentRose);
                 g_os->sfx.play(p5psp::ui::UiSound::Error);
             }
         } else if (step.action == p5psp::ui::ShellActionKind::HubAuthLogin) {
