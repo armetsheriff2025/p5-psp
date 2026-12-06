@@ -12,6 +12,8 @@ class Ps5Rdna2Gpu {
 public:
     static constexpr uint32_t kFrameWidth = 1920u;
     static constexpr uint32_t kFrameHeight = 1080u;
+    static constexpr uint32_t kBlurWidth = 960u;
+    static constexpr uint32_t kBlurHeight = 540u;
     static constexpr uint32_t kPicMaxWidth = 480u;
     static constexpr uint32_t kPicMaxHeight = 272u;
     static constexpr uint32_t kPspMaxSrcWidth = 960u;
@@ -25,6 +27,9 @@ public:
     /// GPU+CPU shared 1920x1080 linear RGBA8888 surface inside the RDNA2 DMEM arena.
     [[nodiscard]] uint32_t* ui_linear_fb() noexcept;
 
+    /// GPU+CPU shared 960x540 half-res Gaussian-blurred frosted-glass backdrop surface.
+    [[nodiscard]] uint32_t* ui_blur_fb() noexcept;
+
     /// Upload current/previous PIC1.PNG artwork into GPU-visible memory (cached by tag; 0-copy if unchanged).
     void sync_ui_backdrop_art(const uint32_t* pic_curr,
                               uint32_t curr_w,
@@ -35,14 +40,24 @@ public:
                               uint32_t prev_h,
                               uint64_t prev_tag) noexcept;
 
-    /// Render the 1920x1080 Console OS backdrop (PIC1 crossfade + vignette + animated PSP XMB silk waves)
+    /// Render the 1920x1080 Console OS backdrop (PIC1 crossfade + unsharp + Ken Burns + vignette + aurora waves)
     /// directly on the PS5's 2230 MHz RDNA2 GPU (~0.2-0.3 ms!).
     /// Writes into ui_linear_fb() (linear RGBA8888) when dst_tiled_videoout == nullptr,
     /// or directly into a PS5 VideoOut WC_GARLIC tiled buffer when dst_tiled_videoout != nullptr.
     bool render_xmb_backdrop_1080p(float time_sec,
                                    uint8_t crossfade_0_255,
                                    bool show_waves,
-                                   uint32_t* dst_tiled_videoout = nullptr) noexcept;
+                                   uint32_t* dst_tiled_videoout = nullptr,
+                                   uint32_t accent1_rgb = 0u,
+                                   uint32_t accent2_rgb = 0u,
+                                   float cam_zoom = 1.0f,
+                                   float cam_pan_x = 0.0f) noexcept;
+
+    /// Build the 960x540 frosted-glass Gaussian backdrop blur on the RDNA2 GPU (~0.25 ms).
+    /// When src_1080p == nullptr, blurs ui_linear_fb() (linear). Set src_is_tiled=true to blur a live
+    /// PS5 VideoOut tiled gameplay frame directly for the PS5 Control Center overlay!
+    bool build_frosted_backdrop_blur(const uint32_t* src_1080p = nullptr,
+                                     bool src_is_tiled = false) noexcept;
 
     /// Blit a 1920x1080 linear RGBA8888 buffer (from ui_linear_fb()) into PS5 VideoOut RDNA2-tiled layout on GPU.
     bool blit_ui_linear_to_ps5_tiled(uint32_t* dst_tiled_videoout) noexcept;
@@ -62,7 +77,8 @@ public:
                                        bool bilinear,
                                        bool scanlines,
                                        bool viewport_only = false,
-                                       bool src_already_gpu_visible = false) noexcept;
+                                       bool src_already_gpu_visible = false,
+                                       uint8_t display_shader = 0u) noexcept;
 
     /// M5.3: Hardware-accelerate an entire queued PSP GE HD primitive batch on the PS5 RDNA2 GPU (gfx1013).
     bool rasterize_ge_hd_batch(uint32_t* dst_fb,

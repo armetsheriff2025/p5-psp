@@ -16,6 +16,11 @@ enum class UiSound : uint8_t {
     TabRight,
     Toast,
     Error,
+    Bump,
+    OverlayOpen,
+    OverlayClose,
+    Favorite,
+    Shutter,
 };
 
 /// Clean-room Console OS 48 kHz Soundscape:
@@ -44,7 +49,8 @@ public:
     void set_music_ducked(bool ducked) noexcept { music_ducked_ = ducked; }
 
     /// Trigger a procedural UI sound effect (and subtle DualSense micro-haptic tick if enabled).
-    void play(UiSound sound) noexcept;
+    /// pan in [-1.0 .. +1.0] optionally shifts stereo balance to match on-screen card position!
+    void play(UiSound sound, float pan = 0.0f) noexcept;
 
     /// Load a PSP SND0.AT3 RIFF/ATRAC3+ blob for hover preview playback (copies into internal buffer).
     /// Returns true if valid ATRAC3+ stream was loaded and started.

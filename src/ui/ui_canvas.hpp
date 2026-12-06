@@ -33,6 +33,16 @@ public:
                 uint32_t height,
                 SurfaceLayout layout) noexcept;
 
+    /// Attach a 960x540 (half-res) Gaussian-blurred backdrop buffer so fill_frosted_glass()
+    /// composites real optical frosted glass over PIC1.PNG or live paused gameplay!
+    void attach_blur_backdrop(const uint32_t* blur_pixels, uint32_t blur_w, uint32_t blur_h) noexcept;
+    void detach_blur_backdrop() noexcept { blur_pixels_ = nullptr; blur_w_ = 0u; blur_h_ = 0u; }
+    [[nodiscard]] bool has_blur_backdrop() const noexcept { return blur_pixels_ != nullptr && blur_w_ > 1u && blur_h_ > 1u; }
+
+    /// 16-strip parallel CPU half-res Gaussian frosted-glass blur (exact parity with PS5 RDNA2 blur kernels).
+    /// dst_half and tmp_half must each hold (width/2) * (height/2) RGBA8888 pixels.
+    void compute_frosted_blur_cpu(uint32_t* dst_half, uint32_t* tmp_half) const noexcept;
+
     [[nodiscard]] uint32_t width() const noexcept { return width_; }
     [[nodiscard]] uint32_t height() const noexcept { return height_; }
     [[nodiscard]] uint32_t* pixels() const noexcept { return pixels_; }
@@ -71,6 +81,46 @@ public:
     void fill_pill(int32_t x, int32_t y, int32_t w, int32_t h, uint32_t color) noexcept;
     void fill_circle(float cx, float cy, float radius, uint32_t color) noexcept;
 
+    /// Real frosted-glass rounded panel: samples attached blurred backdrop (or falls back to tinted glass),
+    /// blends obsidian acrylic tint, subtle vertical glass sheen, and a crisp 1px top specular edge.
+    void fill_frosted_glass(int32_t x,
+                            int32_t y,
+                            int32_t w,
+                            int32_t h,
+                            int32_t radius,
+                            uint32_t tint_rgba,
+                            uint8_t specular_top_alpha = 56u) noexcept;
+
+    /// Soft multi-ring outer bloom halo around focused tiles and primary buttons.
+    void draw_focus_glow(int32_t x,
+                         int32_t y,
+                         int32_t w,
+                         int32_t h,
+                         int32_t radius,
+                         uint32_t glow_rgb,
+                         float intensity_0_1 = 1.0f) noexcept;
+
+    /// Clipped diagonal PlayStation-style specular light sweep gliding across active buttons/cards.
+    void draw_specular_sweep(int32_t x,
+                             int32_t y,
+                             int32_t w,
+                             int32_t h,
+                             int32_t radius,
+                             float phase_0_1,
+                             uint8_t max_alpha = 72u) noexcept;
+
+    /// Anti-aliased line segment & frame-time sparkline chart (for live Perf HUD & DualSense tester).
+    void draw_line(float x0, float y0, float x1, float y1, float thickness, uint32_t color) noexcept;
+    void draw_sparkline(int32_t x,
+                        int32_t y,
+                        int32_t w,
+                        int32_t h,
+                        const float* samples,
+                        size_t count,
+                        float max_val,
+                        uint32_t line_col,
+                        uint32_t fill_col) noexcept;
+
     /// Bilinear image blit with anti-aliased rounded corners & optional global opacity (for ICON0.PNG cards).
     void blit_image_rounded(int32_t dst_x,
                             int32_t dst_y,
@@ -83,8 +133,8 @@ public:
                             uint8_t opacity = 255u) noexcept;
 
     /// 16-strip parallel PS5 + PSP XMB Fusion full-screen backdrop:
-    /// cross-fading full-bleed PIC1.PNG (or deep PlayStation gradient), bottom/left readability vignette,
-    /// and 60 fps flowing PSP XMB silk wave ribbons.
+    /// cross-fading full-bleed PIC1.PNG (with Ken Burns zoom/parallax & unsharp boost), bottom-dock vignette,
+    /// and 60 fps adaptive dual-tone aurora silk wave ribbons.
     void draw_xmb_backdrop_parallel(float time_sec,
                                     const uint32_t* pic_curr,
                                     uint32_t curr_w,
@@ -93,7 +143,11 @@ public:
                                     uint32_t prev_w,
                                     uint32_t prev_h,
                                     uint8_t crossfade_0_255,
-                                    bool show_waves = true) noexcept;
+                                    bool show_waves = true,
+                                    uint32_t accent1_rgb = 0u,
+                                    uint32_t accent2_rgb = 0u,
+                                    float cam_zoom = 1.0f,
+                                    float cam_pan_x = 0.0f) noexcept;
 
     /// Fast tiled-safe darken copy for freezing live gameplay behind the Control Center overlay.
     static void darken_buffer_copy(uint32_t* dst, const uint32_t* src, size_t word_count, uint8_t keep_256 = 110u) noexcept;
@@ -107,6 +161,9 @@ private:
     uint32_t height_ = 0u;
     SurfaceLayout layout_ = SurfaceLayout::LinearRgba8;
     Rect scissor_{};
+    const uint32_t* blur_pixels_ = nullptr;
+    uint32_t blur_w_ = 0u;
+    uint32_t blur_h_ = 0u;
 };
 
 }  // namespace p5psp::ui

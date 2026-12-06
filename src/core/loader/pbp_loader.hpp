@@ -11,7 +11,11 @@ struct SfoMetadata {
     char disc_id[32]{};
     char category[16]{};
     char app_ver[16]{};
+    char disc_version[16]{};
     char psp_system_ver[16]{};
+    uint32_t parental_level = 0u;
+    char savedata_title[128]{};
+    char savedata_detail[256]{};
 };
 
 struct PbpSectionSlice {

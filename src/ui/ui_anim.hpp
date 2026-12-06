@@ -49,7 +49,109 @@ inline constexpr uint32_t kAccentRose    = rgba(245, 86, 108, 255);  // Error / 
 inline constexpr uint32_t kTextPrimary   = rgba(247, 248, 252, 255); // Alabaster white
 inline constexpr uint32_t kTextSecondary = rgba(176, 184, 200, 255); // Warm silver-grey
 inline constexpr uint32_t kTextMuted     = rgba(112, 120, 138, 255); // Muted graphite
+// Canonical PlayStation face button glyph accents
+inline constexpr uint32_t kBtnCross      = rgba(92, 184, 255, 255);  // Crisp sky-blue X
+inline constexpr uint32_t kBtnCircle     = rgba(255, 106, 114, 255); // Coral-red O
+inline constexpr uint32_t kBtnSquare     = rgba(226, 122, 224, 255); // Orchid-pink []
+inline constexpr uint32_t kBtnTriangle   = rgba(76, 226, 168, 255);  // Emerald triangle
 }  // namespace theme
+
+enum class ThemePreset : uint8_t {
+    AdaptiveArt   = 0u,  // Hybrid: Obsidian shell + subtle key-art aura & DualSense lightbar
+    ObsidianAmber = 1u,  // Signature Obsidian & Liquid Amber/Cyan locked
+    Rdna2Cyan     = 2u,  // Electric RDNA2 Cyan primary + Silver highlights
+    OledStealth   = 3u,  // Pure pitch-black OLED + Warm Platinum accents
+    Count         = 4u,
+};
+
+/// Fast zero-heap dominant vibrant accent extractor for PSP PIC1.PNG / ICON0.PNG key art.
+/// Returns a guaranteed vivid, legible RGBA8888 accent color (falls back to Liquid Amber if art is dark/grey).
+[[nodiscard]] inline uint32_t extract_art_accent(const uint32_t* pixels,
+                                                 uint32_t w,
+                                                 uint32_t h,
+                                                 uint32_t fallback = theme::kAccentAmber) noexcept {
+    if (!pixels || w < 4u || h < 4u) return fallback;
+    uint64_t sum_r = 0u, sum_g = 0u, sum_b = 0u, sum_w = 0u;
+    const uint32_t step_x = (w > 24u) ? (w / 24u) : 1u;
+    const uint32_t step_y = (h > 16u) ? (h / 16u) : 1u;
+    for (uint32_t y = step_y / 2u; y < h; y += step_y) {
+        for (uint32_t x = step_x / 2u; x < w; x += step_x) {
+            const uint32_t px = pixels[static_cast<size_t>(y) * w + x];
+            if ((px >> 24) < 128u) continue;
+            const uint32_t r = px & 0xFFu;
+            const uint32_t g = (px >> 8) & 0xFFu;
+            const uint32_t b = (px >> 16) & 0xFFu;
+            const uint32_t hi = (r > g) ? (r > b ? r : b) : (g > b ? g : b);
+            const uint32_t lo = (r < g) ? (r < b ? r : b) : (g < b ? g : b);
+            const uint32_t chroma = hi - lo;
+            if (chroma < 32u || hi < 55u || lo > 215u) continue;
+            // Weight vibrant mid-to-bright colors most strongly.
+            const uint32_t wt = (chroma * chroma) / 32u + (hi >> 2);
+            sum_r += static_cast<uint64_t>(r) * wt;
+            sum_g += static_cast<uint64_t>(g) * wt;
+            sum_b += static_cast<uint64_t>(b) * wt;
+            sum_w += wt;
+        }
+    }
+    if (sum_w < 64u) return fallback;
+    uint32_t r = static_cast<uint32_t>(sum_r / sum_w);
+    uint32_t g = static_cast<uint32_t>(sum_g / sum_w);
+    uint32_t b = static_cast<uint32_t>(sum_b / sum_w);
+    // Normalize brightness into a crisp luminous range [195..250] so glow & borders always pop on obsidian glass.
+    const uint32_t hi = (r > g) ? (r > b ? r : b) : (g > b ? g : b);
+    if (hi > 0u && hi < 220u) {
+        const uint32_t scale = (232u * 256u) / hi;
+        r = (r * scale) >> 8;
+        g = (g * scale) >> 8;
+        b = (b * scale) >> 8;
+    }
+    // Slight saturation lift away from luma
+    const int32_t luma = static_cast<int32_t>((r * 77u + g * 150u + b * 29u) >> 8);
+    int32_t rr = luma + ((static_cast<int32_t>(r) - luma) * 5) / 4;
+    int32_t gg = luma + ((static_cast<int32_t>(g) - luma) * 5) / 4;
+    int32_t bb = luma + ((static_cast<int32_t>(b) - luma) * 5) / 4;
+    auto clamp_u8 = [](int32_t v) noexcept -> uint8_t {
+        return static_cast<uint8_t>(v < 24 ? 24 : (v > 255 ? 255 : v));
+    };
+    return rgba(clamp_u8(rr), clamp_u8(gg), clamp_u8(bb), 255u);
+}
+
+/// Smoothly interpolated 60 Hz RGB color (for adaptive key-art aura & DualSense lightbar).
+struct SmoothColor {
+    float r = 255.0f;
+    float g = 184.0f;
+    float b = 56.0f;
+    float tr = 255.0f;
+    float tg = 184.0f;
+    float tb = 56.0f;
+
+    void snap(uint32_t col) noexcept {
+        r = tr = static_cast<float>(col & 0xFFu);
+        g = tg = static_cast<float>((col >> 8) & 0xFFu);
+        b = tb = static_cast<float>((col >> 16) & 0xFFu);
+    }
+
+    void set_target(uint32_t col) noexcept {
+        tr = static_cast<float>(col & 0xFFu);
+        tg = static_cast<float>((col >> 8) & 0xFFu);
+        tb = static_cast<float>((col >> 16) & 0xFFu);
+    }
+
+    void step_60hz(float rate = 0.14f) noexcept {
+        r += (tr - r) * rate;
+        g += (tg - g) * rate;
+        b += (tb - b) * rate;
+    }
+
+    [[nodiscard]] uint32_t to_rgba(uint8_t a = 255u) const noexcept {
+        auto c = [](float v) noexcept -> uint8_t {
+            if (v < 0.0f) return 0u;
+            if (v > 255.0f) return 255u;
+            return static_cast<uint8_t>(v + 0.5f);
+        };
+        return rgba(c(r), c(g), c(b), a);
+    }
+};
 
 [[nodiscard]] inline float clamp_01(float v) noexcept {
     if (v < 0.0f) return 0.0f;

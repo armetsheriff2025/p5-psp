@@ -69,10 +69,12 @@ constexpr uint32_t kDispatchInitiatorWave32 = 0x00008005u;
 
 enum KernelSlot : uint32_t {
     kKernelXmbBackdrop = 0u,
-    kKernelBlitLinearToTiled = 1u,
-    kKernelPspPresentUpscale = 2u,
-    kKernelGeRasterizeHd = 3u,
-    kKernelCount = 4u,
+    kKernelUiBlurDownH = 1u,
+    kKernelUiBlurV = 2u,
+    kKernelBlitLinearToTiled = 3u,
+    kKernelPspPresentUpscale = 4u,
+    kKernelGeRasterizeHd = 5u,
+    kKernelCount = 6u,
 };
 
 struct alignas(16) XmbBackdropKernarg {
@@ -88,8 +90,30 @@ struct alignas(16) XmbBackdropKernarg {
     uint32_t prev_h;
     uint32_t crossfade;
     uint32_t flags;
+    uint32_t accent1_rgb;
+    uint32_t accent2_rgb;
+    float cam_zoom;
+    float cam_pan_x;
 };
-static_assert(sizeof(XmbBackdropKernarg) == 64u, "XmbBackdropKernarg ABI mismatch");
+static_assert(sizeof(XmbBackdropKernarg) == 80u, "XmbBackdropKernarg ABI mismatch");
+
+struct alignas(8) UiBlurDownHKernarg {
+    uint64_t dst_half;
+    uint64_t src_full;
+    uint32_t src_w;
+    uint32_t src_h;
+    uint32_t src_is_tiled;
+    uint32_t pad0;
+};
+static_assert(sizeof(UiBlurDownHKernarg) == 32u, "UiBlurDownHKernarg ABI mismatch");
+
+struct alignas(8) UiBlurVKernarg {
+    uint64_t dst_half;
+    uint64_t src_half;
+    uint32_t half_w;
+    uint32_t half_h;
+};
+static_assert(sizeof(UiBlurVKernarg) == 24u, "UiBlurVKernarg ABI mismatch");
 
 struct alignas(8) BlitTiledKernarg {
     uint64_t dst_tiled;
@@ -153,6 +177,8 @@ struct Rdna2Arena {
     alignas(256) uint32_t pic_curr[Ps5Rdna2Gpu::kPicMaxWidth * Ps5Rdna2Gpu::kPicMaxHeight];
     alignas(256) uint32_t pic_prev[Ps5Rdna2Gpu::kPicMaxWidth * Ps5Rdna2Gpu::kPicMaxHeight];
     alignas(4096) uint32_t ui_linear_fb[Ps5Rdna2Gpu::kFrameWidth * Ps5Rdna2Gpu::kFrameHeight];
+    alignas(4096) uint32_t ui_blur_tmp[Ps5Rdna2Gpu::kBlurWidth * Ps5Rdna2Gpu::kBlurHeight];
+    alignas(4096) uint32_t ui_blur_fb[Ps5Rdna2Gpu::kBlurWidth * Ps5Rdna2Gpu::kBlurHeight];
     alignas(4096) uint32_t psp_fb_staging[Ps5Rdna2Gpu::kPspMaxSrcWidth * Ps5Rdna2Gpu::kPspMaxSrcHeight];
 };
 
@@ -250,6 +276,10 @@ void invalidate_line(const volatile void* ptr) noexcept {
     switch (slot) {
         case kKernelXmbBackdrop:
             return rdna2_shaders::kKernel_xmb_backdrop_1080p;
+        case kKernelUiBlurDownH:
+            return rdna2_shaders::kKernel_ui_blur_downsample_h;
+        case kKernelUiBlurV:
+            return rdna2_shaders::kKernel_ui_blur_v;
         case kKernelBlitLinearToTiled:
             return rdna2_shaders::kKernel_blit_linear_to_ps5_tiled;
         case kKernelGeRasterizeHd:
@@ -470,6 +500,15 @@ uint32_t* Ps5Rdna2Gpu::ui_linear_fb() noexcept {
 #endif
 }
 
+uint32_t* Ps5Rdna2Gpu::ui_blur_fb() noexcept {
+#ifdef P5PSP_PLATFORM_PS5
+    if (!ready_ || !arena_va_) return nullptr;
+    return static_cast<Rdna2Arena*>(arena_va_)->ui_blur_fb;
+#else
+    return nullptr;
+#endif
+}
+
 void Ps5Rdna2Gpu::sync_ui_backdrop_art(const uint32_t* pic_curr,
                                        uint32_t curr_w,
                                        uint32_t curr_h,
@@ -526,7 +565,11 @@ void Ps5Rdna2Gpu::sync_ui_backdrop_art(const uint32_t* pic_curr,
 bool Ps5Rdna2Gpu::render_xmb_backdrop_1080p(float time_sec,
                                             uint8_t crossfade_0_255,
                                             bool show_waves,
-                                            uint32_t* dst_tiled_videoout) noexcept {
+                                            uint32_t* dst_tiled_videoout,
+                                            uint32_t accent1_rgb,
+                                            uint32_t accent2_rgb,
+                                            float cam_zoom,
+                                            float cam_pan_x) noexcept {
 #ifdef P5PSP_PLATFORM_PS5
     if (!ready_ || !arena_va_) return false;
     auto* arena = static_cast<Rdna2Arena*>(arena_va_);
@@ -573,6 +616,10 @@ bool Ps5Rdna2Gpu::render_xmb_backdrop_1080p(float time_sec,
     ka.prev_h = cached_prev_h_;
     ka.crossfade = static_cast<uint32_t>(crossfade_0_255);
     ka.flags = (show_waves ? 1u : 0u) | (dst_tiled_videoout != nullptr ? 2u : 0u);
+    ka.accent1_rgb = accent1_rgb;
+    ka.accent2_rgb = accent2_rgb;
+    ka.cam_zoom = cam_zoom;
+    ka.cam_pan_x = cam_pan_x;
 
     const bool ok = submit_compute_2d_sync(arena,
                                            slot_idx_,
@@ -592,6 +639,68 @@ bool Ps5Rdna2Gpu::render_xmb_backdrop_1080p(float time_sec,
     (void)crossfade_0_255;
     (void)show_waves;
     (void)dst_tiled_videoout;
+    (void)accent1_rgb;
+    (void)accent2_rgb;
+    (void)cam_zoom;
+    (void)cam_pan_x;
+    return false;
+#endif
+}
+
+bool Ps5Rdna2Gpu::build_frosted_backdrop_blur(const uint32_t* src_1080p,
+                                              bool src_is_tiled) noexcept {
+#ifdef P5PSP_PLATFORM_PS5
+    if (!ready_ || !arena_va_) return false;
+    auto* arena = static_cast<Rdna2Arena*>(arena_va_);
+
+    const uint32_t* src_ptr = src_1080p ? src_1080p : arena->ui_linear_fb;
+    // Evict CPU cachelines for ui_blur_fb so CPU UiCanvas reads fresh GPU-blurred pixels.
+    flush_range_parallel_gpu(arena->ui_blur_fb, sizeof(arena->ui_blur_fb));
+
+    UiBlurDownHKernarg ka_h{};
+    ka_h.dst_half = reinterpret_cast<uint64_t>(arena->ui_blur_tmp);
+    ka_h.src_full = reinterpret_cast<uint64_t>(src_ptr);
+    ka_h.src_w = kFrameWidth;
+    ka_h.src_h = kFrameHeight;
+    ka_h.src_is_tiled = src_is_tiled ? 1u : 0u;
+
+    uint64_t us_h = 0u;
+    if (!submit_compute_2d_sync(arena,
+                                slot_idx_,
+                                fence_seq_,
+                                kKernelUiBlurDownH,
+                                (kBlurWidth + 7u) / 8u,
+                                (kBlurHeight + 7u) / 8u,
+                                &ka_h,
+                                28u,
+                                us_h)) {
+        return false;
+    }
+
+    UiBlurVKernarg ka_v{};
+    ka_v.dst_half = reinterpret_cast<uint64_t>(arena->ui_blur_fb);
+    ka_v.src_half = reinterpret_cast<uint64_t>(arena->ui_blur_tmp);
+    ka_v.half_w = kBlurWidth;
+    ka_v.half_h = kBlurHeight;
+
+    uint64_t us_v = 0u;
+    const bool ok = submit_compute_2d_sync(arena,
+                                           slot_idx_,
+                                           fence_seq_,
+                                           kKernelUiBlurV,
+                                           (kBlurWidth + 7u) / 8u,
+                                           (kBlurHeight + 7u) / 8u,
+                                           &ka_v,
+                                           sizeof(ka_v),
+                                           us_v);
+    if (ok) {
+        last_dispatch_us_ = us_h + us_v;
+        total_dispatches_ += 2u;
+    }
+    return ok;
+#else
+    (void)src_1080p;
+    (void)src_is_tiled;
     return false;
 #endif
 }
@@ -639,7 +748,8 @@ bool Ps5Rdna2Gpu::present_psp_frame_to_videoout(uint32_t* dst_tiled_videoout,
                                                 bool bilinear,
                                                 bool scanlines,
                                                 bool viewport_only,
-                                                bool src_already_gpu_visible) noexcept {
+                                                bool src_already_gpu_visible,
+                                                uint8_t display_shader) noexcept {
 #ifdef P5PSP_PLATFORM_PS5
     if (!ready_ || !arena_va_ || !dst_tiled_videoout || !src_rgba) return false;
     if (src_w == 0u || src_h == 0u) return false;
@@ -678,7 +788,8 @@ bool Ps5Rdna2Gpu::present_psp_frame_to_videoout(uint32_t* dst_tiled_videoout,
     ka.src_w = src_w;
     ka.src_h = src_h;
     ka.src_stride = gpu_src_stride;
-    ka.flags = (bilinear ? 1u : 0u) | (scanlines ? 2u : 0u) | (viewport_only ? 4u : 0u);
+    ka.flags = (bilinear ? 1u : 0u) | (scanlines ? 2u : 0u) | (viewport_only ? 4u : 0u) |
+               ((static_cast<uint32_t>(display_shader) & 3u) << 4);
 
     const bool ok = submit_compute_2d_sync(arena,
                                            slot_idx_,
@@ -707,6 +818,7 @@ bool Ps5Rdna2Gpu::present_psp_frame_to_videoout(uint32_t* dst_tiled_videoout,
     (void)scanlines;
     (void)viewport_only;
     (void)src_already_gpu_visible;
+    (void)display_shader;
     return false;
 #endif
 }

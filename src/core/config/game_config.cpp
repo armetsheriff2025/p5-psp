@@ -90,6 +90,8 @@ bool load_game_config(const char* disc_id, GameConfig& out_cfg) noexcept {
     if (raw.cpu_clock_mode > 2u) raw.cpu_clock_mode = 0u;
     if (raw.audio_filter > 2u) raw.audio_filter = 0u;
     if (raw.cheats_enabled > 1u) raw.cheats_enabled = 0u;
+    if (raw.display_shader > 3u) raw.display_shader = 0u;
+    if (raw.perf_hud_mode > 2u) raw.perf_hud_mode = 0u;
     out_cfg = raw;
     return true;
 }
@@ -176,6 +178,123 @@ size_t import_persistent_backup(const char* explicit_src,
     total += platform::copy_directory_tree(src_saves, dst_saves);
     total += platform::copy_directory_tree(src_cfg, dst_cfg);
     return total;
+}
+
+const LibraryStatsEntry* LibraryStatsStore::find(const char* raw_id) const noexcept {
+    char key[32]{};
+    sanitize_config_key(raw_id, key, sizeof(key));
+    if (key[0] == '\0') return nullptr;
+    const size_t n = (count <= kMaxEntries) ? static_cast<size_t>(count) : kMaxEntries;
+    for (size_t i = 0u; i < n; ++i) {
+        if (std::strcmp(entries[i].key, key) == 0) {
+            return &entries[i];
+        }
+    }
+    return nullptr;
+}
+
+LibraryStatsEntry* LibraryStatsStore::find_or_create(const char* raw_id) noexcept {
+    char key[32]{};
+    sanitize_config_key(raw_id, key, sizeof(key));
+    if (key[0] == '\0') return nullptr;
+    const size_t n = (count <= kMaxEntries) ? static_cast<size_t>(count) : kMaxEntries;
+    for (size_t i = 0u; i < n; ++i) {
+        if (std::strcmp(entries[i].key, key) == 0) {
+            return &entries[i];
+        }
+    }
+    if (n < kMaxEntries) {
+        auto& e = entries[n];
+        e = LibraryStatsEntry{};
+        std::snprintf(e.key, sizeof(e.key), "%s", key);
+        count = static_cast<uint16_t>(n + 1u);
+        return &e;
+    }
+    return nullptr;
+}
+
+void LibraryStatsStore::record_session(const char* raw_id, uint32_t session_seconds) noexcept {
+    auto* e = find_or_create(raw_id);
+    if (!e) return;
+    e->playtime_seconds += session_seconds;
+    ++e->launch_count;
+    e->last_played_seq = next_seq++;
+}
+
+bool LibraryStatsStore::toggle_favorite(const char* raw_id) noexcept {
+    auto* e = find_or_create(raw_id);
+    if (!e) return false;
+    e->favorite = e->favorite ? 0u : 1u;
+    return e->favorite != 0u;
+}
+
+bool load_library_stats(LibraryStatsStore& out_store) noexcept {
+    char path[256]{};
+    std::snprintf(path, sizeof(path), "%s/config/library_stats.bin", platform::persistent_root_dir());
+    LibraryStatsStore raw{};
+    size_t total = 0u;
+    const size_t got = platform::read_file_bytes(path, reinterpret_cast<uint8_t*>(&raw), sizeof(raw), &total);
+    if (got != sizeof(raw) || total != sizeof(raw)) return false;
+    if (raw.magic != LibraryStatsStore::kMagic || raw.version != LibraryStatsStore::kVersion) return false;
+    if (raw.count > LibraryStatsStore::kMaxEntries) return false;
+    const uint32_t crc = compute_crc32(reinterpret_cast<const uint8_t*>(&raw), sizeof(raw) - sizeof(raw.crc32));
+    if (raw.crc32 != crc) return false;
+    if (raw.next_seq == 0u) raw.next_seq = 1u;
+    out_store = raw;
+    return true;
+}
+
+bool save_library_stats(const LibraryStatsStore& store) noexcept {
+    char path[256]{};
+    std::snprintf(path, sizeof(path), "%s/config/library_stats.bin", platform::persistent_root_dir());
+    LibraryStatsStore out = store;
+    out.magic = LibraryStatsStore::kMagic;
+    out.version = LibraryStatsStore::kVersion;
+    if (out.count > LibraryStatsStore::kMaxEntries) out.count = static_cast<uint16_t>(LibraryStatsStore::kMaxEntries);
+    out.crc32 = compute_crc32(reinterpret_cast<const uint8_t*>(&out), sizeof(out) - sizeof(out.crc32));
+    return platform::write_file_atomic(path, reinterpret_cast<const uint8_t*>(&out), sizeof(out));
+}
+
+bool load_shell_profile(ShellProfileConfig& out_profile) noexcept {
+    char path[256]{};
+    std::snprintf(path, sizeof(path), "%s/config/shell_settings.bin", platform::persistent_root_dir());
+    ShellProfileConfig raw{};
+    size_t total = 0u;
+    const size_t got = platform::read_file_bytes(path, reinterpret_cast<uint8_t*>(&raw), sizeof(raw), &total);
+    if (got != sizeof(raw) || total != sizeof(raw)) return false;
+    if (raw.magic != ShellProfileConfig::kMagic ||
+        raw.version != ShellProfileConfig::kVersion ||
+        raw.struct_size != sizeof(ShellProfileConfig)) {
+        return false;
+    }
+    const uint32_t crc = compute_crc32(reinterpret_cast<const uint8_t*>(&raw), sizeof(raw) - sizeof(raw.crc32));
+    if (raw.crc32 != crc) return false;
+    if (raw.default_render_mode > 3u) raw.default_render_mode = 3u;
+    if (raw.default_fullscreen_4x > 1u) raw.default_fullscreen_4x = 1u;
+    if (raw.default_right_stick_mode > 3u) raw.default_right_stick_mode = 0u;
+    if (raw.default_rumble_strength > 100u) raw.default_rumble_strength = 60u;
+    if (raw.default_audio_filter > 2u) raw.default_audio_filter = 1u;
+    if (raw.default_display_shader > 3u) raw.default_display_shader = 0u;
+    if (raw.default_perf_hud_mode > 2u) raw.default_perf_hud_mode = 0u;
+    if (raw.theme_preset > 3u) raw.theme_preset = 0u;
+    raw.player_nickname[sizeof(raw.player_nickname) - 1u] = '\0';
+    if (raw.player_nickname[0] == '\0') {
+        std::snprintf(raw.player_nickname, sizeof(raw.player_nickname), "PLAYER_PS5");
+    }
+    out_profile = raw;
+    return true;
+}
+
+bool save_shell_profile(const ShellProfileConfig& profile) noexcept {
+    char path[256]{};
+    std::snprintf(path, sizeof(path), "%s/config/shell_settings.bin", platform::persistent_root_dir());
+    ShellProfileConfig out = profile;
+    out.magic = ShellProfileConfig::kMagic;
+    out.version = ShellProfileConfig::kVersion;
+    out.struct_size = static_cast<uint16_t>(sizeof(ShellProfileConfig));
+    out.player_nickname[sizeof(out.player_nickname) - 1u] = '\0';
+    out.crc32 = compute_crc32(reinterpret_cast<const uint8_t*>(&out), sizeof(out) - sizeof(out.crc32));
+    return platform::write_file_atomic(path, reinterpret_cast<const uint8_t*>(&out), sizeof(out));
 }
 
 }  // namespace p5psp::core

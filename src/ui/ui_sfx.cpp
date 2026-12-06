@@ -62,21 +62,27 @@ void UiSoundscape::spawn_voice(uint32_t delay_ms,
     v.add_harmonic = add_harmonic;
 }
 
-void UiSoundscape::play(UiSound sound) noexcept {
+void UiSoundscape::play(UiSound sound, float pan) noexcept {
     if (haptics_enabled_) {
         uint8_t small_pulse = 0u;
+        uint8_t large_pulse = 0u;
         uint8_t frames = 0u;
         switch (sound) {
-            case UiSound::Move:     small_pulse = 26u; frames = 1u; break;
-            case UiSound::Confirm:  small_pulse = 54u; frames = 2u; break;
-            case UiSound::Back:     small_pulse = 20u; frames = 1u; break;
+            case UiSound::Move:         small_pulse = 26u; frames = 1u; break;
+            case UiSound::Confirm:      small_pulse = 54u; frames = 2u; break;
+            case UiSound::Back:         small_pulse = 20u; frames = 1u; break;
             case UiSound::TabLeft:
-            case UiSound::TabRight: small_pulse = 34u; frames = 2u; break;
-            case UiSound::Error:    small_pulse = 72u; frames = 3u; break;
+            case UiSound::TabRight:     small_pulse = 34u; frames = 2u; break;
+            case UiSound::Bump:         large_pulse = 38u; frames = 2u; break;
+            case UiSound::OverlayOpen:  small_pulse = 44u; frames = 2u; break;
+            case UiSound::OverlayClose: small_pulse = 24u; frames = 1u; break;
+            case UiSound::Favorite:     small_pulse = 48u; frames = 2u; break;
+            case UiSound::Shutter:      small_pulse = 64u; large_pulse = 32u; frames = 2u; break;
+            case UiSound::Error:        small_pulse = 72u; large_pulse = 40u; frames = 3u; break;
             default: break;
         }
-        if (small_pulse > 0u) {
-            platform::set_pad_vibration(small_pulse, 0u);
+        if (small_pulse > 0u || large_pulse > 0u) {
+            platform::set_pad_vibration(small_pulse, large_pulse);
             haptic_frames_left_ = frames;
         }
     }
@@ -84,6 +90,10 @@ void UiSoundscape::play(UiSound sound) noexcept {
     if (!sfx_enabled_) {
         return;
     }
+
+    const float p = std::clamp(pan, -0.6f, 0.6f);
+    const float gl = 1.0f - std::max(0.0f, p);
+    const float gr = 1.0f + std::min(0.0f, p);
 
     switch (sound) {
         case UiSound::Boot:
@@ -93,9 +103,9 @@ void UiSoundscape::play(UiSound sound) noexcept {
             spawn_voice(155u, 480u, 1174.66f, 1174.66f, 0.13f, 0.13f, false);
             break;
         case UiSound::Move:
-            // Crisp tactile woody click
-            spawn_voice(0u, 15u, 1750.0f, 1180.0f, 0.15f, 0.15f, false);
-            spawn_voice(0u, 18u, 720.0f, 520.0f, 0.10f, 0.10f, false);
+            // Crisp tactile woody click subtly stereo-panned to focused card X position
+            spawn_voice(0u, 15u, 1750.0f, 1180.0f, 0.15f * gl, 0.15f * gr, false);
+            spawn_voice(0u, 18u, 720.0f, 520.0f, 0.10f * gl, 0.10f * gr, false);
             break;
         case UiSound::Confirm:
             // Bright two-tone crystal confirm chime
@@ -117,6 +127,29 @@ void UiSoundscape::play(UiSound sound) noexcept {
         case UiSound::Toast:
             // Gentle bell ping
             spawn_voice(0u, 165u, 1046.5f, 1046.5f, 0.14f, 0.14f, true);
+            break;
+        case UiSound::Bump:
+            // Low weighted tactile boundary thud (PlayStation list-edge feel)
+            spawn_voice(0u, 42u, 185.0f, 92.0f, 0.17f * gl, 0.17f * gr, false);
+            break;
+        case UiSound::OverlayOpen:
+            // Rising frosted-glass chord
+            spawn_voice(0u,  130u, 440.0f, 659.25f, 0.13f, 0.11f, true);
+            spawn_voice(35u, 160u, 659.25f, 987.77f, 0.11f, 0.14f, true);
+            break;
+        case UiSound::OverlayClose:
+            // Soft descending glass settle
+            spawn_voice(0u, 120u, 783.99f, 440.0f, 0.12f, 0.12f, false);
+            break;
+        case UiSound::Favorite:
+            // Warm liquid-gold two-note shimmer
+            spawn_voice(0u,  95u, 987.77f, 987.77f, 0.13f, 0.13f, true);
+            spawn_voice(55u, 180u, 1479.98f, 1479.98f, 0.13f, 0.15f, true);
+            break;
+        case UiSound::Shutter:
+            // Crisp mechanical camera shutter click
+            spawn_voice(0u,  14u, 2600.0f, 900.0f, 0.18f, 0.18f, false);
+            spawn_voice(26u, 22u, 1950.0f, 680.0f, 0.15f, 0.15f, false);
             break;
         case UiSound::Error:
             // Muted low double thud

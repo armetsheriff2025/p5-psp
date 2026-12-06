@@ -13,6 +13,8 @@ SRC_CL = ROOT / "ps5/shaders/p5psp_rdna2_kernels.cl"
 OUT_HPP = ROOT / "src/platform/ps5/ps5_rdna2_shaders.hpp"
 KERNELS = [
     ("xmb_backdrop_1080p", 8, 8, 1),
+    ("ui_blur_downsample_h", 8, 8, 1),
+    ("ui_blur_v", 8, 8, 1),
     ("blit_linear_to_ps5_tiled", 8, 8, 1),
     ("psp_present_upscale_tiled", 8, 8, 1),
     ("ge_rasterize_hd_tiles", 8, 8, 1),

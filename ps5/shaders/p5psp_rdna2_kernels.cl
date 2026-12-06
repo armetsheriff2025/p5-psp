@@ -78,33 +78,77 @@ kernel void xmb_backdrop_1080p(global u32* dst,
                                u32 prev_w,
                                u32 prev_h,
                                u32 crossfade,
-                               u32 flags) {
+                               u32 flags,
+                               u32 accent1_rgb,
+                               u32 accent2_rgb,
+                               float cam_zoom,
+                               float cam_pan_x) {
     const u32 x = __builtin_amdgcn_workgroup_id_x() * 8u + __builtin_amdgcn_workitem_id_x();
     const u32 y = __builtin_amdgcn_workgroup_id_y() * 8u + __builtin_amdgcn_workitem_id_y();
     if (x >= dst_w || y >= dst_h) return;
 
-    // Custom Obsidian & Liquid Amber/Cyan Console OS backdrop gradient
+    // Custom Obsidian & Adaptive Aura backdrop gradient
     const u32 ym = (y < (dst_h >> 1)) ? y : (dst_h - y);
     const u32 grad_r = 7u + (ym * 13u) / dst_h;
     const u32 grad_g = 8u + (ym * 14u) / dst_h;
     const u32 grad_b = 13u + (ym * 24u) / dst_h;
     u32 col = 0xFF000000u | (grad_b << 16) | (grad_g << 8) | grad_r;
 
+    const u32 a1 = (accent1_rgb != 0u) ? accent1_rgb : 0x002A98F5u;  // Default liquid amber
+    const u32 a2 = (accent2_rgb != 0u) ? accent2_rgb : 0x00ECC62Au;  // Default electric cyan
+    const u32 a1_r = a1 & 0xFFu;
+    const u32 a1_g = (a1 >> 8) & 0xFFu;
+    const u32 a1_b = (a1 >> 16) & 0xFFu;
+    const u32 a2_r = a2 & 0xFFu;
+    const u32 a2_g = (a2 >> 8) & 0xFFu;
+    const u32 a2_b = (a2 >> 16) & 0xFFu;
+
     const int has_curr = (pic_curr != 0 && curr_w > 1u && curr_h > 1u);
     const int has_prev = (pic_prev != 0 && prev_w > 1u && prev_h > 1u && crossfade < 255u);
 
     if (has_curr || has_prev) {
-        const u32 w_den = dst_w - 1u;
-        const u32 h_den = dst_h - 1u;
+        const float zoom = (cam_zoom >= 1.0f && cam_zoom <= 1.25f) ? cam_zoom : 1.0f;
+        const float inv_z = 1.0f / zoom;
+        float nu = ((float)x / (float)(dst_w - 1u) - 0.5f) * inv_z + 0.5f + cam_pan_x;
+        float nv = ((float)y / (float)(dst_h - 1u) - 0.5f) * inv_z + 0.5f;
+        if (nu < 0.0f) nu = 0.0f;
+        if (nu > 1.0f) nu = 1.0f;
+        if (nv < 0.0f) nv = 0.0f;
+        if (nv > 1.0f) nv = 1.0f;
+
         u32 c_curr = col;
         if (has_curr) {
-            const u32 fx = (x * ((curr_w - 1u) << 8)) / w_den;
-            const u32 fy = (y * ((curr_h - 1u) << 8)) / h_den;
-            c_curr = sample_bilinear_rgba(pic_curr, curr_w, curr_h, curr_w, fx, fy);
+            const u32 max_fx = (curr_w - 1u) << 8;
+            const u32 max_fy = (curr_h - 1u) << 8;
+            const u32 fx = (u32)(nu * (float)max_fx);
+            const u32 fy = (u32)(nv * (float)max_fy);
+            const u32 cc = sample_bilinear_rgba(pic_curr, curr_w, curr_h, curr_w, fx, fy);
+            // Subtle unsharp detail boost so 480x272 PIC1.PNG looks razor-crisp on 4K/1080p TVs
+            const u32 fx_l = (fx > 192u) ? (fx - 192u) : 0u;
+            const u32 fx_r = (fx + 192u < max_fx) ? (fx + 192u) : max_fx;
+            const u32 fy_u = (fy > 192u) ? (fy - 192u) : 0u;
+            const u32 fy_d = (fy + 192u < max_fy) ? (fy + 192u) : max_fy;
+            const u32 c0 = sample_bilinear_rgba(pic_curr, curr_w, curr_h, curr_w, fx_l, fy);
+            const u32 c1 = sample_bilinear_rgba(pic_curr, curr_w, curr_h, curr_w, fx_r, fy);
+            const u32 c2 = sample_bilinear_rgba(pic_curr, curr_w, curr_h, curr_w, fx, fy_u);
+            const u32 c3 = sample_bilinear_rgba(pic_curr, curr_w, curr_h, curr_w, fx, fy_d);
+            const int sr = (int)(cc & 0xFFu);
+            const int sg = (int)((cc >> 8) & 0xFFu);
+            const int sb = (int)((cc >> 16) & 0xFFu);
+            const int ar = (int)(((c0 & 0xFFu) + (c1 & 0xFFu) + (c2 & 0xFFu) + (c3 & 0xFFu)) >> 2);
+            const int ag = (int)((((c0 >> 8) & 0xFFu) + ((c1 >> 8) & 0xFFu) + ((c2 >> 8) & 0xFFu) + ((c3 >> 8) & 0xFFu)) >> 2);
+            const int ab = (int)((((c0 >> 16) & 0xFFu) + ((c1 >> 16) & 0xFFu) + ((c2 >> 16) & 0xFFu) + ((c3 >> 16) & 0xFFu)) >> 2);
+            int ur = sr + ((sr - ar) * 3) / 8;
+            int ug = sg + ((sg - ag) * 3) / 8;
+            int ub = sb + ((sb - ab) * 3) / 8;
+            ur = (ur < 0) ? 0 : ((ur > 255) ? 255 : ur);
+            ug = (ug < 0) ? 0 : ((ug > 255) ? 255 : ug);
+            ub = (ub < 0) ? 0 : ((ub > 255) ? 255 : ub);
+            c_curr = 0xFF000000u | ((u32)ub << 16) | ((u32)ug << 8) | (u32)ur;
         }
         if (has_prev) {
-            const u32 fx = (x * ((prev_w - 1u) << 8)) / w_den;
-            const u32 fy = (y * ((prev_h - 1u) << 8)) / h_den;
+            const u32 fx = (u32)(nu * (float)((prev_w - 1u) << 8));
+            const u32 fy = (u32)(nv * (float)((prev_h - 1u) << 8));
             const u32 c_prev = sample_bilinear_rgba(pic_prev, prev_w, prev_h, prev_w, fx, fy);
             const u32 t = crossfade;
             const u32 it = 255u - t;
@@ -116,18 +160,19 @@ kernel void xmb_backdrop_1080p(global u32* dst,
             col = c_curr;
         }
 
-        // Cinematic Bottom-Dock vignette: keep upper 55% PIC1 artwork vivid, fade lower stage into matte obsidian
+        // Cinematic Bottom-Dock vignette: keep upper 55% PIC1 artwork vivid, fade lower stage into obsidian
+        const u32 h_den = dst_h - 1u;
         const u32 y_norm = (y * 256u) / h_den;
-        u32 vig = 232u;
-        if (y_norm < 26u) {
-            vig = 160u + (y_norm * 72u) / 26u;
+        u32 vig = 234u;
+        if (y_norm < 24u) {
+            vig = 158u + (y_norm * 76u) / 24u;
         } else if (y_norm > 134u) {
             const u32 drop = ((y_norm - 134u) * 198u) / 122u;
-            vig = (232u > drop) ? (232u - drop) : 34u;
+            vig = (234u > drop) ? (234u - drop) : 36u;
         }
         u32 lv = vig;
-        if (x < 720u && y > 500u) {
-            const u32 lfade = ((720u - x) * 28u) >> 9;
+        if (x < 720u && y > 480u) {
+            const u32 lfade = ((720u - x) * 32u) >> 9;
             lv = (lv > lfade + 30u) ? (lv - lfade) : 30u;
         }
         const u32 ilv = 256u - lv;
@@ -135,35 +180,52 @@ kernel void xmb_backdrop_1080p(global u32* dst,
         const u32 g = ((((col >> 8) & 0xFFu) * lv) + (9u * ilv)) >> 8;
         const u32 b = ((((col >> 16) & 0xFFu) * lv) + (15u * ilv)) >> 8;
         col = 0xFF000000u | (b << 16) | (g << 8) | r;
+    } else {
+        // Soft ambient top-horizon aura on non-PIC1 hubs (tinted by active theme accent)
+        if (y < 520u) {
+            const int dx = (int)x - 960;
+            const int dy = (int)y - 160;
+            const u32 d2 = (u32)(dx * dx) / 2200u + (u32)(dy * dy) / 480u;
+            if (d2 < 256u) {
+                const u32 ga = ((256u - d2) * 28u) >> 8;
+                col = add_glow_rgba(col, a1_r, a1_g, a1_b, ga);
+            }
+        }
     }
 
-    // Dual-tone Liquid Amber & Electric Cyan RDNA2 aurora ribbons
+    // Dual-tone Adaptive / Liquid Amber & Electric Cyan RDNA2 aurora ribbons
     if ((flags & 1u) != 0u && wave_lut != 0 && x < 1920u) {
         const float fy = (float)y;
         const float d1 = fy - wave_lut[x];
         const float h1 = wave_lut[1920u + x];
         if (d1 >= -4.0f && d1 <= h1) {
+            const u32 hi_r = (a1_r + 255u) >> 1;
+            const u32 hi_g = (a1_g + 255u) >> 1;
+            const u32 hi_b = (a1_b + 255u) >> 1;
             if (d1 < 0.0f) {
                 const u32 ea = (u32)((4.0f + d1) * 16.0f);
-                col = add_glow_rgba(col, 255u, 206u, 112u, ea);
+                col = add_glow_rgba(col, hi_r, hi_g, hi_b, ea);
             } else {
                 const float u = 1.0f - (d1 * wave_lut[3840u + x]);
                 u32 a = (u32)((u * u) * 56.0f);
                 if (d1 < 3.5f) a += (u32)((3.5f - d1) * 18.0f);
-                col = add_glow_rgba(col, 245u, 152u, 42u, a);
+                col = add_glow_rgba(col, a1_r, a1_g, a1_b, a);
             }
         }
         const float d2 = fy - wave_lut[5760u + x];
         const float h2 = wave_lut[7680u + x];
         if (d2 >= -4.0f && d2 <= h2) {
+            const u32 hi_r = (a2_r + 255u) >> 1;
+            const u32 hi_g = (a2_g + 255u) >> 1;
+            const u32 hi_b = (a2_b + 255u) >> 1;
             if (d2 < 0.0f) {
                 const u32 ea = (u32)((4.0f + d2) * 14.0f);
-                col = add_glow_rgba(col, 128u, 236u, 255u, ea);
+                col = add_glow_rgba(col, hi_r, hi_g, hi_b, ea);
             } else {
                 const float u = 1.0f - (d2 * wave_lut[9600u + x]);
                 u32 a = (u32)((u * u) * 44.0f);
                 if (d2 < 3.0f) a += (u32)((3.0f - d2) * 15.0f);
-                col = add_glow_rgba(col, 42u, 198u, 236u, a);
+                col = add_glow_rgba(col, a2_r, a2_g, a2_b, a);
             }
         }
     }
@@ -173,6 +235,82 @@ kernel void xmb_backdrop_1080p(global u32* dst,
     } else {
         dst[y * dst_w + x] = col;
     }
+}
+
+// Kernel 1b: RDNA2 Frosted-Glass Half-Res Horizontal Gaussian Blur (1920x1080 -> 960x540).
+// Supports both linear RGBA8888 (ui_linear_fb) and PS5 RDNA2-tiled VideoOut frames (Control Center!).
+__attribute__((reqd_work_group_size(8, 8, 1)))
+kernel void ui_blur_downsample_h(global u32* dst_half,
+                                 const global u32* src_full,
+                                 u32 src_w,
+                                 u32 src_h,
+                                 u32 src_is_tiled) {
+    const u32 hx = __builtin_amdgcn_workgroup_id_x() * 8u + __builtin_amdgcn_workitem_id_x();
+    const u32 hy = __builtin_amdgcn_workgroup_id_y() * 8u + __builtin_amdgcn_workitem_id_y();
+    const u32 hw = src_w >> 1;
+    const u32 hh = src_h >> 1;
+    if (hx >= hw || hy >= hh) return;
+
+    // 9-tap wide Gaussian kernel spanning +-16 full-res pixels horizontally (sum of weights = 256)
+    const int offs[9] = {-16, -12, -8, -4, 0, 4, 8, 12, 16};
+    const u32 wts[9] = {8u, 18u, 32u, 46u, 48u, 46u, 32u, 18u, 8u};
+    const int cx = (int)(hx * 2u);
+    const u32 cy = hy * 2u;
+    const int max_x = (int)src_w - 1;
+
+    u32 sr = 0u, sg = 0u, sb = 0u;
+    for (int i = 0; i < 9; ++i) {
+        int sx = cx + offs[i];
+        if (sx < 0) sx = 0;
+        if (sx > max_x) sx = max_x;
+        const u32 px = (src_is_tiled != 0u) ? src_full[ps5_tiled_dword_offset((u32)sx, cy)]
+                                            : src_full[cy * src_w + (u32)sx];
+        const u32 wt = wts[i];
+        sr += (px & 0xFFu) * wt;
+        sg += ((px >> 8) & 0xFFu) * wt;
+        sb += ((px >> 16) & 0xFFu) * wt;
+    }
+    dst_half[hy * hw + hx] = 0xFF000000u | ((sb >> 8) << 16) | ((sg >> 8) << 8) | (sr >> 8);
+}
+
+// Kernel 1c: RDNA2 Frosted-Glass Vertical Gaussian Blur + Subtle Acrylic Vibrancy Lift (960x540 -> 960x540).
+__attribute__((reqd_work_group_size(8, 8, 1)))
+kernel void ui_blur_v(global u32* dst_half,
+                      const global u32* src_half,
+                      u32 half_w,
+                      u32 half_h) {
+    const u32 hx = __builtin_amdgcn_workgroup_id_x() * 8u + __builtin_amdgcn_workitem_id_x();
+    const u32 hy = __builtin_amdgcn_workgroup_id_y() * 8u + __builtin_amdgcn_workitem_id_y();
+    if (hx >= half_w || hy >= half_h) return;
+
+    const int offs[9] = {-8, -6, -4, -2, 0, 2, 4, 6, 8};
+    const u32 wts[9] = {8u, 18u, 32u, 46u, 48u, 46u, 32u, 18u, 8u};
+    const int cy = (int)hy;
+    const int max_y = (int)half_h - 1;
+
+    u32 sr = 0u, sg = 0u, sb = 0u;
+    for (int i = 0; i < 9; ++i) {
+        int sy = cy + offs[i];
+        if (sy < 0) sy = 0;
+        if (sy > max_y) sy = max_y;
+        const u32 px = src_half[(u32)sy * half_w + hx];
+        const u32 wt = wts[i];
+        sr += (px & 0xFFu) * wt;
+        sg += ((px >> 8) & 0xFFu) * wt;
+        sb += ((px >> 16) & 0xFFu) * wt;
+    }
+    int r = (int)(sr >> 8);
+    int g = (int)(sg >> 8);
+    int b = (int)(sb >> 8);
+    // Gentle Acrylic saturation boost (1.16x around luma) so frosted glass feels vivid & luminous
+    const int luma = (r * 77 + g * 150 + b * 29) >> 8;
+    r = luma + ((r - luma) * 37) / 32;
+    g = luma + ((g - luma) * 37) / 32;
+    b = luma + ((b - luma) * 37) / 32;
+    r = (r < 0) ? 0 : ((r > 255) ? 255 : r);
+    g = (g < 0) ? 0 : ((g > 255) ? 255 : g);
+    b = (b < 0) ? 0 : ((b > 255) ? 255 : b);
+    dst_half[hy * half_w + hx] = 0xFF000000u | ((u32)b << 16) | ((u32)g << 8) | (u32)r;
 }
 
 // Kernel 1: Linear 1920x1080 RGBA8888 -> PS5 VideoOut 4x4 RDNA2-Tiled Blitter.
@@ -187,9 +325,12 @@ kernel void blit_linear_to_ps5_tiled(global u32* dst_tiled,
     dst_tiled[ps5_tiled_dword_offset(x, y)] = src_linear[y * dst_w + x];
 }
 
-// Kernel 2: Hardware-Accelerated PSP Gameplay Upscaler + Optional Scanlines -> PS5 VideoOut RDNA2-Tiled.
-// flags: bit 0 = bilinear filter (0 = crisp nearest), bit 1 = subtle CRT scanlines,
-//        bit 2 = viewport-only write (leave HUD border pixels untouched for 3X mode).
+// Kernel 2: Hardware-Accelerated PSP Gameplay Upscaler + Live Presentation Shaders -> PS5 VideoOut RDNA2-Tiled.
+// flags:
+//   bit 0 = bilinear filter (0 = crisp nearest)
+//   bit 1 = legacy scanlines toggle
+//   bit 2 = viewport-only write (leave HUD border pixels untouched for 3X mode)
+//   bits [5:4] = display_shader (0=Clean Bilinear/default, 1=Crisp Sharp Pixel, 2=PSP LCD Subpixel Grid, 3=Retro CRT Scanlines)
 __attribute__((reqd_work_group_size(8, 8, 1)))
 kernel void psp_present_upscale_tiled(global u32* dst_tiled,
                                       const global u32* src_linear,
@@ -216,8 +357,11 @@ kernel void psp_present_upscale_tiled(global u32* dst_tiled,
 
     const u32 lx = x - vp_x;
     const u32 ly = y - vp_y;
+    const u32 shader_mode = (flags >> 4) & 3u;
+    const int use_bilinear = (shader_mode == 1u) ? 0 : (((flags & 1u) != 0u || shader_mode != 0u) ? 1 : 0);
+
     u32 col;
-    if ((flags & 1u) != 0u && src_w > 1u && src_h > 1u) {
+    if (use_bilinear && src_w > 1u && src_h > 1u) {
         const u32 fx8 = (lx * ((src_w - 1u) << 8)) / (vp_w - 1u);
         const u32 fy8 = (ly * ((src_h - 1u) << 8)) / (vp_h - 1u);
         col = sample_bilinear_rgba(src_linear, src_w, src_h, src_stride, fx8, fy8);
@@ -226,10 +370,35 @@ kernel void psp_present_upscale_tiled(global u32* dst_tiled,
         const u32 sy = (ly * src_h) / vp_h;
         col = src_linear[sy * src_stride + sx] | 0xFF000000u;
     }
-    if ((flags & 2u) != 0u && ((y & 3u) == 3u)) {
-        const u32 r = ((col & 0xFFu) * 204u) >> 8;
-        const u32 g = (((col >> 8) & 0xFFu) * 204u) >> 8;
-        const u32 b = (((col >> 16) & 0xFFu) * 204u) >> 8;
+
+    if (shader_mode == 2u) {
+        // PSP LCD Subpixel Grid: subtle 4x4 cell micro-border + gentle RGB subpixel phosphor emphasis
+        u32 r = col & 0xFFu;
+        u32 g = (col >> 8) & 0xFFu;
+        u32 b = (col >> 16) & 0xFFu;
+        const u32 gx = lx & 3u;
+        const u32 gy = ly & 3u;
+        const u32 cell_mul = (gy == 3u) ? 216u : ((gx == 3u) ? 228u : 264u);
+        const u32 sub_r = (gx == 0u) ? 268u : 248u;
+        const u32 sub_g = (gx == 1u) ? 268u : 248u;
+        const u32 sub_b = (gx == 2u) ? 268u : 248u;
+        r = (r * cell_mul * sub_r) >> 16;
+        g = (g * cell_mul * sub_g) >> 16;
+        b = (b * cell_mul * sub_b) >> 16;
+        if (r > 255u) r = 255u;
+        if (g > 255u) g = 255u;
+        if (b > 255u) b = 255u;
+        col = 0xFF000000u | (b << 16) | (g << 8) | r;
+    } else if (shader_mode == 3u || (flags & 2u) != 0u) {
+        // Retro CRT Scanlines: smooth weighted scanline mask + brightness compensation
+        const u32 line_phase = ly & 3u;
+        const u32 mask = (line_phase == 0u) ? 276u : ((line_phase == 1u) ? 264u : ((line_phase == 2u) ? 216u : 178u));
+        u32 r = ((col & 0xFFu) * mask) >> 8;
+        u32 g = (((col >> 8) & 0xFFu) * mask) >> 8;
+        u32 b = (((col >> 16) & 0xFFu) * mask) >> 8;
+        if (r > 255u) r = 255u;
+        if (g > 255u) g = 255u;
+        if (b > 255u) b = 255u;
         col = 0xFF000000u | (b << 16) | (g << 8) | r;
     }
     dst_tiled[ps5_tiled_dword_offset(x, y)] = col;

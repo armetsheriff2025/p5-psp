@@ -192,6 +192,7 @@ build_inside_linux() {
     "$clangxx_bin" "${target_flags[@]}" -c "$ROOT_DIR/src/core/crypto/kirk_engine.cpp" -o "$obj_dir/kirk_engine.o"
     "$clangxx_bin" "${target_flags[@]}" -c "$ROOT_DIR/src/core/loader/deflate.cpp" -o "$obj_dir/deflate.o"
     "$clangxx_bin" "${target_flags[@]}" -c "$ROOT_DIR/src/core/loader/png_decoder.cpp" -o "$obj_dir/png_decoder.o"
+    "$clangxx_bin" "${target_flags[@]}" -c "$ROOT_DIR/src/core/loader/png_encoder.cpp" -o "$obj_dir/png_encoder.o"
     "$clangxx_bin" "${target_flags[@]}" -c "$ROOT_DIR/src/core/loader/prx_decryptor.cpp" -o "$obj_dir/prx_decryptor.o"
     "$clangxx_bin" "${target_flags[@]}" -c "$ROOT_DIR/src/core/loader/pbp_loader.cpp" -o "$obj_dir/pbp_loader.o"
     "$clangxx_bin" "${target_flags[@]}" -c "$ROOT_DIR/src/core/loader/elf_loader.cpp" -o "$obj_dir/elf_loader.o"
@@ -205,6 +206,7 @@ build_inside_linux() {
     "$clangxx_bin" "${target_flags[@]}" -c "$ROOT_DIR/src/ui/ui_font.cpp" -o "$obj_dir/ui_font.o"
     "$clangxx_bin" "${target_flags[@]}" -c "$ROOT_DIR/src/ui/ui_sfx.cpp" -o "$obj_dir/ui_sfx.o"
     "$clangxx_bin" "${target_flags[@]}" -c "$ROOT_DIR/src/ui/ui_shell.cpp" -o "$obj_dir/ui_shell.o"
+    "$clangxx_bin" "${target_flags[@]}" -c "$ROOT_DIR/src/ui/ui_control_center.cpp" -o "$obj_dir/ui_control_center.o"
     "$clangxx_bin" "${target_flags[@]}" -c "$ROOT_DIR/src/platform/pal.cpp" -o "$obj_dir/pal.o"
     "$clangxx_bin" "${target_flags[@]}" -c "$ROOT_DIR/src/platform/ps5/ps5_gpu_probe.cpp" -o "$obj_dir/ps5_gpu_probe.o"
     "$clangxx_bin" "${target_flags[@]}" -c "$ROOT_DIR/src/platform/ps5/ps5_rdna2_gpu.cpp" -o "$obj_dir/ps5_rdna2_gpu.o"
@@ -226,6 +228,7 @@ build_inside_linux() {
         "$obj_dir/kirk_engine.o" \
         "$obj_dir/deflate.o" \
         "$obj_dir/png_decoder.o" \
+        "$obj_dir/png_encoder.o" \
         "$obj_dir/prx_decryptor.o" \
         "$obj_dir/pbp_loader.o" \
         "$obj_dir/elf_loader.o" \
@@ -239,6 +242,7 @@ build_inside_linux() {
         "$obj_dir/ui_font.o" \
         "$obj_dir/ui_sfx.o" \
         "$obj_dir/ui_shell.o" \
+        "$obj_dir/ui_control_center.o" \
         "$obj_dir/pal.o" \
         "$obj_dir/ps5_gpu_probe.o" \
         "$obj_dir/ps5_rdna2_gpu.o" \

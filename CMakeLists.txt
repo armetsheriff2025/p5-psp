@@ -17,6 +17,7 @@ add_library(p5psp_core STATIC
     src/core/crypto/kirk_engine.cpp
     src/core/loader/deflate.cpp
     src/core/loader/png_decoder.cpp
+    src/core/loader/png_encoder.cpp
     src/core/loader/prx_decryptor.cpp
     src/core/loader/pbp_loader.cpp
     src/core/loader/elf_loader.cpp
@@ -30,6 +31,7 @@ add_library(p5psp_core STATIC
     src/ui/ui_font.cpp
     src/ui/ui_sfx.cpp
     src/ui/ui_shell.cpp
+    src/ui/ui_control_center.cpp
 )
 
 target_include_directories(p5psp_core

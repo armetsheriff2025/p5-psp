@@ -1,8 +1,12 @@
 #include "test_harness.hpp"
+#include "core/config/game_config.hpp"
+#include "core/loader/png_decoder.hpp"
+#include "core/loader/png_encoder.hpp"
 #include "platform/ps5/ps5_rdna2_gpu.hpp"
 #include "platform/ps5/ps5_rdna2_shaders.hpp"
 #include "ui/ui_anim.hpp"
 #include "ui/ui_canvas.hpp"
+#include "ui/ui_control_center.hpp"
 #include "ui/ui_font.hpp"
 #include "ui/ui_sfx.hpp"
 #include "ui/ui_shell.hpp"
@@ -228,13 +232,23 @@ P5_TEST(ui_shell_hub_navigation_hover_and_all_hub_renders) {
 P5_TEST(rdna2_shaders_and_shell_prerendered_backdrop) {
     using namespace p5psp::platform::rdna2_shaders;
 
-    // 1. Validate all 3 compiled gfx1013 Wave32 compute kernel binaries.
+    // 1. Validate all 6 compiled gfx1013 Wave32 compute kernel binaries.
     P5_EXPECT_TRUE(kKernel_xmb_backdrop_1080p.isa_dword_count > 64u);
     P5_EXPECT_EQ(kKernel_xmb_backdrop_1080p.group_x, 8u);
     P5_EXPECT_EQ(kKernel_xmb_backdrop_1080p.group_y, 8u);
-    P5_EXPECT_EQ(kKernel_xmb_backdrop_1080p.kernarg_size, 64u);
+    P5_EXPECT_EQ(kKernel_xmb_backdrop_1080p.kernarg_size, 80u);
     P5_EXPECT_TRUE(kKernel_xmb_backdrop_1080p.pgm_rsrc1 != 0u);
     P5_EXPECT_TRUE(kKernel_xmb_backdrop_1080p.pgm_rsrc2 != 0u);
+
+    P5_EXPECT_TRUE(kKernel_ui_blur_downsample_h.isa_dword_count > 32u);
+    P5_EXPECT_EQ(kKernel_ui_blur_downsample_h.group_x, 8u);
+    P5_EXPECT_EQ(kKernel_ui_blur_downsample_h.group_y, 8u);
+    P5_EXPECT_EQ(kKernel_ui_blur_downsample_h.kernarg_size, 28u);
+
+    P5_EXPECT_TRUE(kKernel_ui_blur_v.isa_dword_count > 32u);
+    P5_EXPECT_EQ(kKernel_ui_blur_v.group_x, 8u);
+    P5_EXPECT_EQ(kKernel_ui_blur_v.group_y, 8u);
+    P5_EXPECT_EQ(kKernel_ui_blur_v.kernarg_size, 24u);
 
     P5_EXPECT_TRUE(kKernel_blit_linear_to_ps5_tiled.isa_dword_count > 16u);
     P5_EXPECT_EQ(kKernel_blit_linear_to_ps5_tiled.group_x, 8u);
@@ -284,4 +298,144 @@ P5_TEST(rdna2_shaders_and_shell_prerendered_backdrop) {
         }
     }
     P5_EXPECT_TRUE(drew_ui);
+}
+
+P5_TEST(ui_frosted_glass_adaptive_accent_game_hub_and_grid_view) {
+    // 1. Dominant key-art accent extraction produces vibrant warm/cool tones.
+    std::vector<uint32_t> art(64u * 32u, rgba(220, 60, 40));
+    const uint32_t acc = extract_art_accent(art.data(), 64u, 32u);
+    P5_EXPECT_TRUE((acc & 0xFFu) > 200u);
+    P5_EXPECT_TRUE(((acc >> 16) & 0xFFu) < 120u);
+
+    // 2. Frosted glass blur + specular sweep + focus glow draw cleanly.
+    std::vector<uint32_t> fb(1920u * 1080u, rgba(20, 40, 80));
+    std::vector<uint32_t> blur_tmp(960u * 540u, 0u);
+    std::vector<uint32_t> blur_fb(960u * 540u, 0u);
+    UiCanvas c;
+    c.attach(fb.data(), 1920u, 1080u, SurfaceLayout::LinearRgba8);
+    c.fill_rect(200, 200, 400, 200, rgba(255, 180, 40));
+    c.compute_frosted_blur_cpu(blur_fb.data(), blur_tmp.data());
+    c.attach_blur_backdrop(blur_fb.data(), 960u, 540u);
+    c.draw_focus_glow(220, 220, 240, 120, 18, theme::kAccentAmber, 1.0f);
+    c.fill_frosted_glass(220, 220, 240, 120, 18, rgba(12, 14, 22, 185));
+    c.draw_specular_sweep(220, 220, 240, 120, 18, 0.45f, 80u);
+    P5_EXPECT_TRUE(c.get_pixel(300, 270) != rgba(255, 180, 40));
+
+    // 3. Two-depth Home (Down -> Per-Game Hub, Circle -> Home, R3 -> Grid View).
+    auto font = std::make_unique<UiFontAtlas>();
+    font->bake();
+    auto sfx = std::make_unique<UiSoundscape>();
+    sfx->reset();
+    auto shell = std::make_unique<UiShell>();
+    shell->init(ShellSettings{}, false);
+
+    ShellGameItem items[2]{};
+    std::snprintf(items[0].title, sizeof(items[0].title), "Naruto Shippuden");
+    std::snprintf(items[0].disc_id, sizeof(items[0].disc_id), "ULUS10582");
+    std::snprintf(items[0].region_tag, sizeof(items[0].region_tag), "USA");
+    items[0].playtime_seconds = 7420u;
+    std::snprintf(items[1].title, sizeof(items[1].title), "God of War");
+    std::snprintf(items[1].disc_id, sizeof(items[1].disc_id), "UCUS98737");
+    shell->set_games(items, 2u);
+
+    p5psp::platform::PadState idle{};
+    idle.connected = true;
+    p5psp::platform::PadState down = idle;
+    down.buttons = p5psp::platform::kPadDown;
+    (void)shell->update_60hz(down, sfx.get());
+    P5_EXPECT_TRUE(shell->in_game_hub());
+    for (int f = 0; f < 30; ++f) (void)shell->update_60hz(idle, sfx.get());
+    shell->render(c, *font, sfx.get(), false);
+
+    p5psp::platform::PadState circ = idle;
+    circ.buttons = p5psp::platform::kPadCircle;
+    (void)shell->update_60hz(circ, sfx.get());
+    P5_EXPECT_TRUE(!shell->in_game_hub());
+
+    p5psp::platform::PadState r3 = idle;
+    r3.buttons = p5psp::platform::kPadR3;
+    (void)shell->update_60hz(r3, sfx.get());
+    P5_EXPECT_TRUE(shell->in_grid_view());
+    for (int f = 0; f < 30; ++f) (void)shell->update_60hz(idle, sfx.get());
+    shell->render(c, *font, sfx.get(), false);
+}
+
+P5_TEST(ui_control_center_perf_hud_and_png_encoder_roundtrip) {
+    // 1. Clean-room PNG encoder -> decoder lossless RGB24 round-trip!
+    constexpr uint32_t kW = 64u;
+    constexpr uint32_t kH = 36u;
+    std::vector<uint32_t> src(kW * kH);
+    for (uint32_t y = 0u; y < kH; ++y) {
+        for (uint32_t x = 0u; x < kW; ++x) {
+            src[y * kW + x] = rgba(static_cast<uint8_t>(x * 4u),
+                                   static_cast<uint8_t>(y * 7u),
+                                   static_cast<uint8_t>((x + y) * 2u),
+                                   255u);
+        }
+    }
+    std::vector<uint8_t> png_bytes(p5psp::core::max_encoded_png_bytes(kW, kH));
+    const size_t png_len = p5psp::core::encode_png_rgb24(src.data(), kW, kH, kW, png_bytes.data(), png_bytes.size());
+    P5_EXPECT_TRUE(png_len > 100u);
+
+    std::vector<uint32_t> decoded(kW * kH, 0u);
+    std::vector<uint8_t> scratch(128u * 1024u, 0u);
+    p5psp::core::PngInfo info{};
+    P5_EXPECT_TRUE(p5psp::core::decode_png_rgba(png_bytes.data(), png_len, decoded.data(), decoded.size(),
+                                                scratch.data(), scratch.size(), info));
+    P5_EXPECT_EQ(info.width, kW);
+    P5_EXPECT_EQ(info.height, kH);
+    P5_EXPECT_EQ(decoded[0], src[0]);
+    P5_EXPECT_EQ(decoded[17u * kW + 33u], src[17u * kW + 33u]);
+
+    // 2. PS5 Control Center navigation, live display shader cycling & Perf HUD rendering.
+    auto font = std::make_unique<UiFontAtlas>();
+    font->bake();
+    auto sfx = std::make_unique<UiSoundscape>();
+    sfx->reset();
+
+    p5psp::core::GameConfig cfg{};
+    cfg.render_mode = 3u;
+    cfg.display_shader = 0u;
+    cfg.perf_hud_mode = 2u;
+
+    float hist[32]{};
+    for (int i = 0; i < 32; ++i) hist[i] = 16.5f + static_cast<float>(i % 4) * 0.4f;
+    PerfHudTelemetry perf{};
+    perf.fps = 59.8f;
+    perf.frame_ms = 16.7f;
+    perf.emu_us = 6200u;
+    perf.blit_us = 420u;
+    perf.jit_blocks = 1240u;
+    perf.render_mode = 3u;
+    perf.display_shader = 2u;
+    perf.frame_ms_history = hist;
+    perf.history_count = 32u;
+
+    UiControlCenter cc{};
+    cc.open("Naruto Shippuden: Ultimate Ninja Impact", "ULUS10582", cfg, perf);
+
+    p5psp::platform::PadState idle{};
+    idle.connected = true;
+    // Release touchpad, move right to Display tab (1), enter card (Cross), move down to Display Shader (1), press Right -> Crisp(1)!
+    (void)cc.update_60hz(idle, cfg, sfx.get());
+    p5psp::platform::PadState right = idle; right.buttons = p5psp::platform::kPadRight;
+    (void)cc.update_60hz(right, cfg, sfx.get());
+    P5_EXPECT_EQ(cc.selected_dock(), 1u);
+    (void)cc.update_60hz(idle, cfg, sfx.get());
+    p5psp::platform::PadState cross = idle; cross.buttons = p5psp::platform::kPadCross;
+    (void)cc.update_60hz(cross, cfg, sfx.get());
+    (void)cc.update_60hz(idle, cfg, sfx.get());
+    p5psp::platform::PadState down = idle; down.buttons = p5psp::platform::kPadDown;
+    (void)cc.update_60hz(down, cfg, sfx.get());
+    (void)cc.update_60hz(idle, cfg, sfx.get());
+    auto st = cc.update_60hz(right, cfg, sfx.get());
+    P5_EXPECT_TRUE(st.config_changed);
+    P5_EXPECT_EQ(cfg.display_shader, 1u);
+
+    std::vector<uint32_t> fb(1920u * 1080u, rgba(20, 30, 50));
+    UiCanvas canvas;
+    canvas.attach(fb.data(), 1920u, 1080u, SurfaceLayout::LinearRgba8);
+    cc.render(canvas, *font, cfg);
+    UiControlCenter::draw_perf_hud(canvas, *font, 2u, perf);
+    P5_EXPECT_TRUE(canvas.get_pixel(960, 600) != rgba(20, 30, 50));
 }

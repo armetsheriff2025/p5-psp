@@ -84,8 +84,18 @@ bool parse_param_sfo(const uint8_t* data, size_t size, SfoMetadata& out) noexcep
                 copy_bounded_str(out.category, sizeof(out.category), data + val_pos, copy_len);
             } else if (std::strcmp(key_ptr, "APP_VER") == 0) {
                 copy_bounded_str(out.app_ver, sizeof(out.app_ver), data + val_pos, copy_len);
+            } else if (std::strcmp(key_ptr, "DISC_VERSION") == 0) {
+                copy_bounded_str(out.disc_version, sizeof(out.disc_version), data + val_pos, copy_len);
             } else if (std::strcmp(key_ptr, "PSP_SYSTEM_VER") == 0) {
                 copy_bounded_str(out.psp_system_ver, sizeof(out.psp_system_ver), data + val_pos, copy_len);
+            } else if (std::strcmp(key_ptr, "SAVEDATA_TITLE") == 0) {
+                copy_bounded_str(out.savedata_title, sizeof(out.savedata_title), data + val_pos, copy_len);
+            } else if (std::strcmp(key_ptr, "SAVEDATA_DETAIL") == 0) {
+                copy_bounded_str(out.savedata_detail, sizeof(out.savedata_detail), data + val_pos, copy_len);
+            }
+        } else if (fmt == 0x0404u && copy_len >= 4u) {
+            if (std::strcmp(key_ptr, "PARENTAL_LEVEL") == 0) {
+                out.parental_level = read_le32(data + val_pos);
             }
         }
     }

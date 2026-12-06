@@ -716,16 +716,110 @@ void build_console_icon(UiIcon icon, GlyphBuilder& g) noexcept {
             g.arc(0.42f, 0.49f, 0.26f, 0.26f, -52.0f, 232.0f, 14);
             g.line(0.42f, 0.14f, 0.42f, 0.44f);
             break;
+        case UiIcon::Grid:
+            // 2x2 rounded grid tiles
+            g.line(0.14f, 0.18f, 0.36f, 0.18f); g.line(0.36f, 0.18f, 0.36f, 0.40f);
+            g.line(0.36f, 0.40f, 0.14f, 0.40f); g.line(0.14f, 0.40f, 0.14f, 0.18f);
+            g.line(0.48f, 0.18f, 0.70f, 0.18f); g.line(0.70f, 0.18f, 0.70f, 0.40f);
+            g.line(0.70f, 0.40f, 0.48f, 0.40f); g.line(0.48f, 0.40f, 0.48f, 0.18f);
+            g.line(0.14f, 0.52f, 0.36f, 0.52f); g.line(0.36f, 0.52f, 0.36f, 0.74f);
+            g.line(0.36f, 0.74f, 0.14f, 0.74f); g.line(0.14f, 0.74f, 0.14f, 0.52f);
+            g.line(0.48f, 0.52f, 0.70f, 0.52f); g.line(0.70f, 0.52f, 0.70f, 0.74f);
+            g.line(0.70f, 0.74f, 0.48f, 0.74f); g.line(0.48f, 0.74f, 0.48f, 0.52f);
+            break;
+        case UiIcon::Clock:
+            g.arc(0.42f, 0.46f, 0.29f, 0.29f, 0.0f, 360.0f, 16);
+            g.line(0.42f, 0.46f, 0.42f, 0.27f);
+            g.line(0.42f, 0.46f, 0.57f, 0.53f);
+            break;
+        case UiIcon::Camera:
+            g.line(0.12f, 0.28f, 0.27f, 0.28f); g.line(0.27f, 0.28f, 0.33f, 0.18f);
+            g.line(0.33f, 0.18f, 0.51f, 0.18f); g.line(0.51f, 0.18f, 0.57f, 0.28f);
+            g.line(0.57f, 0.28f, 0.72f, 0.28f); g.line(0.72f, 0.28f, 0.72f, 0.72f);
+            g.line(0.72f, 0.72f, 0.12f, 0.72f); g.line(0.12f, 0.72f, 0.12f, 0.28f);
+            g.arc(0.42f, 0.50f, 0.14f, 0.14f, 0.0f, 360.0f, 12);
+            break;
+        case UiIcon::Sliders:
+            g.line(0.14f, 0.26f, 0.70f, 0.26f); g.dot(0.32f, 0.26f, 0.07f);
+            g.line(0.14f, 0.48f, 0.70f, 0.48f); g.dot(0.56f, 0.48f, 0.07f);
+            g.line(0.14f, 0.70f, 0.70f, 0.70f); g.dot(0.28f, 0.70f, 0.07f);
+            break;
+        case UiIcon::Controller:
+            g.line(0.22f, 0.28f, 0.62f, 0.28f);
+            g.arc(0.22f, 0.48f, 0.14f, 0.20f, 90.0f, 270.0f, 8);
+            g.arc(0.62f, 0.48f, 0.14f, 0.20f, -90.0f, 90.0f, 8);
+            g.line(0.22f, 0.66f, 0.34f, 0.56f); g.line(0.34f, 0.56f, 0.50f, 0.56f);
+            g.line(0.50f, 0.56f, 0.62f, 0.66f);
+            g.line(0.20f, 0.46f, 0.30f, 0.46f); g.line(0.25f, 0.41f, 0.25f, 0.51f);
+            g.dot(0.58f, 0.42f, 0.045f); g.dot(0.64f, 0.48f, 0.045f);
+            break;
+        case UiIcon::Folder:
+            g.line(0.12f, 0.22f, 0.36f, 0.22f); g.line(0.36f, 0.22f, 0.44f, 0.30f);
+            g.line(0.44f, 0.30f, 0.72f, 0.30f); g.line(0.72f, 0.30f, 0.72f, 0.72f);
+            g.line(0.72f, 0.72f, 0.12f, 0.72f); g.line(0.12f, 0.72f, 0.12f, 0.22f);
+            break;
+        case UiIcon::Sparkles:
+            g.line(0.42f, 0.14f, 0.42f, 0.78f);
+            g.line(0.12f, 0.46f, 0.72f, 0.46f);
+            g.line(0.24f, 0.28f, 0.60f, 0.64f);
+            g.line(0.60f, 0.28f, 0.24f, 0.64f);
+            break;
+        case UiIcon::Check:
+            g.line(0.16f, 0.48f, 0.34f, 0.68f);
+            g.line(0.34f, 0.68f, 0.70f, 0.24f);
+            break;
+        case UiIcon::ChevronDown:
+            g.line(0.18f, 0.34f, 0.42f, 0.60f);
+            g.line(0.42f, 0.60f, 0.66f, 0.34f);
+            break;
+        case UiIcon::ChevronRight:
+            g.line(0.30f, 0.22f, 0.56f, 0.46f);
+            g.line(0.56f, 0.46f, 0.30f, 0.70f);
+            break;
+        case UiIcon::Volume:
+            g.line(0.14f, 0.38f, 0.28f, 0.38f); g.line(0.28f, 0.38f, 0.44f, 0.22f);
+            g.line(0.44f, 0.22f, 0.44f, 0.70f); g.line(0.44f, 0.70f, 0.28f, 0.54f);
+            g.line(0.28f, 0.54f, 0.14f, 0.54f); g.line(0.14f, 0.54f, 0.14f, 0.38f);
+            g.arc(0.48f, 0.46f, 0.14f, 0.18f, -50.0f, 50.0f, 6);
+            g.arc(0.50f, 0.46f, 0.24f, 0.28f, -55.0f, 55.0f, 8);
+            break;
+        case UiIcon::Heart:
+            g.arc(0.30f, 0.34f, 0.14f, 0.14f, 150.0f, 360.0f, 8);
+            g.arc(0.54f, 0.34f, 0.14f, 0.14f, 180.0f, 390.0f, 8);
+            g.line(0.17f, 0.40f, 0.42f, 0.72f);
+            g.line(0.67f, 0.40f, 0.42f, 0.72f);
+            break;
         default:
             break;
     }
 }
 
+// Optical kerning adjustments (negative = tighten pair) scaled by glyph line height.
+[[nodiscard]] int32_t optical_kern(char prev, char curr, int32_t h) noexcept {
+    int32_t k = 0;
+    if ((prev == 'A' && (curr == 'V' || curr == 'W' || curr == 'Y' || curr == 'T')) ||
+        (prev == 'V' && (curr == 'A' || curr == 'a' || curr == 'o')) ||
+        (prev == 'W' && (curr == 'A' || curr == 'a' || curr == 'o')) ||
+        (prev == 'Y' && (curr == 'A' || curr == 'a' || curr == 'o')) ||
+        (prev == 'T' && (curr == 'A' || curr == 'a' || curr == 'o' || curr == 'e' || curr == 'r')) ||
+        (prev == 'L' && (curr == 'T' || curr == 'V' || curr == 'W' || curr == 'Y')) ||
+        (prev == 'F' && (curr == 'A' || curr == 'a' || curr == 'o')) ||
+        (prev == 'P' && (curr == 'A' || curr == 'a'))) {
+        k = -std::max<int32_t>(1, h / 14);
+    } else if ((prev == 'f' && (curr == 'i' || curr == 'l')) ||
+               (prev == 'r' && (curr == 'a' || curr == 'o' || curr == 'e'))) {
+        k = -std::max<int32_t>(1, h / 22);
+    }
+    return k;
+}
+
 }  // namespace
 
 void UiFontAtlas::bake() noexcept {
-    constexpr int32_t kHeights[kSizeCount] = {16, 22, 28, 42};
-    constexpr float kStrokeRadii[kSizeCount] = {0.82f, 1.05f, 1.32f, 1.92f};
+    // Multi-weight optical hierarchy: Caption (Regular), Body (Regular), Heading (SemiBold),
+    // Hero (Bold), BodyBold (Bold 22px for CTAs/tabs), Display (Extra-Bold 52px for flagship titles).
+    constexpr int32_t kHeights[kSizeCount] = {16, 22, 28, 44, 22, 52};
+    constexpr float kStrokeRadii[kSizeCount] = {0.84f, 1.08f, 1.66f, 2.58f, 1.48f, 3.12f};
 
     used_bytes_ = 0u;
     std::memset(metrics_, 0, sizeof(metrics_));
@@ -744,10 +838,11 @@ void UiFontAtlas::bake() noexcept {
                 build_console_icon(static_cast<UiIcon>(gi - kAsciiCount), b);
             }
 
-            const int32_t adv = std::max<int32_t>(3, static_cast<int32_t>(b.width_norm * hf + 1.5f));
+            const float weight_pad = (stroke_r > 1.35f) ? (stroke_r * 1.15f) : 0.0f;
+            const int32_t adv = std::max<int32_t>(3, static_cast<int32_t>(b.width_norm * hf + 1.5f + weight_pad * 0.45f));
             const uint16_t gw = (b.seg_count == 0 && b.dot_count == 0)
                                     ? 0u
-                                    : static_cast<uint16_t>(std::max<int32_t>(adv + 2, 4));
+                                    : static_cast<uint16_t>(std::max<int32_t>(adv + static_cast<int32_t>(stroke_r * 2.0f) + 2, 4));
             const uint16_t gh = (gw == 0u) ? 0u : static_cast<uint16_t>(h);
 
             GlyphMetric& m = metrics_[si][gi];
@@ -817,11 +912,15 @@ int32_t UiFontAtlas::line_height(FontSize size) const noexcept {
 int32_t UiFontAtlas::measure_text(std::string_view text, FontSize size) const noexcept {
     if (!ready_) return 0;
     const uint32_t si = std::min<uint32_t>(static_cast<uint32_t>(size), kSizeCount - 1u);
+    const int32_t lh = line_heights_[si];
     int32_t total = 0;
+    char prev = '\0';
     for (char c : text) {
+        if (prev != '\0') total += optical_kern(prev, c, lh);
         const uint32_t code = static_cast<uint8_t>(c);
         const uint32_t gi = (code >= kFirstAscii && code < kFirstAscii + kAsciiCount) ? (code - kFirstAscii) : 0u;
         total += metrics_[si][gi].advance;
+        prev = c;
     }
     return total;
 }
@@ -856,13 +955,17 @@ void UiFontAtlas::draw_text(UiCanvas& canvas,
                             uint32_t color) const noexcept {
     if (!ready_) return;
     const uint32_t si = std::min<uint32_t>(static_cast<uint32_t>(size), kSizeCount - 1u);
+    const int32_t lh = line_heights_[si];
     int32_t cur_x = x;
+    char prev = '\0';
     for (char c : text) {
+        if (prev != '\0') cur_x += optical_kern(prev, c, lh);
         const uint32_t code = static_cast<uint8_t>(c);
         const uint32_t gi = (code >= kFirstAscii && code < kFirstAscii + kAsciiCount) ? (code - kFirstAscii) : 0u;
         const GlyphMetric& m = metrics_[si][gi];
         blit_glyph(canvas, cur_x, y, m, color);
         cur_x += m.advance;
+        prev = c;
     }
 }
 
@@ -875,7 +978,7 @@ void UiFontAtlas::draw_text_shadow(UiCanvas& canvas,
                                    uint8_t shadow_alpha) const noexcept {
     const uint32_t col_a = color >> 24;
     const uint8_t sa = static_cast<uint8_t>((static_cast<uint32_t>(shadow_alpha) * col_a + 127u) / 255u);
-    const int32_t off = (size == FontSize::Hero) ? 2 : 1;
+    const int32_t off = (size == FontSize::Hero || size == FontSize::Display) ? 2 : 1;
     draw_text(canvas, x + off, y + off + 1, text, size, rgba(0, 0, 0, sa));
     draw_text(canvas, x, y, text, size, color);
 }
@@ -935,6 +1038,64 @@ int32_t UiFontAtlas::icon_width(UiIcon icon, FontSize size) const noexcept {
     const uint32_t ii = static_cast<uint32_t>(icon);
     if (ii >= kIconCount) return 0;
     return metrics_[si][kAsciiCount + ii].advance;
+}
+
+int32_t UiFontAtlas::draw_face_badge(UiCanvas& canvas,
+                                     int32_t x,
+                                     int32_t y,
+                                     UiIcon face_icon,
+                                     const char* label,
+                                     uint32_t label_color) const noexcept {
+    uint32_t icon_col = theme::kTextPrimary;
+    switch (face_icon) {
+        case UiIcon::Cross:    icon_col = theme::kBtnCross; break;
+        case UiIcon::Circle:   icon_col = theme::kBtnCircle; break;
+        case UiIcon::Square:   icon_col = theme::kBtnSquare; break;
+        case UiIcon::Triangle: icon_col = theme::kBtnTriangle; break;
+        default: break;
+    }
+    constexpr int32_t kDia = 26;
+    const float cx = static_cast<float>(x) + 13.0f;
+    const float cy = static_cast<float>(y) + 8.0f;
+    canvas.fill_circle(cx, cy, 13.0f, rgba(16, 19, 28, 232));
+    canvas.stroke_rounded_rect(x, y - 5, kDia, kDia, 13, 1, with_alpha(icon_col, 150u));
+    const int32_t iw = icon_width(face_icon, FontSize::Caption);
+    draw_icon(canvas, x + (kDia - iw) / 2, y, face_icon, FontSize::Caption, icon_col);
+    int32_t adv = kDia;
+    if (label && label[0] != '\0') {
+        draw_text_shadow(canvas, x + kDia + 8, y, label, FontSize::Caption, label_color);
+        adv += 8 + measure_text(label, FontSize::Caption) + 22;
+    }
+    return adv;
+}
+
+int32_t UiFontAtlas::measure_keycap_badge(const char* cap_text, const char* label) const noexcept {
+    if (!cap_text) return 0;
+    const int32_t cw = std::max<int32_t>(28, measure_text(cap_text, FontSize::Caption) + 16);
+    if (label && label[0] != '\0') {
+        return cw + 8 + measure_text(label, FontSize::Caption) + 22;
+    }
+    return cw;
+}
+
+int32_t UiFontAtlas::draw_keycap_badge(UiCanvas& canvas,
+                                       int32_t x,
+                                       int32_t y,
+                                       const char* cap_text,
+                                       const char* label,
+                                       uint32_t label_color) const noexcept {
+    if (!cap_text) return 0;
+    const int32_t tw = measure_text(cap_text, FontSize::Caption);
+    const int32_t cw = std::max<int32_t>(28, tw + 16);
+    canvas.fill_rounded_rect(x, y - 4, cw, 24, 8, rgba(20, 23, 34, 232));
+    canvas.stroke_rounded_rect(x, y - 4, cw, 24, 8, 1, rgba(255, 255, 255, 76));
+    draw_text(canvas, x + (cw - tw) / 2, y, cap_text, FontSize::Caption, theme::kTextPrimary);
+    int32_t adv = cw;
+    if (label && label[0] != '\0') {
+        draw_text_shadow(canvas, x + cw + 8, y, label, FontSize::Caption, label_color);
+        adv += 8 + measure_text(label, FontSize::Caption) + 22;
+    }
+    return adv;
 }
 
 }  // namespace p5psp::ui
