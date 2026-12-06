@@ -3,6 +3,7 @@
 and emit src/platform/ps5/ps5_rdna2_shaders.hpp with verified ISA + AMDHSA descriptors."""
 
 from pathlib import Path
+import re
 import struct
 import subprocess
 import sys
@@ -69,13 +70,34 @@ def parse_elf64_amdgpu(obj_bytes: bytes):
 
 def compile_in_orb() -> bytes:
     tmp_obj = "/tmp/p5psp_rdna2_kernels.o"
+    tmp_asm = "/tmp/p5psp_rdna2_kernels.s"
     cmd = [
         "orb", "-m", "ubuntu", "bash", "-lc",
         f"/usr/lib/llvm-21/bin/clang -x cl -cl-std=CL2.0 -nogpulib "
         f"--target=amdgcn-amd-amdhsa -mcpu=gfx1013 -mcode-object-version=4 "
-        f"-O3 -c '{SRC_CL}' -o '{tmp_obj}' && cat '{tmp_obj}' && rm -f '{tmp_obj}'"
+        f"-O3 -S '{SRC_CL}' -o '{tmp_asm}' && "
+        f"/usr/lib/llvm-21/bin/clang -x cl -cl-std=CL2.0 -nogpulib "
+        f"--target=amdgcn-amd-amdhsa -mcpu=gfx1013 -mcode-object-version=4 "
+        f"-O3 -c '{SRC_CL}' -o '{tmp_obj}' && cat '{tmp_obj}'"
     ]
     res = subprocess.run(cmd, check=True, capture_output=True)
+    asm_check = subprocess.run(
+        ["orb", "-m", "ubuntu", "bash", "-lc", f"cat '{tmp_asm}' && rm -f '{tmp_asm}' '{tmp_obj}'"],
+        check=True, capture_output=True, text=True
+    )
+    # Audit: PS5 RDNA2 (gfx1013) silently masks low address bits on unaligned 16/32-bit loads!
+    bad = []
+    for line in asm_check.stdout.splitlines():
+        m = re.search(r"(global_load|global_store|s_load|ds_read|ds_write)_(ushort|sshort|b16|dword|dwordx2|dwordx4|b32|b64)\b.*", line)
+        if m:
+            op = m.group(0)
+            om = re.search(r"offset:(\d+)", op)
+            off = int(om.group(1)) if om else 0
+            sz = 2 if m.group(2) in ("ushort", "sshort", "b16") else 4
+            if off % sz != 0:
+                bad.append(f"unaligned {sz}B @ offset:{off}: {line.strip()}")
+    if bad:
+        raise SystemExit("ERROR: Unaligned GFX1013 memory access(es) detected:\n  " + "\n  ".join(bad))
     return res.stdout
 
 

@@ -237,14 +237,13 @@ kernel void psp_present_upscale_tiled(global u32* dst_tiled,
 // ============================================================================
 
 typedef struct {
-    uchar kind;
-    uchar flags;
-    uchar flags2;
-    uchar tex_fmt;
-    uchar ztest_func;
-    uchar alpha_test_func;
-    uchar alpha_test_ref;
-    uchar alpha_test_mask;
+    // Packed 4-byte aligned metadata words matching PspGe::HdQueuedPrim byte-for-byte.
+    // Using u32 avoids LLVM merging adjacent uchar fields into unaligned global_load_ushort
+    // (offset:1 / offset:5), which silently truncates to 2-byte alignment on PS5 RDNA2 (gfx1013)!
+    // meta0: [7:0]=kind, [15:8]=flags, [23:16]=flags2, [31:24]=tex_fmt
+    // meta1: [7:0]=ztest_func, [15:8]=alpha_test_func, [23:16]=alpha_test_ref, [31:24]=alpha_test_mask
+    u32 meta0;
+    u32 meta1;
 
     short min_x;
     short max_x;
@@ -267,9 +266,8 @@ typedef struct {
     u32 blend_fix_b;
     u32 clut_format;
     u32 const_abgr;
-    ushort clear_z16;
-    uchar tl_mask;
-    uchar pad0;
+    // clear_z_and_tl: [15:0]=clear_z16, [23:16]=tl_mask, [31:24]=pad0
+    u32 clear_z_and_tl;
 
     float a0, b0, e0_init;
     float a1, b1, e1_init;
@@ -370,16 +368,16 @@ ALWAYS_INLINE int ge_wrap_coord(int t, int tmax, int clamp_en) {
     return t & tmax;
 }
 
-ALWAYS_INLINE u32 ge_sample_texel(const global GpuHdPrim* p, const global u32* clut, int tx, int ty) {
+ALWAYS_INLINE u32 ge_sample_texel(const global GpuHdPrim* p, u32 meta0, const global u32* clut, int tx, int ty) {
     const int tw_max = (int)p->tw - 1;
     const int th_max = (int)p->th - 1;
-    const u32 f2 = (u32)p->flags2;
+    const u32 f2 = (meta0 >> 16) & 0xFFu;
     const u32 ux = (u32)ge_wrap_coord(tx, tw_max, (f2 & 0x08u) != 0u);
     const u32 uy = (u32)ge_wrap_coord(ty, th_max, (f2 & 0x10u) != 0u);
     const u32 bufw = (p->bufw != 0) ? (u32)p->bufw : (u32)p->tw;
     const global uchar* tptr = (const global uchar*)p->tex_ptr;
     const u32 tlim = p->tex_limit;
-    const u32 tfmt = (u32)p->tex_fmt;
+    const u32 tfmt = (meta0 >> 24) & 0xFFu;
 
     if (tfmt == 4u || tfmt == 5u) {
         const u32 bpp = (tfmt == 4u) ? 4u : 8u;
@@ -468,8 +466,8 @@ ALWAYS_INLINE u32 ge_sample_texel(const global GpuHdPrim* p, const global u32* c
     return clut[ci];
 }
 
-ALWAYS_INLINE u32 ge_sample_texture(const global GpuHdPrim* p, const global u32* clut, float u_tex, float v_tex) {
-    const int bilinear = (p->flags & 0x08u) != 0u;
+ALWAYS_INLINE u32 ge_sample_texture(const global GpuHdPrim* p, u32 meta0, const global u32* clut, float u_tex, float v_tex) {
+    const int bilinear = (((meta0 >> 8) & 0xFFu) & 0x08u) != 0u;
     const float uf = bilinear ? (u_tex - 0.5f) : u_tex;
     const float vf = bilinear ? (v_tex - 0.5f) : v_tex;
     const float fl_u = __builtin_floorf(uf);
@@ -477,7 +475,7 @@ ALWAYS_INLINE u32 ge_sample_texture(const global GpuHdPrim* p, const global u32*
     const int tx0 = (int)fl_u;
     const int ty0 = (int)fl_v;
     if (!bilinear) {
-        return ge_sample_texel(p, clut, tx0, ty0);
+        return ge_sample_texel(p, meta0, clut, tx0, ty0);
     }
     int fx_i = (int)((uf - fl_u) * 256.0f);
     int fy_i = (int)((vf - fl_v) * 256.0f);
@@ -489,7 +487,7 @@ ALWAYS_INLINE u32 ge_sample_texture(const global GpuHdPrim* p, const global u32*
     for (u32 tap = 0u; tap < 4u; ++tap) {
         const int sx = tx0 + (int)(tap & 1u);
         const int sy = ty0 + (int)(tap >> 1);
-        const u32 c = ge_sample_texel(p, clut, sx, sy);
+        const u32 c = ge_sample_texel(p, meta0, clut, sx, sy);
         const u32 w = ((tap & 1u) ? fx : ifx) * ((tap >> 1) ? fy : ify);
         acc_r += (c & 0xFFu) * w;
         acc_g += ((c >> 8) & 0xFFu) * w;
@@ -674,119 +672,125 @@ kernel void ge_rasterize_hd_tiles(global u32* fb,
 
         const u32 cnt = l_cnt;
         if (cnt == 0u) continue;
-        if (!in_bounds) continue;
 
-        const int ipx = (int)px;
-        const int ipy = (int)py;
-        for (u32 k = 0u; k < cnt; ++k) {
-            const global GpuHdPrim* p = prims + (u32)l_list[k];
-            if (ipx < (int)p->min_x || ipx > (int)p->max_x || ipy < (int)p->min_y || ipy > (int)p->max_y) {
-                continue;
-            }
-            const u32 kind = (u32)p->kind;
-            if (kind == 2u) {
-                const u32 f2 = (u32)p->flags2;
-                const u32 cmask = ((f2 & 0x20u) ? 0x00FFFFFFu : 0u) | ((f2 & 0x40u) ? 0xFF000000u : 0u);
-                if (cmask != 0u) {
-                    cur_col = (cur_col & ~cmask) | (p->const_abgr & cmask);
-                }
-                if ((f2 & 0x80u) != 0u) {
-                    cur_z = (u32)p->clear_z16;
-                }
-                continue;
-            }
-
-            const u32 fl = (u32)p->flags;
-            const u32 f2 = (u32)p->flags2;
-            const int use_tex = (fl & 0x01u) != 0u;
-            const int ztest = (fl & 0x10u) != 0u;
-            const int zmask = (fl & 0x20u) != 0u;
-            const int atest = (fl & 0x40u) != 0u;
-            const int ablend = (fl & 0x80u) != 0u;
-            const int std_blend = (f2 & 0x01u) != 0u;
-
-            const float dx = (float)(ipx - (int)p->min_x);
-            const float dy = (float)(ipy - (int)p->min_y);
-
-            u32 z16;
-            u32 vert_abgr;
-            float u_tex = 0.0f;
-            float v_tex = 0.0f;
-
-            if (kind == 1u) {
-                z16 = (u32)p->clear_z16;
-                if (ztest && !atest && !ge_compare_func((u32)p->ztest_func, z16, cur_z)) {
+        if (in_bounds) {
+            const int ipx = (int)px;
+            const int ipy = (int)py;
+            for (u32 k = 0u; k < cnt; ++k) {
+                const global GpuHdPrim* p = prims + (u32)l_list[k];
+                if (ipx < (int)p->min_x || ipx > (int)p->max_x || ipy < (int)p->min_y || ipy > (int)p->max_y) {
                     continue;
                 }
-                vert_abgr = p->const_abgr;
-                if (use_tex) {
-                    u_tex = p->uw_init + dx * p->duw_dx;
-                    v_tex = p->vw_init + dy * p->dvw_dy;
-                }
-            } else {
-                const float e0 = p->e0_init + dx * p->a0 + dy * p->b0;
-                const float e1 = p->e1_init + dx * p->a1 + dy * p->b1;
-                const float e2 = p->e2_init + dx * p->a2 + dy * p->b2;
-                const u32 tlm = (u32)p->tl_mask;
-                if (((tlm & 1u) ? (e0 < 0.0f) : (e0 <= 0.0f)) ||
-                    ((tlm & 2u) ? (e1 < 0.0f) : (e1 <= 0.0f)) ||
-                    ((tlm & 4u) ? (e2 < 0.0f) : (e2 <= 0.0f))) {
+                const u32 meta0 = p->meta0;
+                const u32 kind = meta0 & 0xFFu;
+                const u32 fl = (meta0 >> 8) & 0xFFu;
+                const u32 f2 = (meta0 >> 16) & 0xFFu;
+                const u32 cz_tl = p->clear_z_and_tl;
+                if (kind == 2u) {
+                    const u32 cmask = ((f2 & 0x20u) ? 0x00FFFFFFu : 0u) | ((f2 & 0x40u) ? 0xFF000000u : 0u);
+                    if (cmask != 0u) {
+                        cur_col = (cur_col & ~cmask) | (p->const_abgr & cmask);
+                    }
+                    if ((f2 & 0x80u) != 0u) {
+                        cur_z = cz_tl & 0xFFFFu;
+                    }
                     continue;
                 }
-                float zf = p->z_init + dx * p->dz_dx + dy * p->dz_dy;
-                if (zf < 0.0f) zf = 0.0f;
-                if (zf > 65535.0f) zf = 65535.0f;
-                z16 = (u32)(int)zf;
-                if (ztest && !atest && !ge_compare_func((u32)p->ztest_func, z16, cur_z)) {
-                    continue;
-                }
-                if ((fl & 0x04u) != 0u) {
+
+                const u32 meta1 = p->meta1;
+                const u32 ztest_func = meta1 & 0xFFu;
+                const int use_tex = (fl & 0x01u) != 0u;
+                const int ztest = (fl & 0x10u) != 0u;
+                const int zmask = (fl & 0x20u) != 0u;
+                const int atest = (fl & 0x40u) != 0u;
+                const int ablend = (fl & 0x80u) != 0u;
+                const int std_blend = (f2 & 0x01u) != 0u;
+
+                const float dx = (float)(ipx - (int)p->min_x);
+                const float dy = (float)(ipy - (int)p->min_y);
+
+                u32 z16;
+                u32 vert_abgr;
+                float u_tex = 0.0f;
+                float v_tex = 0.0f;
+
+                if (kind == 1u) {
+                    z16 = cz_tl & 0xFFFFu;
+                    if (ztest && !atest && !ge_compare_func(ztest_func, z16, cur_z)) {
+                        continue;
+                    }
                     vert_abgr = p->const_abgr;
+                    if (use_tex) {
+                        u_tex = p->uw_init + dx * p->duw_dx;
+                        v_tex = p->vw_init + dy * p->dvw_dy;
+                    }
                 } else {
-                    const u32 r = ge_clamp_u8_i((int)(p->r_init + dx * p->dr_dx + dy * p->dr_dy + 0.5f));
-                    const u32 g = ge_clamp_u8_i((int)(p->g_init + dx * p->dg_dx + dy * p->dg_dy + 0.5f));
-                    const u32 b = ge_clamp_u8_i((int)(p->b_init + dx * p->db_dx + dy * p->db_dy + 0.5f));
-                    const u32 a = ge_clamp_u8_i((int)(p->al_init + dx * p->dal_dx + dy * p->dal_dy + 0.5f));
-                    vert_abgr = (a << 24) | (b << 16) | (g << 8) | r;
-                }
-                if (use_tex) {
-                    u_tex = p->uw_init + dx * p->duw_dx + dy * p->duw_dy;
-                    v_tex = p->vw_init + dx * p->dvw_dx + dy * p->dvw_dy;
-                    if ((fl & 0x02u) != 0u) {
-                        const float iw = p->iw_init + dx * p->diw_dx + dy * p->diw_dy;
-                        if (__builtin_fabsf(iw) > 1e-7f) {
-                            const float w_corr = 1.0f / iw;
-                            u_tex *= w_corr;
-                            v_tex *= w_corr;
+                    const float e0 = p->e0_init + dx * p->a0 + dy * p->b0;
+                    const float e1 = p->e1_init + dx * p->a1 + dy * p->b1;
+                    const float e2 = p->e2_init + dx * p->a2 + dy * p->b2;
+                    const u32 tlm = (cz_tl >> 16) & 0xFFu;
+                    if (((tlm & 1u) ? (e0 < 0.0f) : (e0 <= 0.0f)) ||
+                        ((tlm & 2u) ? (e1 < 0.0f) : (e1 <= 0.0f)) ||
+                        ((tlm & 4u) ? (e2 < 0.0f) : (e2 <= 0.0f))) {
+                        continue;
+                    }
+                    float zf = p->z_init + dx * p->dz_dx + dy * p->dz_dy;
+                    if (zf < 0.0f) zf = 0.0f;
+                    if (zf > 65535.0f) zf = 65535.0f;
+                    z16 = (u32)(int)zf;
+                    if (ztest && !atest && !ge_compare_func(ztest_func, z16, cur_z)) {
+                        continue;
+                    }
+                    if ((fl & 0x04u) != 0u) {
+                        vert_abgr = p->const_abgr;
+                    } else {
+                        const u32 r = ge_clamp_u8_i((int)(p->r_init + dx * p->dr_dx + dy * p->dr_dy + 0.5f));
+                        const u32 g = ge_clamp_u8_i((int)(p->g_init + dx * p->dg_dx + dy * p->dg_dy + 0.5f));
+                        const u32 b = ge_clamp_u8_i((int)(p->b_init + dx * p->db_dx + dy * p->db_dy + 0.5f));
+                        const u32 a = ge_clamp_u8_i((int)(p->al_init + dx * p->dal_dx + dy * p->dal_dy + 0.5f));
+                        vert_abgr = (a << 24) | (b << 16) | (g << 8) | r;
+                    }
+                    if (use_tex) {
+                        u_tex = p->uw_init + dx * p->duw_dx + dy * p->duw_dy;
+                        v_tex = p->vw_init + dx * p->dvw_dx + dy * p->dvw_dy;
+                        if ((fl & 0x02u) != 0u) {
+                            const float iw = p->iw_init + dx * p->diw_dx + dy * p->diw_dy;
+                            if (__builtin_fabsf(iw) > 1e-7f) {
+                                const float w_corr = 1.0f / iw;
+                                u_tex *= w_corr;
+                                v_tex *= w_corr;
+                            }
                         }
                     }
                 }
-            }
 
-            u32 frag = vert_abgr;
-            if (use_tex) {
-                const global u32* clut = cluts + ((u32)p->clut_snap << 9);
-                const u32 tex_abgr = ge_sample_texture(p, clut, u_tex, v_tex);
-                frag = ge_combine_tex_func(tex_abgr, vert_abgr, p->tex_func, p->tex_env_color);
-            }
-
-            if (atest) {
-                const u32 am = (u32)p->alpha_test_mask;
-                const u32 fa = ((frag >> 24) & 0xFFu) & am;
-                const u32 ref = ((u32)p->alpha_test_ref) & am;
-                if (!ge_compare_func((u32)p->alpha_test_func, fa, ref)) {
-                    continue;
+                u32 frag = vert_abgr;
+                if (use_tex) {
+                    const global u32* clut = cluts + ((u32)p->clut_snap << 9);
+                    const u32 tex_abgr = ge_sample_texture(p, meta0, clut, u_tex, v_tex);
+                    frag = ge_combine_tex_func(tex_abgr, vert_abgr, p->tex_func, p->tex_env_color);
                 }
-                if (ztest && !ge_compare_func((u32)p->ztest_func, z16, cur_z)) {
-                    continue;
-                }
-            }
 
-            if (ztest && !zmask) {
-                cur_z = z16;
+                if (atest) {
+                    const u32 atest_func = (meta1 >> 8) & 0xFFu;
+                    const u32 atest_ref = (meta1 >> 16) & 0xFFu;
+                    const u32 am = (meta1 >> 24) & 0xFFu;
+                    const u32 fa = ((frag >> 24) & 0xFFu) & am;
+                    const u32 ref = atest_ref & am;
+                    if (!ge_compare_func(atest_func, fa, ref)) {
+                        continue;
+                    }
+                    if (ztest && !ge_compare_func(ztest_func, z16, cur_z)) {
+                        continue;
+                    }
+                }
+
+                if (ztest && !zmask) {
+                    cur_z = z16;
+                }
+                cur_col = ablend ? ge_apply_alpha_blend(frag, cur_col, std_blend, p->alpha_blend, p->blend_fix_a, p->blend_fix_b)
+                                 : frag;
             }
-            cur_col = ablend ? ge_apply_alpha_blend(frag, cur_col, std_blend, p->alpha_blend, p->blend_fix_a, p->blend_fix_b)
-                             : frag;
         }
     }
 

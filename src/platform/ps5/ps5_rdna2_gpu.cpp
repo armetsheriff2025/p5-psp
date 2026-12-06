@@ -737,7 +737,7 @@ bool Ps5Rdna2Gpu::rasterize_ge_hd_batch(uint32_t* dst_fb,
         const uint8_t* ptr;
         size_t bytes;
     };
-    TexFlushEntry tex_list[128]{};
+    TexFlushEntry tex_list[512]{};
     uint32_t tex_count = 0u;
     const auto* prim_bytes = static_cast<const uint8_t*>(prims);
     for (uint32_t i = 0u; i < prim_count; ++i) {
@@ -774,8 +774,12 @@ bool Ps5Rdna2Gpu::rasterize_ge_hd_batch(uint32_t* dst_fb,
                 break;
             }
         }
-        if (!merged && tex_count < 128u) {
-            tex_list[tex_count++] = TexFlushEntry{h.tex_ptr, need};
+        if (!merged) {
+            if (tex_count < 512u) {
+                tex_list[tex_count++] = TexFlushEntry{h.tex_ptr, need};
+            } else {
+                flush_range(h.tex_ptr, need);
+            }
         }
     }
     for (uint32_t t = 0u; t < tex_count; ++t) {
