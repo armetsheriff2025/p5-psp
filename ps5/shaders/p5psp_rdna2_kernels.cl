@@ -7,8 +7,9 @@ typedef unsigned long u64;
 
 inline u32 ps5_tiled_dword_offset(u32 x, u32 y) {
     // Verified pixel-exact PS5 VideoOut 1920x1080 RGBA8 4x4 macro-tile addressing (64 KiB macro-tiles).
+    // Matches y_tile_blk/y_tile_xor/g_x_blk/g_x_xor in src/platform/ps5/ps5_video_smoke.cpp.
     const u32 y_blk = (y >> 7) * (15u << 16);
-    const u32 y_xor = ((y << 4) & 0x30u) ^ ((y << 3) & 0x40u) ^ ((y << 8) & 0x1000u) ^ ((y << 9) & 0x4000u);
+    const u32 y_xor = ((y << 4) & 0x70u) ^ ((y << 5) & 0xF00u) ^ ((y << 9) & 0x1000u) ^ ((y << 8) & 0x4000u);
     const u32 x_blk = (x >> 7) << 16;
     const u32 x_xor = ((x << 2) & 0xCu) ^ ((x << 5) & 0x380u) ^ ((x << 4) & 0x400u) ^
                       ((x << 6) & 0x800u) ^ ((x << 9) & 0xA000u);
