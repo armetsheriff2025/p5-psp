@@ -48,7 +48,7 @@ namespace {
 constexpr int kMemTypeMainCpu = 0x0C;
 constexpr int kProtCpuGpuRw = 0x33;
 constexpr size_t kArenaAlign = 2u * 1024u * 1024u;
-constexpr uint32_t kShaderSlotDwords = 2048u;  // 8 KiB per compiled gfx1013 kernel
+constexpr uint32_t kShaderSlotDwords = 8192u;  // 32 KiB per compiled gfx1013 kernel
 
 constexpr uint32_t kPm4Nop = 0x10u;
 constexpr uint32_t kPm4DispatchDirect = 0x15u;
@@ -71,7 +71,8 @@ enum KernelSlot : uint32_t {
     kKernelXmbBackdrop = 0u,
     kKernelBlitLinearToTiled = 1u,
     kKernelPspPresentUpscale = 2u,
-    kKernelCount = 3u,
+    kKernelGeRasterizeHd = 3u,
+    kKernelCount = 4u,
 };
 
 struct alignas(16) XmbBackdropKernarg {
@@ -113,6 +114,35 @@ struct alignas(8) PspPresentKernarg {
     uint32_t flags;
 };
 static_assert(sizeof(PspPresentKernarg) == 56u, "PspPresentKernarg ABI mismatch");
+
+struct alignas(8) GeRasterKernarg {
+    uint64_t fb;
+    uint64_t zb;
+    uint64_t prims;
+    uint64_t cluts;
+    uint32_t prim_count;
+    uint32_t dst_w;
+    uint32_t dst_h;
+    uint32_t fb_stride;
+};
+static_assert(sizeof(GeRasterKernarg) == 48u, "GeRasterKernarg ABI mismatch");
+
+struct GePrimHeaderView {
+    uint8_t kind;
+    uint8_t flags;
+    uint8_t flags2;
+    uint8_t tex_fmt;
+    uint8_t pad_a[12];
+    uint16_t tw;
+    uint16_t th;
+    uint16_t bufw;
+    uint16_t clut_snap;
+    const uint8_t* tex_ptr;
+    uint32_t tex_addr;
+    uint32_t tex_limit;
+};
+static_assert(sizeof(GePrimHeaderView) == 40u, "GePrimHeaderView layout mismatch");
+constexpr size_t kGpuHdPrimStrideBytes = 208u;
 
 struct Rdna2Arena {
     alignas(256) uint32_t dcb[2][512];
@@ -222,6 +252,8 @@ void invalidate_line(const volatile void* ptr) noexcept {
             return rdna2_shaders::kKernel_xmb_backdrop_1080p;
         case kKernelBlitLinearToTiled:
             return rdna2_shaders::kKernel_blit_linear_to_ps5_tiled;
+        case kKernelGeRasterizeHd:
+            return rdna2_shaders::kKernel_ge_rasterize_hd_tiles;
         case kKernelPspPresentUpscale:
         default:
             return rdna2_shaders::kKernel_psp_present_upscale_tiled;
@@ -405,7 +437,7 @@ bool Ps5Rdna2Gpu::init() noexcept {
     char msg[192];
     std::snprintf(msg,
                   sizeof(msg),
-                  "RDNA2 GPU (M5.2): LIVE! arena=%zu MiB va=%p kernels=%u (gfx1013 Wave32)",
+                  "RDNA2 GPU (M5.3): LIVE! arena=%zu MiB va=%p kernels=%u (gfx1013 Wave32 + HW GE)",
                   bytes >> 20,
                   va,
                   kKernelCount);
@@ -605,28 +637,36 @@ bool Ps5Rdna2Gpu::present_psp_frame_to_videoout(uint32_t* dst_tiled_videoout,
                                                 uint32_t vp_w,
                                                 uint32_t vp_h,
                                                 bool bilinear,
-                                                bool scanlines) noexcept {
+                                                bool scanlines,
+                                                bool viewport_only,
+                                                bool src_already_gpu_visible) noexcept {
 #ifdef P5PSP_PLATFORM_PS5
     if (!ready_ || !arena_va_ || !dst_tiled_videoout || !src_rgba) return false;
     if (src_w == 0u || src_h == 0u || src_w > kPspMaxSrcWidth || src_h > kPspMaxSrcHeight) return false;
     auto* arena = static_cast<Rdna2Arena*>(arena_va_);
 
-    if (src_stride == src_w) {
-        const size_t bytes = static_cast<size_t>(src_w) * src_h * sizeof(uint32_t);
-        std::memcpy(arena->psp_fb_staging, src_rgba, bytes);
-        flush_range_parallel_gpu(arena->psp_fb_staging, bytes);
-    } else {
-        for (uint32_t y = 0u; y < src_h; ++y) {
-            std::memcpy(arena->psp_fb_staging + static_cast<size_t>(y) * src_w,
-                        src_rgba + static_cast<size_t>(y) * src_stride,
-                        static_cast<size_t>(src_w) * sizeof(uint32_t));
+    uint64_t gpu_src_va = reinterpret_cast<uint64_t>(src_rgba);
+    uint32_t gpu_src_stride = src_stride;
+    if (!src_already_gpu_visible) {
+        if (src_stride == src_w) {
+            const size_t bytes = static_cast<size_t>(src_w) * src_h * sizeof(uint32_t);
+            std::memcpy(arena->psp_fb_staging, src_rgba, bytes);
+            flush_range_parallel_gpu(arena->psp_fb_staging, bytes);
+        } else {
+            for (uint32_t y = 0u; y < src_h; ++y) {
+                std::memcpy(arena->psp_fb_staging + static_cast<size_t>(y) * src_w,
+                            src_rgba + static_cast<size_t>(y) * src_stride,
+                            static_cast<size_t>(src_w) * sizeof(uint32_t));
+            }
+            flush_range_parallel_gpu(arena->psp_fb_staging, static_cast<size_t>(src_w) * src_h * sizeof(uint32_t));
         }
-        flush_range_parallel_gpu(arena->psp_fb_staging, static_cast<size_t>(src_w) * src_h * sizeof(uint32_t));
+        gpu_src_va = reinterpret_cast<uint64_t>(arena->psp_fb_staging);
+        gpu_src_stride = src_w;
     }
 
     PspPresentKernarg ka{};
     ka.dst_tiled = reinterpret_cast<uint64_t>(dst_tiled_videoout);
-    ka.src_linear = reinterpret_cast<uint64_t>(arena->psp_fb_staging);
+    ka.src_linear = gpu_src_va;
     ka.dst_w = kFrameWidth;
     ka.dst_h = kFrameHeight;
     ka.vp_x = vp_x;
@@ -635,8 +675,8 @@ bool Ps5Rdna2Gpu::present_psp_frame_to_videoout(uint32_t* dst_tiled_videoout,
     ka.vp_h = vp_h;
     ka.src_w = src_w;
     ka.src_h = src_h;
-    ka.src_stride = src_w;
-    ka.flags = (bilinear ? 1u : 0u) | (scanlines ? 2u : 0u);
+    ka.src_stride = gpu_src_stride;
+    ka.flags = (bilinear ? 1u : 0u) | (scanlines ? 2u : 0u) | (viewport_only ? 4u : 0u);
 
     const bool ok = submit_compute_2d_sync(arena,
                                            slot_idx_,
@@ -663,7 +703,130 @@ bool Ps5Rdna2Gpu::present_psp_frame_to_videoout(uint32_t* dst_tiled_videoout,
     (void)vp_h;
     (void)bilinear;
     (void)scanlines;
+    (void)viewport_only;
+    (void)src_already_gpu_visible;
     return false;
+#endif
+}
+
+bool Ps5Rdna2Gpu::rasterize_ge_hd_batch(uint32_t* dst_fb,
+                                        uint16_t* dst_zb,
+                                        const void* prims,
+                                        uint32_t prim_count,
+                                        const uint32_t* cluts,
+                                        uint32_t clut_count,
+                                        uint32_t dst_w,
+                                        uint32_t dst_h,
+                                        uint32_t fb_stride) noexcept {
+#ifdef P5PSP_PLATFORM_PS5
+    if (!ready_ || !arena_va_ || !dst_fb || !dst_zb || !prims || prim_count == 0u || dst_w == 0u || dst_h == 0u) {
+        return false;
+    }
+    auto* arena = static_cast<Rdna2Arena*>(arena_va_);
+
+    // 1. Flush CPU-written primitive batch and CLUT snapshots to unified GDDR6.
+    flush_range_parallel_gpu(prims, static_cast<size_t>(prim_count) * kGpuHdPrimStrideBytes);
+    if (cluts && clut_count > 0u) {
+        flush_range_parallel_gpu(cluts, static_cast<size_t>(clut_count) * 512u * sizeof(uint32_t));
+    }
+
+    // 2. Deduplicate and flush guest PSP texture footprints referenced by this batch.
+    struct TexFlushEntry {
+        const uint8_t* ptr;
+        size_t bytes;
+    };
+    TexFlushEntry tex_list[128]{};
+    uint32_t tex_count = 0u;
+    const auto* prim_bytes = static_cast<const uint8_t*>(prims);
+    for (uint32_t i = 0u; i < prim_count; ++i) {
+        GePrimHeaderView h{};
+        std::memcpy(&h, prim_bytes + static_cast<size_t>(i) * kGpuHdPrimStrideBytes, sizeof(h));
+        if (h.kind == 2u || (h.flags & 0x01u) == 0u || h.tex_ptr == nullptr || h.tex_limit == 0u) {
+            continue;
+        }
+        const uint32_t bufw = (h.bufw != 0u) ? h.bufw : h.tw;
+        size_t need = 0u;
+        if (h.tex_fmt >= 8u && h.tex_fmt <= 10u) {
+            const uint32_t bpr = std::max(1u, bufw >> 2);
+            const uint32_t rows = (h.th + 3u) >> 2;
+            need = static_cast<size_t>(rows) * bpr * ((h.tex_fmt == 8u) ? 8u : 16u);
+        } else {
+            static constexpr uint32_t kBppBits[8] = {16u, 16u, 16u, 32u, 4u, 8u, 16u, 32u};
+            const uint32_t bpp = kBppBits[h.tex_fmt & 7u];
+            const uint32_t row_bytes = std::max(1u, (bufw * bpp) >> 3);
+            if ((h.flags2 & 0x04u) != 0u) {
+                const uint32_t tpr = std::max(1u, row_bytes >> 4);
+                need = static_cast<size_t>((h.th + 7u) >> 3) * tpr * 128u;
+            } else {
+                need = static_cast<size_t>(h.th) * row_bytes;
+            }
+        }
+        if (need > h.tex_limit) need = h.tex_limit;
+        if (need == 0u) continue;
+
+        bool merged = false;
+        for (uint32_t t = 0u; t < tex_count; ++t) {
+            if (tex_list[t].ptr == h.tex_ptr) {
+                if (need > tex_list[t].bytes) tex_list[t].bytes = need;
+                merged = true;
+                break;
+            }
+        }
+        if (!merged && tex_count < 128u) {
+            tex_list[tex_count++] = TexFlushEntry{h.tex_ptr, need};
+        }
+    }
+    for (uint32_t t = 0u; t < tex_count; ++t) {
+        flush_range(tex_list[t].ptr, tex_list[t].bytes);
+    }
+
+    GeRasterKernarg ka{};
+    ka.fb = reinterpret_cast<uint64_t>(dst_fb);
+    ka.zb = reinterpret_cast<uint64_t>(dst_zb);
+    ka.prims = reinterpret_cast<uint64_t>(prims);
+    ka.cluts = reinterpret_cast<uint64_t>(cluts);
+    ka.prim_count = prim_count;
+    ka.dst_w = dst_w;
+    ka.dst_h = dst_h;
+    ka.fb_stride = fb_stride;
+
+    const bool ok = submit_compute_2d_sync(arena,
+                                           slot_idx_,
+                                           fence_seq_,
+                                           kKernelGeRasterizeHd,
+                                           (dst_w + 7u) / 8u,
+                                           (dst_h + 7u) / 8u,
+                                           &ka,
+                                           sizeof(ka),
+                                           last_ge_us_);
+    if (ok) {
+        last_dispatch_us_ = last_ge_us_;
+        ++total_dispatches_;
+        ++ge_dispatches_;
+    }
+    return ok;
+#else
+    (void)dst_fb;
+    (void)dst_zb;
+    (void)prims;
+    (void)prim_count;
+    (void)cluts;
+    (void)clut_count;
+    (void)dst_w;
+    (void)dst_h;
+    (void)fb_stride;
+    return false;
+#endif
+}
+
+void Ps5Rdna2Gpu::sync_cpu_gpu_range(void* addr, size_t bytes) noexcept {
+#ifdef P5PSP_PLATFORM_PS5
+    if (ready_ && addr && bytes > 0u) {
+        flush_range_parallel_gpu(addr, bytes);
+    }
+#else
+    (void)addr;
+    (void)bytes;
 #endif
 }
 

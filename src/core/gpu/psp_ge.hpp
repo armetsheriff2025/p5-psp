@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 #include "core/memory/psp_memory.hpp"
@@ -42,8 +43,9 @@ public:
         uint16_t bufw = 1u;
         uint16_t clut_snap = 0u;
 
-        uint32_t tex_addr = 0u;
+        // Offset 24 (8-byte aligned; matches GpuHdPrim::tex_ptr in ps5/shaders/p5psp_rdna2_kernels.cl).
         const uint8_t* tex_ptr = nullptr;
+        uint32_t tex_addr = 0u;
         uint32_t tex_limit = 0u;
         uint32_t tex_func = 0u;
         uint32_t tex_env_color = 0u;
@@ -69,7 +71,12 @@ public:
         float g_init = 255.0f, dg_dx = 0.0f, dg_dy = 0.0f;
         float b_init = 255.0f, db_dx = 0.0f, db_dy = 0.0f;
         float al_init = 255.0f, dal_dx = 0.0f, dal_dy = 0.0f;
+        uint32_t pad1 = 0u;
     };
+    static_assert(sizeof(HdQueuedPrim) == 208u, "HdQueuedPrim ABI must match GpuHdPrim (208 bytes)");
+    static_assert(offsetof(HdQueuedPrim, tex_ptr) == 24u, "HdQueuedPrim::tex_ptr offset mismatch");
+    static_assert(offsetof(HdQueuedPrim, a0) == 72u, "HdQueuedPrim::a0 offset mismatch");
+    static_assert(offsetof(HdQueuedPrim, pad1) == 204u, "HdQueuedPrim::pad1 offset mismatch");
 
     /// Caller-owned backing store for 2x HD (960x544 RGBA8888) double-buffered rendering + deferred queue.
     struct HdRenderContext {
@@ -92,6 +99,17 @@ public:
         uint32_t hd_height = kHdHeight;
     };
 
+    /// Optional hardware GPU flush callback for zero-copy RDNA2 (gfx1013) compute rasterization (M5.3).
+    using HdGpuFlushFn = bool (*)(HdRenderContext& ctx,
+                                  uint32_t slot,
+                                  uint32_t prim_count,
+                                  uint32_t clut_count,
+                                  uint32_t hd_w,
+                                  uint32_t hd_h,
+                                  void* user) noexcept;
+    /// Optional cache coherency callback invoked whenever CPU reads/writes HD slots directly (e.g. TRXKICK).
+    using HdGpuSyncFn = void (*)(void* addr, size_t bytes, void* user) noexcept;
+
     PspGe() noexcept { reset(); }
     ~PspGe() = default;
     void reset() noexcept;
@@ -101,6 +119,12 @@ public:
 
     /// Attach external zero-heap HD backing buffers (nullable to run purely in 1x native VRAM mode).
     void attach_hd_context(HdRenderContext* ctx) noexcept;
+    /// Attach an optional hardware GPU backend (e.g., PS5 RDNA2) to rasterize queued HD batches.
+    void set_hd_gpu_backend(HdGpuFlushFn flush_fn, HdGpuSyncFn sync_fn, void* user) noexcept {
+        hd_gpu_flush_fn_ = flush_fn;
+        hd_gpu_sync_fn_ = sync_fn;
+        hd_gpu_user_ = user;
+    }
     void set_hd_enabled(bool enabled) noexcept { hd_enabled_ = enabled; }
     [[nodiscard]] bool hd_enabled() const noexcept { return hd_ctx_ != nullptr && hd_enabled_; }
 
@@ -464,6 +488,9 @@ private:
     uint32_t hd_trx_save_next_ = 0u;
     HdStripJob hd_async_job_{};
     mutable bool hd_async_pending_ = false;
+    HdGpuFlushFn hd_gpu_flush_fn_ = nullptr;
+    HdGpuSyncFn hd_gpu_sync_fn_ = nullptr;
+    void* hd_gpu_user_ = nullptr;
 };
 
 }  // namespace p5psp::gpu

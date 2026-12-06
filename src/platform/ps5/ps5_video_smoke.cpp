@@ -157,6 +157,29 @@ LauncherArtCache* g_art_cache = nullptr;
 p5psp::platform::GuestMemoryBlock g_os_mem{};
 ConsoleOsRuntime* g_os = nullptr;
 p5psp::platform::Ps5Rdna2Gpu g_rdna2_gpu{};
+
+bool ps5_rdna2_ge_flush_cb(p5psp::gpu::PspGe::HdRenderContext& ctx,
+                           std::uint32_t slot,
+                           std::uint32_t prim_count,
+                           std::uint32_t clut_count,
+                           std::uint32_t hd_w,
+                           std::uint32_t hd_h,
+                           void*) noexcept {
+    return g_rdna2_gpu.rasterize_ge_hd_batch(
+        ctx.color[slot],
+        ctx.zbuf,
+        ctx.prims,
+        prim_count,
+        &ctx.cluts[0][0],
+        clut_count,
+        hd_w,
+        hd_h,
+        p5psp::gpu::PspGe::kHdWidth);
+}
+
+void ps5_rdna2_ge_sync_cb(void* addr, std::size_t bytes, void*) noexcept {
+    g_rdna2_gpu.sync_cpu_gpu_range(addr, bytes);
+}
 std::uint64_t g_pic_curr_gen = 0u;
 std::uint64_t g_pic_prev_gen = 0u;
 std::array<std::uint32_t, kFrameWidth> g_x_blk{};
@@ -1769,7 +1792,19 @@ void run_live_hle_loop(int video,
                 if (hd_fb && g_rdna2_gpu.ready()) {
                     const std::uint32_t hd_h = (hd_w == 960u) ? 544u : (hd_w == 720u ? 408u : 272u);
                     gpu_presented = g_rdna2_gpu.present_psp_frame_to_videoout(
-                        back_ptr, hd_fb, hd_w, hd_h, hd_w, 0u, 0u, kFrameWidth, kFrameHeight, true, false);
+                        back_ptr,
+                        hd_fb,
+                        hd_w,
+                        hd_h,
+                        p5psp::gpu::PspGe::kHdWidth,
+                        0u,
+                        0u,
+                        kFrameWidth,
+                        kFrameHeight,
+                        true,
+                        false,
+                        false,
+                        /*src_already_gpu_visible=*/true);
                 }
                 if (!gpu_presented) {
                     if (hd_fb) {
@@ -1782,13 +1817,6 @@ void run_live_hle_loop(int video,
                     flush_range_parallel(back_ptr, kActiveFrameBytes);
                 }
             } else {
-                if (hd_fb) {
-                    blit_hd_to_3x_centered_parallel(back_ptr, hd_fb, hd_w);
-                } else if (smooth_fallback) {
-                    blit_psp_3x_centered_smooth(back_ptr, mem, g_hle.display());
-                } else {
-                    blit_psp_3x_centered(back_ptr, mem, g_hle.display());
-                }
                 if ((footer_dirty & buf_bit) != 0u) {
                     draw_game_hud_footer(back_ptr,
                                          render_mode,
@@ -1801,11 +1829,41 @@ void run_live_hle_loop(int video,
                     footer_dirty &= static_cast<std::uint8_t>(~buf_bit);
                     full_flush = true;
                 }
-                if (full_flush) {
-                    flush_range_parallel(back_ptr, kActiveFrameBytes);
-                } else {
-                    // 3x viewport y=132..947 lives strictly inside macro-tile bands 1..7 ([0x0F0000, 0x780000)).
-                    flush_range_parallel(reinterpret_cast<std::uint8_t*>(back_ptr) + 0x0F0000u, 0x690000u);
+                bool gpu_presented = false;
+                if (hd_fb && g_rdna2_gpu.ready()) {
+                    if (full_flush) {
+                        flush_range_parallel(back_ptr, kActiveFrameBytes);
+                    }
+                    const std::uint32_t hd_h = (hd_w == 960u) ? 544u : (hd_w == 720u ? 408u : 272u);
+                    gpu_presented = g_rdna2_gpu.present_psp_frame_to_videoout(
+                        back_ptr,
+                        hd_fb,
+                        hd_w,
+                        hd_h,
+                        p5psp::gpu::PspGe::kHdWidth,
+                        kViewport3xX,
+                        kViewport3xY,
+                        kViewport3xW,
+                        kViewport3xH,
+                        true,
+                        false,
+                        /*viewport_only=*/true,
+                        /*src_already_gpu_visible=*/true);
+                }
+                if (!gpu_presented) {
+                    if (hd_fb) {
+                        blit_hd_to_3x_centered_parallel(back_ptr, hd_fb, hd_w);
+                    } else if (smooth_fallback) {
+                        blit_psp_3x_centered_smooth(back_ptr, mem, g_hle.display());
+                    } else {
+                        blit_psp_3x_centered(back_ptr, mem, g_hle.display());
+                    }
+                    if (full_flush) {
+                        flush_range_parallel(back_ptr, kActiveFrameBytes);
+                    } else {
+                        // 3x viewport y=132..947 lives strictly inside macro-tile bands 1..7 ([0x0F0000, 0x780000)).
+                        flush_range_parallel(reinterpret_cast<std::uint8_t*>(back_ptr) + 0x0F0000u, 0x690000u);
+                    }
                 }
             }
 
@@ -1820,16 +1878,18 @@ void run_live_hle_loop(int video,
         }
 
         if (played_frames == 60u || (played_frames % 300u) == 0u) {
-            char perf_msg[192];
+            char perf_msg[224];
             std::snprintf(perf_msg,
                           sizeof(perf_msg),
-                          "Perf @%lluF (%s/%s): emu=%uus blit=%uus cyc/f=%u aud=%llu sas=%llu blocks=%llu",
+                          "Perf @%lluF (%s/%s): emu=%uus blit=%uus ge_gpu=%llu(%uus) cyc/f=%u aud=%llu sas=%llu blocks=%llu",
                           static_cast<unsigned long long>(played_frames),
                           fullscreen_4x ? "4X" : "3X",
                           (hd_fb != nullptr || g_hle.ge().hd_enabled()) ? render_mode_tag(render_mode)
                                                                         : (smooth_fallback ? "SMOOTH" : "PIXEL"),
                           avg_emu_us,
                           avg_blit_us,
+                          static_cast<unsigned long long>(g_rdna2_gpu.ge_dispatches()),
+                          static_cast<unsigned>(g_rdna2_gpu.last_ge_dispatch_us()),
                           g_hle.last_frame_cycles(),
                           static_cast<unsigned long long>(g_hle.audio_frames_emitted()),
                           static_cast<unsigned long long>(g_hle.sas().samples_rendered()),
@@ -2721,6 +2781,9 @@ int main() {
     if (g_hd_mem.data != nullptr) {
         g_hd_ctx = static_cast<p5psp::gpu::PspGe::HdRenderContext*>(g_hd_mem.data);
         std::memset(g_hd_ctx, 0, sizeof(*g_hd_ctx));
+        if (g_rdna2_gpu.ready()) {
+            g_hle.ge_mut().set_hd_gpu_backend(&ps5_rdna2_ge_flush_cb, &ps5_rdna2_ge_sync_cb, nullptr);
+        }
         g_hle.ge_mut().attach_hd_context(g_hd_ctx);
     }
     g_art_mem = p5psp::platform::allocate_guest_memory(sizeof(LauncherArtCache));

@@ -650,6 +650,10 @@ void PspGe::reset() noexcept {
     if (hd_ctx_) {
         std::memset(hd_ctx_->color, 0, sizeof(hd_ctx_->color));
         std::memset(hd_ctx_->zbuf, 0, sizeof(hd_ctx_->zbuf));
+        if (hd_gpu_sync_fn_) {
+            hd_gpu_sync_fn_(hd_ctx_->color, sizeof(hd_ctx_->color), hd_gpu_user_);
+            hd_gpu_sync_fn_(hd_ctx_->zbuf, sizeof(hd_ctx_->zbuf), hd_gpu_user_);
+        }
     }
 }
 
@@ -689,6 +693,10 @@ void PspGe::invalidate_hd_slots() noexcept {
     if (hd_ctx_) {
         std::memset(hd_ctx_->color, 0, sizeof(hd_ctx_->color));
         std::memset(hd_ctx_->zbuf, 0, sizeof(hd_ctx_->zbuf));
+        if (hd_gpu_sync_fn_) {
+            hd_gpu_sync_fn_(hd_ctx_->color, sizeof(hd_ctx_->color), hd_gpu_user_);
+            hd_gpu_sync_fn_(hd_ctx_->zbuf, sizeof(hd_ctx_->zbuf), hd_gpu_user_);
+        }
     }
 }
 
@@ -825,6 +833,9 @@ void PspGe::execute_trx_kick(core::PspMemory& mem, uint32_t arg) noexcept {
     }
 
     if (src_hd_slot >= 0) {
+        if (hd_gpu_sync_fn_) {
+            hd_gpu_sync_fn_(hd_ctx_->color[src_hd_slot], sizeof(hd_ctx_->color[0]), hd_gpu_user_);
+        }
         // Source is an active HD framebuffer: box-downsample the HD pixels covering each PSP pixel into guest
         // destination memory (so games doing FB-to-RAM bloom/save copies read the real rendered scene instead of
         // black VRAM!). Exact 2x2 average at 2x; 1x1/1x2/2x2 footprints at 1.5x; passthrough at 1x.
@@ -911,6 +922,9 @@ void PspGe::execute_trx_kick(core::PspMemory& mem, uint32_t arg) noexcept {
                 std::memmove(d, hd_src + (hsy0 + sr) * kHdWidth + hsx0, cw * sizeof(uint32_t));
                 for (uint32_t x = cw; x < hdw; ++x) d[x] = d[cw - 1u];
             }
+            if (hd_gpu_sync_fn_) {
+                hd_gpu_sync_fn_(hd_ctx_->color[dst_hd_slot], sizeof(hd_ctx_->color[0]), hd_gpu_user_);
+            }
         }
         return;
     }
@@ -970,6 +984,9 @@ void PspGe::execute_trx_kick(core::PspMemory& mem, uint32_t arg) noexcept {
                     }
                 }
             }
+        }
+        if (hd_gpu_sync_fn_) {
+            hd_gpu_sync_fn_(hd_ctx_->color[dst_hd_slot], sizeof(hd_ctx_->color[0]), hd_gpu_user_);
         }
     }
 }
@@ -4178,6 +4195,16 @@ void PspGe::flush_hd_queue(core::PspMemory& mem, bool allow_async) noexcept {
     wait_hd_idle();
     if (!hd_ctx_ || hd_prim_count_ == 0u) {
         return;
+    }
+    if (hd_gpu_flush_fn_ != nullptr) {
+        const uint32_t pcnt = hd_prim_count_;
+        const uint32_t ccnt = hd_clut_count_;
+        if (hd_gpu_flush_fn_(*hd_ctx_, hd_active_slot_, pcnt, ccnt, hd_w_, hd_h_, hd_gpu_user_)) {
+            hd_prim_count_ = 0u;
+            hd_clut_count_ = 0u;
+            hd_clut_snap_dirty_ = true;
+            return;
+        }
     }
     hd_async_job_.mem = &mem;
     hd_async_job_.ctx = hd_ctx_;

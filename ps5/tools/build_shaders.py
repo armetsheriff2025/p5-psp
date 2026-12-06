@@ -14,6 +14,7 @@ KERNELS = [
     ("xmb_backdrop_1080p", 8, 8, 1),
     ("blit_linear_to_ps5_tiled", 8, 8, 1),
     ("psp_present_upscale_tiled", 8, 8, 1),
+    ("ge_rasterize_hd_tiles", 8, 8, 1),
 ]
 
 
@@ -133,6 +134,11 @@ def main() -> int:
             raise SystemExit(f"Kernel {kname} spilled private scratch ({priv_seg} bytes)!")
         if (kc_props & (1 << 10)) == 0:
             raise SystemExit(f"Kernel {kname} is not Wave32 (kc_props=0x{kc_props:x})!")
+        # AMDHSA COV4 leaves COMPUTE_PGM_RSRC2.LDS_SIZE (bits [23:15], 512B blocks on GFX10) = 0
+        # for the runtime to fill from group_segment_fixed_size; bake it directly for bare-metal PM4!
+        if group_seg > 0 and ((rsrc2 >> 15) & 0x1FF) == 0:
+            lds_blocks = (group_seg + 511) // 512
+            rsrc2 |= (lds_blocks & 0x1FF) << 15
 
         code_slice = text_bytes[t_val:t_val + t_size]
         dwords = list(struct.unpack(f"<{len(code_slice) // 4}I", code_slice))

@@ -433,7 +433,10 @@ GuestMemoryBlock allocate_guest_memory(size_t bytes) noexcept {
             continue;
         }
         void* candidate = reinterpret_cast<void*>(hint);
-        if (sceKernelMapDirectMemory(&candidate, rounded, kProtCpuRw, 0, phys_start, kDirectAlign) == 0) {
+        // Map CPU_RW | GPU_RW (0x33) so PS5 RDNA2 (gfx1013) compute kernels can read PSP textures,
+        // prim lists, and render targets zero-copy in unified GDDR6; fall back to CPU_RW (0x03).
+        if (sceKernelMapDirectMemory(&candidate, rounded, 0x33, 0, phys_start, kDirectAlign) == 0 ||
+            sceKernelMapDirectMemory(&candidate, rounded, kProtCpuRw, 0, phys_start, kDirectAlign) == 0) {
             if (outside_gpu_window(reinterpret_cast<uintptr_t>(candidate), rounded)) {
                 mapped = candidate;
                 break;

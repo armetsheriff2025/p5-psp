@@ -246,6 +246,12 @@ P5_TEST(rdna2_shaders_and_shell_prerendered_backdrop) {
     P5_EXPECT_EQ(kKernel_psp_present_upscale_tiled.group_y, 8u);
     P5_EXPECT_EQ(kKernel_psp_present_upscale_tiled.kernarg_size, 56u);
 
+    P5_EXPECT_TRUE(kKernel_ge_rasterize_hd_tiles.isa_dword_count > 512u);
+    P5_EXPECT_EQ(kKernel_ge_rasterize_hd_tiles.group_x, 8u);
+    P5_EXPECT_EQ(kKernel_ge_rasterize_hd_tiles.group_y, 8u);
+    P5_EXPECT_EQ(kKernel_ge_rasterize_hd_tiles.kernarg_size, 48u);
+    P5_EXPECT_TRUE((kKernel_ge_rasterize_hd_tiles.pgm_rsrc2 & (0x1FFu << 15)) != 0u);  // LDS_SIZE baked!
+
     // 2. Host no-op runtime safety check (Ps5Rdna2Gpu must return false cleanly on host).
     p5psp::platform::Ps5Rdna2Gpu gpu;
     P5_EXPECT_TRUE(!gpu.ready());

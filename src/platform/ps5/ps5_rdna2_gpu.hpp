@@ -48,6 +48,8 @@ public:
     bool blit_ui_linear_to_ps5_tiled(uint32_t* dst_tiled_videoout) noexcept;
 
     /// Hardware-accelerate PSP framebuffer upscale + optional scanlines + PS5 VideoOut RDNA2 tiling on GPU.
+    /// When src_already_gpu_visible is true, reads directly from GPU-mapped DMEM (zero CPU copy!).
+    /// When viewport_only is true, leaves pixels outside [vp_x..vp_x+vp_w, vp_y..vp_y+vp_h) untouched (3X HUD).
     bool present_psp_frame_to_videoout(uint32_t* dst_tiled_videoout,
                                        const uint32_t* src_rgba,
                                        uint32_t src_w,
@@ -58,10 +60,28 @@ public:
                                        uint32_t vp_w,
                                        uint32_t vp_h,
                                        bool bilinear,
-                                       bool scanlines) noexcept;
+                                       bool scanlines,
+                                       bool viewport_only = false,
+                                       bool src_already_gpu_visible = false) noexcept;
+
+    /// M5.3: Hardware-accelerate an entire queued PSP GE HD primitive batch on the PS5 RDNA2 GPU (gfx1013).
+    bool rasterize_ge_hd_batch(uint32_t* dst_fb,
+                               uint16_t* dst_zb,
+                               const void* prims,
+                               uint32_t prim_count,
+                               const uint32_t* cluts,
+                               uint32_t clut_count,
+                               uint32_t dst_w,
+                               uint32_t dst_h,
+                               uint32_t fb_stride) noexcept;
+
+    /// Flush/invalidate CPU cachelines for a GPU-shared DMEM buffer (parallel clflushopt on Zen 2).
+    void sync_cpu_gpu_range(void* addr, size_t bytes) noexcept;
 
     [[nodiscard]] uint64_t last_gpu_dispatch_us() const noexcept { return last_dispatch_us_; }
     [[nodiscard]] uint64_t total_dispatches() const noexcept { return total_dispatches_; }
+    [[nodiscard]] uint64_t last_ge_dispatch_us() const noexcept { return last_ge_us_; }
+    [[nodiscard]] uint64_t ge_dispatches() const noexcept { return ge_dispatches_; }
 
 private:
     bool ready_ = false;
@@ -73,6 +93,8 @@ private:
     [[maybe_unused]] uint64_t fence_seq_ = 1u;
     uint64_t last_dispatch_us_ = 0u;
     uint64_t total_dispatches_ = 0u;
+    uint64_t last_ge_us_ = 0u;
+    uint64_t ge_dispatches_ = 0u;
 
     [[maybe_unused]] uint64_t cached_curr_tag_ = 0u;
     [[maybe_unused]] uint32_t cached_curr_w_ = 0u;
