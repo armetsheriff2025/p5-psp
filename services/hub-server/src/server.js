@@ -372,6 +372,12 @@ export function createP5PspHubServer(options = {}) {
     if (opcode === Opcode.HELLO) {
       const hello = decodeHello(payload);
       if (!hello) return;
+      // Evict any stale duplicate session from the same console MAC (e.g. after app restart / UDP port remap)
+      for (const other of clients.values()) {
+        if (other.id !== client.id && other.mac === hello.mac) {
+          other.socket.destroy();
+        }
+      }
       client.mac = hello.mac;
       client.macBytes = hello.macBytes;
       if (!client.accountUsername) {

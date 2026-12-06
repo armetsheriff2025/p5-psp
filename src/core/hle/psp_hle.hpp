@@ -480,6 +480,12 @@ private:
         uint64_t last_hello_vblank = 0u;
         uint8_t members[8][6]{};
         uint32_t member_count = 0u;
+        struct PendingEvent {
+            uint32_t event_id = 0u;
+            uint8_t mac[6]{};
+        };
+        PendingEvent pending_events[8]{};
+        uint32_t pending_event_count = 0u;
     };
     AdhocCtlHandler adhoc_ctl_handlers_[4]{};
     AdhocMatchingCtx adhoc_matching_{};

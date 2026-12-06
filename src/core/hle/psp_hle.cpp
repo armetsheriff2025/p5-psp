@@ -1097,7 +1097,7 @@ void PspHleKernel::tick_adhoc_matching(core::PspMemory& mem, core::AllegrexCpu& 
         }
     }
 
-    // 3. Drain incoming hub packets: dispatch "P5AM" matching frames to callback, preserve raw PDP frames in ring!
+    // 3. Deliver any deferred matching events queued from inside callbacks (e.g. ESTABLISHED from SelectTarget)
     auto invoke_matching_cb = [&](uint32_t event_id, const uint8_t mac[6], const uint8_t* opt, uint16_t opt_len) noexcept {
         if (!adhoc_matching_.used || !adhoc_matching_.started || adhoc_matching_.callback_pc == 0u) return;
         for (uint32_t i = 0u; i < 6u; ++i) (void)mem.write8(scratch_mac + i, mac[i]);
@@ -1116,6 +1116,18 @@ void PspHleKernel::tick_adhoc_matching(core::PspMemory& mem, core::AllegrexCpu& 
                                     clamped > 0u ? scratch_opt : 0u);
         cpu.state() = orig_st;
     };
+
+    if (adhoc_matching_.used && adhoc_matching_.started && adhoc_matching_.pending_event_count > 0u) {
+        const uint32_t n_ev = adhoc_matching_.pending_event_count;
+        AdhocMatchingCtx::PendingEvent copy[8]{};
+        for (uint32_t i = 0u; i < n_ev && i < 8u; ++i) copy[i] = adhoc_matching_.pending_events[i];
+        adhoc_matching_.pending_event_count = 0u;
+        for (uint32_t i = 0u; i < n_ev && i < 8u; ++i) {
+            invoke_matching_cb(copy[i].event_id, copy[i].mac, nullptr, 0u);
+        }
+    }
+
+    // 4. Drain incoming hub packets: dispatch "P5AM" matching frames to callback, preserve raw PDP frames in ring!
 
     auto add_member = [&](const uint8_t mac[6]) noexcept {
         for (uint32_t i = 0u; i < adhoc_matching_.member_count; ++i) {
@@ -4600,12 +4612,12 @@ bool PspHleKernel::dispatch_nid(core::AllegrexState& st,
                         if (!exists && adhoc_matching_.member_count < 8u) {
                             std::memcpy(adhoc_matching_.members[adhoc_matching_.member_count++], tmac, 6u);
                         }
-                        // Host notifies itself ESTABLISHED (10)
-                        if (adhoc_matching_.callback_pc != 0u && active_cpu_ && !in_callback_) {
-                            const uint32_t scratch_mac = 0x08000000u + mem.main_ram_size() - 0xC00u;
-                            for (uint32_t i = 0u; i < 6u; ++i) (void)mem.write8(scratch_mac + i, tmac[i]);
-                            (void)invoke_guest_callback(st, mem, adhoc_matching_.callback_pc,
-                                                        static_cast<uint32_t>(adhoc_matching_.id), 10u /*ESTABLISHED*/, scratch_mac, 0u, 0u);
+                        // Defer ESTABLISHED (10) delivery to next tick so it fires cleanly even when
+                        // SelectTarget was invoked from inside the JOIN callback (where in_callback_ == true)!
+                        if (adhoc_matching_.pending_event_count < 8u) {
+                            auto& ev = adhoc_matching_.pending_events[adhoc_matching_.pending_event_count++];
+                            ev.event_id = 10u;  // PSP_ADHOC_MATCHING_EVENT_ESTABLISHED
+                            std::memcpy(ev.mac, tmac, 6u);
                         }
                     }
                 }
