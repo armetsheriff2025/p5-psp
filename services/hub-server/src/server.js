@@ -40,6 +40,7 @@ export function createP5PspHubServer(options = {}) {
   const hubPort = options.hubPort ?? Number(process.env.HUB_PORT || 27312);
   const host = options.host ?? (process.env.BIND_HOST || '0.0.0.0');
   const apiSecret = options.apiSecret ?? (process.env.HUB_API_SECRET || 'p5psp-dev-secret');
+  const publicDomain = options.publicDomain ?? (process.env.PUBLIC_DOMAIN || 'p5psp.net');
   const discordInviteUrl = options.discordInviteUrl ?? (process.env.DISCORD_INVITE_URL || 'https://discord.gg/p5psp');
   const discordWebhookUrl = options.discordWebhookUrl ?? (process.env.DISCORD_LOBBY_WEBHOOK_URL || '');
   const websiteDir = options.websiteDir ?? (process.env.WEBSITE_DIR || path.resolve(__dirname, '../../website'));
@@ -125,6 +126,7 @@ export function createP5PspHubServer(options = {}) {
     return {
       service: 'P5PSP Online Hub',
       version: '1.1.0',
+      publicDomain,
       uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
       hubPort,
       onlinePlayers: clients.size,

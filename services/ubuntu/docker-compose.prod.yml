@@ -50,6 +50,7 @@ services:
       HUB_PORT: "27312"
       BIND_HOST: "0.0.0.0"
       HUB_API_SECRET: "${HUB_API_SECRET:-p5psp-dev-secret}"
+      PUBLIC_DOMAIN: "${PUBLIC_DOMAIN:-p5psp.net}"
       DISCORD_INVITE_URL: "${DISCORD_INVITE_URL:-https://discord.gg/5FVvcs3NYj}"
       DISCORD_LOBBY_WEBHOOK_URL: "${DISCORD_LOBBY_WEBHOOK_URL:-}"
       WEBSITE_DIR: "/website"
@@ -93,6 +94,7 @@ services:
       DISCORD_GUILD_ID: "${DISCORD_GUILD_ID:-}"
       HUB_URL: "http://hub-server:8080"
       HUB_API_SECRET: "${HUB_API_SECRET:-p5psp-dev-secret}"
+      PUBLIC_DOMAIN: "${PUBLIC_DOMAIN:-p5psp.net}"
       AUTOMOD_BLOCKED_WORDS: "${AUTOMOD_BLOCKED_WORDS:-}"
     deploy:
       resources:
@@ -103,6 +105,28 @@ services:
       options:
         max-size: "25m"
         max-file: "5"
+    networks:
+      - p5psp-net
+
+  # Optional Zero-Port-Forwarding HTTPS Tunnel (ideal for T-Mobile Home Internet / CGNAT)
+  # Enable by setting CLOUDFLARE_TUNNEL_TOKEN in services/.env and starting with --profile tunnel
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: p5psp-cloudflared
+    profiles: ["tunnel"]
+    restart: unless-stopped
+    depends_on:
+      - caddy
+    command: tunnel --no-autoupdate run --token ${CLOUDFLARE_TUNNEL_TOKEN}
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     networks:
       - p5psp-net
 

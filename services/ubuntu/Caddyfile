@@ -1,13 +1,18 @@
 # P5PSP Production Reverse Proxy (Caddy 2)
 #
-# Default (LAN / IP without domain):
-#   SITE_DOMAIN=:80
+# Modes:
+#   1. LAN + Cloudflare Tunnel (Recommended behind T-Mobile / CGNAT):
+#        SITE_DOMAIN=:80
+#        PUBLIC_DOMAIN=p5psp.net
+#        CLOUDFLARE_TUNNEL_TOKEN=<your-token>
+#      Cloudflare terminates TLS on https://p5psp.net & https://www.p5psp.net
+#      and forwards over the encrypted tunnel to http://caddy:80 inside Docker.
 #
-# Custom Domain with automatic Let's Encrypt HTTPS:
-#   SITE_DOMAIN=p5psp.yourdomain.com
-#   (Optional: add `{ email you@yourdomain.com }` global block for ACME expiry notices)
+#   2. Direct Public IP (when ports 80 & 443 are forwarded on your router):
+#        SITE_DOMAIN=p5psp.net
+#      Caddy automatically issues & renews Let's Encrypt HTTPS certificates.
 
-{$SITE_DOMAIN::80} {
+(p5psp_app) {
 	encode zstd gzip
 
 	header {
@@ -25,7 +30,7 @@
 		}
 	}
 
-	# API + Website + .ffpfsc releases
+	# API + Website + Accounts + .ffpfsc releases
 	handle {
 		reverse_proxy hub-server:8080 {
 			header_up X-Real-IP {remote_host}
@@ -39,4 +44,8 @@
 			roll_keep_for 168h
 		}
 	}
+}
+
+{$SITE_DOMAIN::80} {
+	import p5psp_app
 }
