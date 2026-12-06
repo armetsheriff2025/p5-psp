@@ -112,7 +112,7 @@ p5psp::platform::GuestMemoryBlock g_hd_mem{};
 p5psp::gpu::PspGe::HdRenderContext* g_hd_ctx = nullptr;
 
 struct LauncherArtCache {
-    static constexpr std::size_t kMaxGames = 16u;
+    static constexpr std::size_t kMaxGames = p5psp::ui::UiShell::kMaxGames;
     static constexpr std::uint32_t kIconMaxW = 384u;   // Full PS5 square box-art resolution!
     static constexpr std::uint32_t kIconMaxH = 384u;
     static constexpr std::uint32_t kSaveIconMaxW = 144u;
@@ -3094,7 +3094,7 @@ int main() {
         halt_forever("P5PSP: register buffers failed");
     }
 
-    std::array<p5psp::platform::GameEntry, 16u> games{};
+    std::array<p5psp::platform::GameEntry, p5psp::ui::UiShell::kMaxGames> games{};
     std::size_t game_count = 0u;
     populate_game_list(games.data(), games.size(), game_count);
 

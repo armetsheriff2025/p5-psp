@@ -167,6 +167,7 @@ PspGe::VertexLayout PspGe::compute_vertex_layout(uint32_t vtype) noexcept {
     l.wgt_fmt = (vtype >> 9) & 3u;
     l.idx_fmt = (vtype >> 11) & 3u;
     l.wgt_cnt = ((vtype >> 14) & 7u) + 1u;
+    l.morph_cnt = ((vtype >> 18) & 7u) + 1u;
     l.through_2d = ((vtype >> 23) & 1u) != 0u;
 
     const uint32_t wgt_sz = kSizeMap[l.wgt_fmt];
@@ -206,7 +207,8 @@ PspGe::VertexLayout PspGe::compute_vertex_layout(uint32_t vtype) noexcept {
         off += pos_sz * 3u;
         max_align = std::max(max_align, pos_sz);
     }
-    l.stride = (off + max_align - 1u) / max_align * max_align;
+    l.single_stride = (off + max_align - 1u) / max_align * max_align;
+    l.stride = l.single_stride * (l.through_2d ? 1u : l.morph_cnt);
     return l;
 }
 
@@ -616,6 +618,8 @@ void PspGe::reset() noexcept {
     alpha_blend_ = 0u;
     blend_fix_a_ = 0u;
     blend_fix_b_ = 0u;
+    morph_weights_[0] = 1.0f;
+    for (int i = 1; i < 8; ++i) morph_weights_[i] = 0.0f;
 
     trx_src_ = 0u;
     trx_src_w_ = 0u;
@@ -745,10 +749,15 @@ const uint32_t* PspGe::hd_frame_for(uint32_t fb_addr) const noexcept {
 }
 
 bool PspGe::is_hd_target() const noexcept {
-    return hd_ctx_ != nullptr && hd_enabled_ &&
-           fb_stride_ >= kScreenWidth &&
-           (region_x2_ - region_x1_) >= 240 &&
-           (region_y2_ - region_y1_) >= 136;
+    if (!hd_ctx_ || !hd_enabled_ || fb_stride_ < kScreenWidth) {
+        return false;
+    }
+    const uint32_t off = fb_ptr_ & 0x001FFFFFu;
+    if ((hd_slot_valid_[0] && hd_slot_fb_off_[0] == off) ||
+        (hd_slot_valid_[1] && hd_slot_fb_off_[1] == off)) {
+        return true;
+    }
+    return (region_x2_ - region_x1_) >= 240 && (region_y2_ - region_y1_) >= 136;
 }
 
 uint32_t PspGe::select_hd_slot(core::PspMemory& mem) noexcept {
@@ -1433,68 +1442,141 @@ void PspGe::decode_vertex_3d(const core::PspMemory& mem, uint32_t addr, ClipVert
     };
 
     float weights[8]{};
-    if (l.wgt_fmt != 0u) {
-        for (uint32_t k = 0u; k < l.wgt_cnt; ++k) {
-            if (l.wgt_fmt == 1u) {
-                weights[k] = static_cast<float>(rd8(l.wgt_off + k)) * (1.0f / 128.0f);
-            } else if (l.wgt_fmt == 2u) {
-                weights[k] = static_cast<float>(rd16(l.wgt_off + k * 2u)) * (1.0f / 32768.0f);
-            } else if (l.wgt_fmt == 3u) {
-                weights[k] = std::bit_cast<float>(rd32(l.wgt_off + k * 4u));
+    float u = 0.0f, v = 0.0f;
+    float vr = static_cast<float>(material_ambient_ & 0xFFu);
+    float vg = static_cast<float>((material_ambient_ >> 8) & 0xFFu);
+    float vb = static_cast<float>((material_ambient_ >> 16) & 0xFFu);
+    float va = static_cast<float>((material_ambient_ >> 24) & 0xFFu);
+    uint32_t col = material_ambient_;
+    float nx = 0.0f, ny = 0.0f, nz = 1.0f;
+    float px = 0.0f, py = 0.0f, pz = 0.0f;
+
+    if (l.morph_cnt <= 1u) {
+        if (l.wgt_fmt != 0u) {
+            for (uint32_t k = 0u; k < l.wgt_cnt; ++k) {
+                if (l.wgt_fmt == 1u) {
+                    weights[k] = static_cast<float>(rd8(l.wgt_off + k)) * (1.0f / 128.0f);
+                } else if (l.wgt_fmt == 2u) {
+                    weights[k] = static_cast<float>(rd16(l.wgt_off + k * 2u)) * (1.0f / 32768.0f);
+                } else if (l.wgt_fmt == 3u) {
+                    weights[k] = std::bit_cast<float>(rd32(l.wgt_off + k * 4u));
+                }
             }
         }
-    }
-
-    float u = 0.0f, v = 0.0f;
-    if (l.tex_fmt == 1u) {
-        u = static_cast<float>(rd8(l.tex_off)) * (1.0f / 128.0f);
-        v = static_cast<float>(rd8(l.tex_off + 1u)) * (1.0f / 128.0f);
-    } else if (l.tex_fmt == 2u) {
-        u = static_cast<float>(rd16(l.tex_off)) * (1.0f / 32768.0f);
-        v = static_cast<float>(rd16(l.tex_off + 2u)) * (1.0f / 32768.0f);
-    } else if (l.tex_fmt == 3u) {
-        u = std::bit_cast<float>(rd32(l.tex_off));
-        v = std::bit_cast<float>(rd32(l.tex_off + 4u));
-    }
-
-    uint32_t col = material_ambient_;
-    if (l.col_fmt == 7u) col = rd32(l.col_off);
-    else if (l.col_fmt == 4u) col = rgb565_to_abgr8(rd16(l.col_off));
-    else if (l.col_fmt == 5u) col = rgba5551_to_abgr8(rd16(l.col_off));
-    else if (l.col_fmt == 6u) col = rgba4444_to_abgr8(rd16(l.col_off));
-    float vr = static_cast<float>(col & 0xFFu);
-    float vg = static_cast<float>((col >> 8) & 0xFFu);
-    float vb = static_cast<float>((col >> 16) & 0xFFu);
-    float va = static_cast<float>((col >> 24) & 0xFFu);
-
-    float nx = 0.0f, ny = 0.0f, nz = 1.0f;
-    if (l.nrm_fmt == 1u) {
-        nx = static_cast<float>(static_cast<int8_t>(rd8(l.nrm_off))) * (1.0f / 127.0f);
-        ny = static_cast<float>(static_cast<int8_t>(rd8(l.nrm_off + 1u))) * (1.0f / 127.0f);
-        nz = static_cast<float>(static_cast<int8_t>(rd8(l.nrm_off + 2u))) * (1.0f / 127.0f);
-    } else if (l.nrm_fmt == 2u) {
-        nx = static_cast<float>(static_cast<int16_t>(rd16(l.nrm_off))) * (1.0f / 32767.0f);
-        ny = static_cast<float>(static_cast<int16_t>(rd16(l.nrm_off + 2u))) * (1.0f / 32767.0f);
-        nz = static_cast<float>(static_cast<int16_t>(rd16(l.nrm_off + 4u))) * (1.0f / 32767.0f);
-    } else if (l.nrm_fmt == 3u) {
-        nx = std::bit_cast<float>(rd32(l.nrm_off));
-        ny = std::bit_cast<float>(rd32(l.nrm_off + 4u));
-        nz = std::bit_cast<float>(rd32(l.nrm_off + 8u));
-    }
-
-    float px = 0.0f, py = 0.0f, pz = 0.0f;
-    if (l.pos_fmt == 1u) {
-        px = static_cast<float>(static_cast<int8_t>(rd8(l.pos_off))) * (1.0f / 128.0f);
-        py = static_cast<float>(static_cast<int8_t>(rd8(l.pos_off + 1u))) * (1.0f / 128.0f);
-        pz = static_cast<float>(static_cast<int8_t>(rd8(l.pos_off + 2u))) * (1.0f / 128.0f);
-    } else if (l.pos_fmt == 2u) {
-        px = static_cast<float>(static_cast<int16_t>(rd16(l.pos_off))) * (1.0f / 32768.0f);
-        py = static_cast<float>(static_cast<int16_t>(rd16(l.pos_off + 2u))) * (1.0f / 32768.0f);
-        pz = static_cast<float>(static_cast<int16_t>(rd16(l.pos_off + 4u))) * (1.0f / 32768.0f);
-    } else if (l.pos_fmt == 3u) {
-        px = std::bit_cast<float>(rd32(l.pos_off));
-        py = std::bit_cast<float>(rd32(l.pos_off + 4u));
-        pz = std::bit_cast<float>(rd32(l.pos_off + 8u));
+        if (l.tex_fmt == 1u) {
+            u = static_cast<float>(rd8(l.tex_off)) * (1.0f / 128.0f);
+            v = static_cast<float>(rd8(l.tex_off + 1u)) * (1.0f / 128.0f);
+        } else if (l.tex_fmt == 2u) {
+            u = static_cast<float>(rd16(l.tex_off)) * (1.0f / 32768.0f);
+            v = static_cast<float>(rd16(l.tex_off + 2u)) * (1.0f / 32768.0f);
+        } else if (l.tex_fmt == 3u) {
+            u = std::bit_cast<float>(rd32(l.tex_off));
+            v = std::bit_cast<float>(rd32(l.tex_off + 4u));
+        }
+        if (l.col_fmt == 7u) col = rd32(l.col_off);
+        else if (l.col_fmt == 4u) col = rgb565_to_abgr8(rd16(l.col_off));
+        else if (l.col_fmt == 5u) col = rgba5551_to_abgr8(rd16(l.col_off));
+        else if (l.col_fmt == 6u) col = rgba4444_to_abgr8(rd16(l.col_off));
+        vr = static_cast<float>(col & 0xFFu);
+        vg = static_cast<float>((col >> 8) & 0xFFu);
+        vb = static_cast<float>((col >> 16) & 0xFFu);
+        va = static_cast<float>((col >> 24) & 0xFFu);
+        if (l.nrm_fmt == 1u) {
+            nx = static_cast<float>(static_cast<int8_t>(rd8(l.nrm_off))) * (1.0f / 127.0f);
+            ny = static_cast<float>(static_cast<int8_t>(rd8(l.nrm_off + 1u))) * (1.0f / 127.0f);
+            nz = static_cast<float>(static_cast<int8_t>(rd8(l.nrm_off + 2u))) * (1.0f / 127.0f);
+        } else if (l.nrm_fmt == 2u) {
+            nx = static_cast<float>(static_cast<int16_t>(rd16(l.nrm_off))) * (1.0f / 32767.0f);
+            ny = static_cast<float>(static_cast<int16_t>(rd16(l.nrm_off + 2u))) * (1.0f / 32767.0f);
+            nz = static_cast<float>(static_cast<int16_t>(rd16(l.nrm_off + 4u))) * (1.0f / 32767.0f);
+        } else if (l.nrm_fmt == 3u) {
+            nx = std::bit_cast<float>(rd32(l.nrm_off));
+            ny = std::bit_cast<float>(rd32(l.nrm_off + 4u));
+            nz = std::bit_cast<float>(rd32(l.nrm_off + 8u));
+        }
+        if (l.pos_fmt == 1u) {
+            px = static_cast<float>(static_cast<int8_t>(rd8(l.pos_off))) * (1.0f / 128.0f);
+            py = static_cast<float>(static_cast<int8_t>(rd8(l.pos_off + 1u))) * (1.0f / 128.0f);
+            pz = static_cast<float>(static_cast<int8_t>(rd8(l.pos_off + 2u))) * (1.0f / 128.0f);
+        } else if (l.pos_fmt == 2u) {
+            px = static_cast<float>(static_cast<int16_t>(rd16(l.pos_off))) * (1.0f / 32768.0f);
+            py = static_cast<float>(static_cast<int16_t>(rd16(l.pos_off + 2u))) * (1.0f / 32768.0f);
+            pz = static_cast<float>(static_cast<int16_t>(rd16(l.pos_off + 4u))) * (1.0f / 32768.0f);
+        } else if (l.pos_fmt == 3u) {
+            px = std::bit_cast<float>(rd32(l.pos_off));
+            py = std::bit_cast<float>(rd32(l.pos_off + 4u));
+            pz = std::bit_cast<float>(rd32(l.pos_off + 8u));
+        }
+    } else {
+        if (l.col_fmt != 0u) { vr = vg = vb = va = 0.0f; }
+        if (l.nrm_fmt != 0u) { nx = ny = nz = 0.0f; }
+        for (uint32_t m = 0u; m < l.morph_cnt; ++m) {
+            const float mw = morph_weights_[m];
+            if (mw == 0.0f) continue;
+            const uint32_t base = m * l.single_stride;
+            if (l.wgt_fmt != 0u) {
+                for (uint32_t k = 0u; k < l.wgt_cnt; ++k) {
+                    float wk = 0.0f;
+                    if (l.wgt_fmt == 1u) wk = static_cast<float>(rd8(base + l.wgt_off + k)) * (1.0f / 128.0f);
+                    else if (l.wgt_fmt == 2u) wk = static_cast<float>(rd16(base + l.wgt_off + k * 2u)) * (1.0f / 32768.0f);
+                    else if (l.wgt_fmt == 3u) wk = std::bit_cast<float>(rd32(base + l.wgt_off + k * 4u));
+                    weights[k] += wk * mw;
+                }
+            }
+            if (l.tex_fmt == 1u) {
+                u += static_cast<float>(rd8(base + l.tex_off)) * (1.0f / 128.0f) * mw;
+                v += static_cast<float>(rd8(base + l.tex_off + 1u)) * (1.0f / 128.0f) * mw;
+            } else if (l.tex_fmt == 2u) {
+                u += static_cast<float>(rd16(base + l.tex_off)) * (1.0f / 32768.0f) * mw;
+                v += static_cast<float>(rd16(base + l.tex_off + 2u)) * (1.0f / 32768.0f) * mw;
+            } else if (l.tex_fmt == 3u) {
+                u += std::bit_cast<float>(rd32(base + l.tex_off)) * mw;
+                v += std::bit_cast<float>(rd32(base + l.tex_off + 4u)) * mw;
+            }
+            if (l.col_fmt != 0u) {
+                uint32_t mc = material_ambient_;
+                if (l.col_fmt == 7u) mc = rd32(base + l.col_off);
+                else if (l.col_fmt == 4u) mc = rgb565_to_abgr8(rd16(base + l.col_off));
+                else if (l.col_fmt == 5u) mc = rgba5551_to_abgr8(rd16(base + l.col_off));
+                else if (l.col_fmt == 6u) mc = rgba4444_to_abgr8(rd16(base + l.col_off));
+                vr += static_cast<float>(mc & 0xFFu) * mw;
+                vg += static_cast<float>((mc >> 8) & 0xFFu) * mw;
+                vb += static_cast<float>((mc >> 16) & 0xFFu) * mw;
+                va += static_cast<float>((mc >> 24) & 0xFFu) * mw;
+            }
+            if (l.nrm_fmt == 1u) {
+                nx += static_cast<float>(static_cast<int8_t>(rd8(base + l.nrm_off))) * (1.0f / 127.0f) * mw;
+                ny += static_cast<float>(static_cast<int8_t>(rd8(base + l.nrm_off + 1u))) * (1.0f / 127.0f) * mw;
+                nz += static_cast<float>(static_cast<int8_t>(rd8(base + l.nrm_off + 2u))) * (1.0f / 127.0f) * mw;
+            } else if (l.nrm_fmt == 2u) {
+                nx += static_cast<float>(static_cast<int16_t>(rd16(base + l.nrm_off))) * (1.0f / 32767.0f) * mw;
+                ny += static_cast<float>(static_cast<int16_t>(rd16(base + l.nrm_off + 2u))) * (1.0f / 32767.0f) * mw;
+                nz += static_cast<float>(static_cast<int16_t>(rd16(base + l.nrm_off + 4u))) * (1.0f / 32767.0f) * mw;
+            } else if (l.nrm_fmt == 3u) {
+                nx += std::bit_cast<float>(rd32(base + l.nrm_off)) * mw;
+                ny += std::bit_cast<float>(rd32(base + l.nrm_off + 4u)) * mw;
+                nz += std::bit_cast<float>(rd32(base + l.nrm_off + 8u)) * mw;
+            }
+            if (l.pos_fmt == 1u) {
+                px += static_cast<float>(static_cast<int8_t>(rd8(base + l.pos_off))) * (1.0f / 128.0f) * mw;
+                py += static_cast<float>(static_cast<int8_t>(rd8(base + l.pos_off + 1u))) * (1.0f / 128.0f) * mw;
+                pz += static_cast<float>(static_cast<int8_t>(rd8(base + l.pos_off + 2u))) * (1.0f / 128.0f) * mw;
+            } else if (l.pos_fmt == 2u) {
+                px += static_cast<float>(static_cast<int16_t>(rd16(base + l.pos_off))) * (1.0f / 32768.0f) * mw;
+                py += static_cast<float>(static_cast<int16_t>(rd16(base + l.pos_off + 2u))) * (1.0f / 32768.0f) * mw;
+                pz += static_cast<float>(static_cast<int16_t>(rd16(base + l.pos_off + 4u))) * (1.0f / 32768.0f) * mw;
+            } else if (l.pos_fmt == 3u) {
+                px += std::bit_cast<float>(rd32(base + l.pos_off)) * mw;
+                py += std::bit_cast<float>(rd32(base + l.pos_off + 4u)) * mw;
+                pz += std::bit_cast<float>(rd32(base + l.pos_off + 8u)) * mw;
+            }
+        }
+        if (l.col_fmt != 0u) {
+            col = (clamp_u8(static_cast<int32_t>(va + 0.5f)) << 24) |
+                  (clamp_u8(static_cast<int32_t>(vb + 0.5f)) << 16) |
+                  (clamp_u8(static_cast<int32_t>(vg + 0.5f)) << 8) |
+                  clamp_u8(static_cast<int32_t>(vr + 0.5f));
+        }
     }
 
     // Bone skinning
@@ -1690,7 +1772,10 @@ void PspGe::rasterize_triangle(core::PspMemory& mem,
                                const ScreenVertex& in2,
                                bool perspective,
                                bool is_2d) noexcept {
-    if (is_hd_target() && !color_test_enable_) {
+    if (is_hd_target()) {
+        if (color_test_enable_ && (color_test_func_ & 3u) == 0u) {
+            return;
+        }
         if (enqueue_hd_triangle(mem, tex_ptr, tex_limit, in0, in1, in2, perspective, is_2d)) {
             return;
         }
@@ -1982,7 +2067,10 @@ void PspGe::rasterize_sprite(core::PspMemory& mem,
                              uint32_t tex_limit,
                              const ScreenVertex& v0,
                              const ScreenVertex& v1) noexcept {
-    if (is_hd_target() && !color_test_enable_) {
+    if (is_hd_target()) {
+        if (color_test_enable_ && (color_test_func_ & 3u) == 0u) {
+            return;
+        }
         if (enqueue_hd_sprite(mem, tex_ptr, tex_limit, v0, v1)) {
             return;
         }
@@ -2569,12 +2657,36 @@ void PspGe::draw_primitive(core::PspMemory& mem, uint32_t prim_type, uint32_t co
                 break;
             }
             case 3u: {  // TRIANGLES
-                for (uint32_t i = 0u; i + 2u < count; i += 3u) {
+                for (uint32_t i = 0u; i + 2u < count; ) {
+                    if (is_hd_target() && i + 5u < count) {
+                        ScreenVertex q[6]{};
+                        for (uint32_t k = 0u; k < 6u; ++k) {
+                            decode_vertex_2d(mem, fetch_vaddr(i + k), q[k]);
+                        }
+                        // Detect common 2-triangle 2D UI/font quad patterns:
+                        // (0,1,2)+(2,1,3), (0,1,2)+(0,2,3), or (0,1,2)+(3,2,1) sharing diagonal vertices.
+                        auto same_vtx = [](const ScreenVertex& a, const ScreenVertex& b) noexcept {
+                            return a.x == b.x && a.y == b.y && a.u == b.u && a.v == b.v;
+                        };
+                        bool quad_ok = false;
+                        if (same_vtx(q[0], q[3]) && same_vtx(q[2], q[4])) {
+                            quad_ok = try_enqueue_hd_2d_quad(mem, tex_ptr, tex_limit, q[0], q[1], q[2], q[5]);
+                        } else if (same_vtx(q[2], q[3]) && same_vtx(q[1], q[4])) {
+                            quad_ok = try_enqueue_hd_2d_quad(mem, tex_ptr, tex_limit, q[0], q[1], q[5], q[2]);
+                        } else if (same_vtx(q[1], q[3]) && same_vtx(q[2], q[4])) {
+                            quad_ok = try_enqueue_hd_2d_quad(mem, tex_ptr, tex_limit, q[0], q[1], q[5], q[2]);
+                        }
+                        if (quad_ok) {
+                            i += 6u;
+                            continue;
+                        }
+                    }
                     ScreenVertex v0{}, v1{}, v2{};
                     decode_vertex_2d(mem, fetch_vaddr(i), v0);
                     decode_vertex_2d(mem, fetch_vaddr(i + 1u), v1);
                     decode_vertex_2d(mem, fetch_vaddr(i + 2u), v2);
                     rasterize_triangle(mem, vram, tex_ptr, tex_limit, v0, v1, v2, false, true);
+                    i += 3u;
                 }
                 break;
             }
@@ -2855,6 +2967,10 @@ void PspGe::handle_command(core::PspMemory& mem, uint8_t cmd, uint32_t arg, uint
                 bone_mtx_[bone_idx_ / 12u][bone_idx_ % 12u] = ge_float24(arg);
                 ++bone_idx_;
             }
+            break;
+        case 0x2Cu: case 0x2Du: case 0x2Eu: case 0x2Fu:
+        case 0x30u: case 0x31u: case 0x32u: case 0x33u:
+            morph_weights_[cmd - 0x2Cu] = ge_float24(arg);
             break;
         case 0x3Au:
             world_idx_ = arg & 0xFu;
@@ -3779,6 +3895,7 @@ void hd_strip_worker(uint32_t strip_idx, void* ctx_ptr) noexcept {
             const bool clamp_v = (p.flags2 & 0x10u) != 0u;
             const bool t4 = (p.tex_fmt == 4u);
 
+            const bool uv_clamp = (p.tl_mask & 0x80u) != 0u;
             if (!use_tex && !ztest && !atest && !has_stencil_or_mask) {
                 const int32_t span_w = p.max_x - p.min_x + 1;
                 for (int32_t y = y_begin; y <= y_end; ++y) {
@@ -3809,7 +3926,7 @@ void hd_strip_worker(uint32_t strip_idx, void* ctx_ptr) noexcept {
                 continue;
             }
 
-            if (use_tex && fast_clut && !ztest && !has_stencil_or_mask) {
+            if (use_tex && fast_clut && !ztest && !has_stencil_or_mask && !uv_clamp) {
                 const uint32_t lut_count = t4 ? 16u : 256u;
                 const uint32_t txf = p.tex_func & 7u;
                 const bool can_pretint = ((p.tex_func & 0x10000u) == 0u) && (txf == 0u || txf == 3u);
@@ -3903,7 +4020,7 @@ void hd_strip_worker(uint32_t strip_idx, void* ctx_ptr) noexcept {
             }
 
             // Fast path for direct-color (RGB565 / RGBA5551 / RGBA4444 / RGBA8888) linear 2D sprites/bloom passes!
-            if (use_tex && !ztest && !swizzled && !has_stencil_or_mask && p.tex_ptr != nullptr && p.tex_fmt <= 3u) {
+            if (use_tex && !ztest && !swizzled && !has_stencil_or_mask && !uv_clamp && p.tex_ptr != nullptr && p.tex_fmt <= 3u) {
                 const uint32_t dir_bpp = (p.tex_fmt == 3u) ? 4u : 2u;
                 const uint32_t dir_bufw = (p.bufw != 0u) ? p.bufw : p.tw;
                 const uint32_t dir_row_bytes = dir_bufw * dir_bpp;
@@ -4036,7 +4153,11 @@ void hd_strip_worker(uint32_t strip_idx, void* ctx_ptr) noexcept {
 
             for (int32_t y = y_begin; y <= y_end; ++y) {
                 const float dy = static_cast<float>(y - p.min_y);
-                const float v_tex = p.vw_init + p.dvw_dy * dy;
+                float v_tex = p.vw_init + p.dvw_dy * dy;
+                if (uv_clamp) {
+                    if (v_tex < p.a1) v_tex = p.a1;
+                    else if (v_tex > p.b1) v_tex = p.b1;
+                }
                 float u_tex = p.uw_init;
                 uint32_t* const fb_row = fb_base + static_cast<uint32_t>(y) * PspGe::kHdWidth;
                 uint16_t* const zb_row = zb_base + static_cast<uint32_t>(y) * PspGe::kHdWidth;
@@ -4048,8 +4169,13 @@ void hd_strip_worker(uint32_t strip_idx, void* ctx_ptr) noexcept {
                     }
                     uint32_t frag = col;
                     if (use_tex) {
+                        float u_sample = u_tex;
+                        if (uv_clamp) {
+                            if (u_sample < p.a0) u_sample = p.a0;
+                            else if (u_sample > p.b0) u_sample = p.b0;
+                        }
                         const uint32_t tex_abgr = sample_hd_texture(
-                            mem, p, clut, u_tex, v_tex, row_bytes, tiles_per_row, c_shift, c_mask, c_start, c_wrap);
+                            mem, p, clut, u_sample, v_tex, row_bytes, tiles_per_row, c_shift, c_mask, c_start, c_wrap);
                         frag = combine_tex_func(tex_abgr, col, p.tex_func, p.tex_env_color);
                     }
                     commit_hd_fragment_full(fb_row, zb_row, x, z16, frag, p, ztest, zmask, atest, ablend, std_blend);
@@ -4738,6 +4864,23 @@ bool PspGe::enqueue_hd_sprite(core::PspMemory& mem,
     p.dvw_dy = (v_bot - v_top) / dy;
     p.uw_init = u_left + ((static_cast<float>(x0) + 0.5f) - fx0) * p.duw_dx;
     p.vw_init = v_top + ((static_cast<float>(y0) + 0.5f) - fy0) * p.dvw_dy;
+    p.tl_mask = 0u;
+    if (use_tex && bilinear) {
+        const float u_lo = std::min(u_left, u_right);
+        const float u_hi = std::max(u_left, u_right);
+        const float v_lo = std::min(v_top, v_bot);
+        const float v_hi = std::max(v_top, v_bot);
+        // Clamp bilinear 2x2 taps strictly inside the sprite's own texel sub-rect to eliminate
+        // 2D font/UI texture-atlas bleed (vertical glyph seams and dashed sprite edge lines).
+        if (u_lo >= 0.0f && u_hi <= static_cast<float>(tw) &&
+            v_lo >= 0.0f && v_hi <= static_cast<float>(th)) {
+            p.a0 = (u_hi - u_lo >= 1.0f) ? (u_lo + 0.5f) : ((u_lo + u_hi) * 0.5f);
+            p.b0 = (u_hi - u_lo >= 1.0f) ? (u_hi - 0.5f) : ((u_lo + u_hi) * 0.5f);
+            p.a1 = (v_hi - v_lo >= 1.0f) ? (v_lo + 0.5f) : ((v_lo + v_hi) * 0.5f);
+            p.b1 = (v_hi - v_lo >= 1.0f) ? (v_hi - 0.5f) : ((v_lo + v_hi) * 0.5f);
+            p.tl_mask = 0x80u;
+        }
+    }
     p.pmsk_rgba = (pmska_ << 24) | (pmskc_ & 0x00FFFFFFu);
     p.stencil_test = (stencil_test_enable_ ? 0x08u : 0u) | (stencil_func_ & 7u) |
                      ((stencil_ref_ & 0xFFu) << 8) | ((stencil_mask_ & 0xFFu) << 16);
@@ -4754,8 +4897,11 @@ bool PspGe::try_enqueue_hd_2d_quad(core::PspMemory& mem,
                                    const ScreenVertex& v1,
                                    const ScreenVertex& v2,
                                    const ScreenVertex& v3) noexcept {
-    if (!hd_ctx_ || color_test_enable_ || (clear_mode_ & 1u) != 0u) {
+    if (!hd_ctx_ || (clear_mode_ & 1u) != 0u) {
         return false;
+    }
+    if (color_test_enable_ && (color_test_func_ & 3u) == 0u) {
+        return true;
     }
     if (v0.r != v1.r || v1.r != v2.r || v2.r != v3.r ||
         v0.g != v1.g || v1.g != v2.g || v2.g != v3.g ||

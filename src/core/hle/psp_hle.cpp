@@ -2727,7 +2727,11 @@ bool PspHleKernel::dispatch_nid(core::AllegrexState& st,
             case 0x740FCCD1u:  // sceMpegAvcDecodeStop
             case 0x800C44DFu:  // sceMpegAtracDecode
             case 0xB240A59Eu:  // sceMpegRingbufferPut
+            case 0xCEB870B1u:  // sceMpegFreeAvcEsBuf
                 st.set_reg(2u, 0u);
+                return true;
+            case 0xA780CF7Eu:  // sceMpegMallocAvcEsBuf (must return non-null handle)
+                st.set_reg(2u, static_cast<uint32_t>(next_uid_++));
                 return true;
             case 0xC132E22Fu:  // sceMpegQueryMemSize(mode)
                 st.set_reg(2u, 0x10000u);
@@ -2741,9 +2745,34 @@ bool PspHleKernel::dispatch_nid(core::AllegrexState& st,
             case 0x42560F23u:  // sceMpegRegistStream
                 st.set_reg(2u, 1u);
                 return true;
-            case 0x21FF80E4u:  // sceMpegQueryStreamOffset
-            case 0x611E9E11u:  // sceMpegQueryStreamSize
-                if (a2 != 0u && mem.is_valid_range(a2, 4u)) mem.write32(a2, 0u);
+            case 0x21FF80E4u:  // sceMpegQueryStreamOffset(mpeg, buf, offset_out)
+                if (a2 != 0u && mem.is_valid_range(a2, 4u)) {
+                    uint32_t off = 0x800u;
+                    if (a1 != 0u && mem.is_valid_range(a1, 16u)) {
+                        const uint32_t be_off =
+                            (static_cast<uint32_t>(mem.read8(a1 + 8u)) << 24) |
+                            (static_cast<uint32_t>(mem.read8(a1 + 9u)) << 16) |
+                            (static_cast<uint32_t>(mem.read8(a1 + 10u)) << 8) |
+                            static_cast<uint32_t>(mem.read8(a1 + 11u));
+                        if (be_off >= 0x800u && be_off <= 0x100000u) off = be_off;
+                    }
+                    mem.write32(a2, off);
+                }
+                st.set_reg(2u, 0u);
+                return true;
+            case 0x611E9E11u:  // sceMpegQueryStreamSize(buf, size_out)
+                if (a1 != 0u && mem.is_valid_range(a1, 4u)) {
+                    uint32_t sz = 0x10000u;
+                    if (a0 != 0u && mem.is_valid_range(a0, 16u)) {
+                        const uint32_t be_sz =
+                            (static_cast<uint32_t>(mem.read8(a0 + 12u)) << 24) |
+                            (static_cast<uint32_t>(mem.read8(a0 + 13u)) << 16) |
+                            (static_cast<uint32_t>(mem.read8(a0 + 14u)) << 8) |
+                            static_cast<uint32_t>(mem.read8(a0 + 15u));
+                        if (be_sz > 0u) sz = be_sz;
+                    }
+                    mem.write32(a1, sz);
+                }
                 st.set_reg(2u, 0u);
                 return true;
             case 0xFE246728u:  // sceMpegGetAvcAu
@@ -3228,7 +3257,7 @@ bool PspHleKernel::dispatch_nid(core::AllegrexState& st,
             case 0x4B85C861u:  // sceUtilityOskUpdate
                 if (util_osk_status_ == 2) {
                     if (util_osk_param_ != 0u && mem.is_valid_range(util_osk_param_ + 0x38u, 4u)) {
-                        mem.write32(util_osk_param_ + 0x2Cu, 0u);  // base.result = 0
+                        mem.write32(util_osk_param_ + 0x1Cu, 0u);  // pspUtilityDialogCommon::result = 0
                         const uint32_t datacount = std::min(mem.read32(util_osk_param_ + 0x30u), 8u);
                         const uint32_t data_ptr = mem.read32(util_osk_param_ + 0x34u);
                         const char* fallback_nick = system_nickname_[0] ? system_nickname_ : "PLAYER_PS5";
@@ -3314,8 +3343,8 @@ bool PspHleKernel::dispatch_nid(core::AllegrexState& st,
                 return true;
             case 0x4AECD179u:
                 if (util_gdinstall_status_ == 2) {
-                    if (util_gdinstall_param_ != 0u && mem.is_valid_range(util_gdinstall_param_ + 0x30u, 4u)) {
-                        mem.write32(util_gdinstall_param_ + 0x2Cu, 0u);
+                    if (util_gdinstall_param_ != 0u && mem.is_valid_range(util_gdinstall_param_ + 0x20u, 4u)) {
+                        mem.write32(util_gdinstall_param_ + 0x1Cu, 0u);
                     }
                     util_gdinstall_status_ = 3;
                 }
@@ -3860,9 +3889,15 @@ void PspHleKernel::handle_savedata_update(core::PspMemory& mem) noexcept {
     const bool is_load_mode = (mode == 0u || mode == 2u || mode == 4u || mode == 15u || mode == 16u);
     const bool is_save_mode = (mode == 1u || mode == 3u || mode == 5u || mode == 13u || mode == 14u || mode == 17u || mode == 18u);
     const bool is_delete_mode = (mode == 6u || mode == 7u || mode == 9u || mode == 10u || mode == 19u || mode == 20u || mode == 21u);
-    // Interactive UI modes on PSP (excludes AUTOLOAD=4, AUTOSAVE=5, AUTODELETE=9, and silent query modes)
-    const bool is_interactive_ui = (mode == 0u || mode == 1u || mode == 2u || mode == 3u ||
-                                    mode == 6u || mode == 7u || mode == 15u);
+    // Interactive UI picker modes on PSP:
+    // Multi-slot LISTLOAD(2), LISTSAVE(3), LISTDELETE(7), or LOAD(0)/SAVE(1)/DELETE(6)/SINGLELOAD(15)
+    // only when the game did not specify a concrete slot (empty/"<>" saveName) or passed saveNameList.
+    // Single-slot boot checks (mode 0/1/15 with explicit saveName and no saveNameList) run silently so
+    // games like Naruto can probe saves at boot and use their own in-game Load Game menus cleanly.
+    const bool is_interactive_ui =
+        (mode == 2u || mode == 3u || mode == 7u) ||
+        ((mode == 0u || mode == 1u || mode == 6u || mode == 15u) &&
+         (save_name[0] == '\0' || save_list_va != 0u));
 
     auto populate_slot_meta = [&](HleSaveSlotOption& opt, const char* slot_token) noexcept {
         std::snprintf(opt.save_name, sizeof(opt.save_name), "%s", slot_token);
@@ -3960,8 +3995,8 @@ void PspHleKernel::handle_savedata_update(core::PspMemory& mem) noexcept {
             const bool picked = save_picker_fn_(pkind, game_name, options, opt_count, selected, save_picker_user_);
             if (!picked) {
                 // User cancelled dialog -> return PSP_UTILITY_DIALOG_RESULT_CANCEL (1) cleanly!
-                if (mem.is_valid_range(p + 0x2Cu, 4u)) {
-                    mem.write32(p + 0x2Cu, 1u);
+                if (mem.is_valid_range(p + 0x1Cu, 4u)) {
+                    mem.write32(p + 0x1Cu, 1u);
                 }
                 return;
             }
@@ -4184,6 +4219,14 @@ void PspHleKernel::handle_savedata_update(core::PspMemory& mem) noexcept {
                         if (mem.is_valid_range(ev, 0x4Cu)) {
                             for (uint32_t o = 0u; o < 0x4Cu; o += 4u) mem.write32(ev + o, 0u);
                             mem.write32(ev + 0x00u, 0x11FFu);
+                            for (uint32_t dt_off : {0x04u, 0x14u, 0x24u}) {
+                                mem.write16(ev + dt_off + 0u, 2026u);
+                                mem.write16(ev + dt_off + 2u, 12u);
+                                mem.write16(ev + dt_off + 4u, 6u);
+                                mem.write16(ev + dt_off + 6u, 12u);
+                                mem.write16(ev + dt_off + 8u, 0u);
+                                mem.write16(ev + dt_off + 10u, 0u);
+                            }
                             write_guest_cstr(mem, ev + 0x34u, dirs[i].name + glen, 20u);
                         }
                     }
@@ -4220,6 +4263,12 @@ void PspHleKernel::handle_savedata_update(core::PspMemory& mem) noexcept {
                                 mem.write32(ev + 0x00u, 0x21FFu);
                                 mem.write32(ev + 0x08u, static_cast<uint32_t>(fsz & 0xFFFFFFFFULL));
                                 mem.write32(ev + 0x0Cu, static_cast<uint32_t>(fsz >> 32));
+                                for (uint32_t dt_off : {0x10u, 0x20u, 0x30u}) {
+                                    mem.write16(ev + dt_off + 0u, 2026u);
+                                    mem.write16(ev + dt_off + 2u, 12u);
+                                    mem.write16(ev + dt_off + 4u, 6u);
+                                    mem.write16(ev + dt_off + 6u, 12u);
+                                }
                                 write_guest_cstr(mem, ev + 0x40u, files[i].name, 16u);
                             }
                         }

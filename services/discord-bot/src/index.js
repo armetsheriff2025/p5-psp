@@ -1,3 +1,6 @@
+import fs from 'node:fs';
+import https from 'node:https';
+import tls from 'node:tls';
 import {
   ChannelType,
   Client,
@@ -7,14 +10,41 @@ import {
   REST,
   Routes,
 } from 'discord.js';
+import { ProxyAgent, setGlobalDispatcher } from 'undici';
+import { HttpsProxyAgent } from 'https-proxy-agent';
 import { AutoModEngine } from './automod.js';
 import { SLASH_COMMANDS, handleSlashCommand, logModAction } from './commands.js';
+import { provisionP5PspServer } from './server_blueprint.js';
 
 const DISCORD_TOKEN = process.env.DISCORD_TOKEN || '';
 const DISCORD_CLIENT_ID = process.env.DISCORD_CLIENT_ID || '';
 const DISCORD_GUILD_ID = process.env.DISCORD_GUILD_ID || '';
+const AUTO_SETUP_ON_START = (process.env.AUTO_SETUP_ON_START || 'true').toLowerCase() !== 'false';
 const HUB_URL = (process.env.HUB_URL || 'http://127.0.0.1:8080').replace(/\/$/, '');
 const HUB_API_SECRET = process.env.HUB_API_SECRET || 'p5psp-dev-secret';
+const PROXY_URL = process.env.HTTPS_PROXY || process.env.https_proxy || '';
+const extraCaPath = process.env.NODE_EXTRA_CA_CERTS || '';
+const caBundle = extraCaPath && fs.existsSync(extraCaPath)
+  ? [...tls.rootCertificates, fs.readFileSync(extraCaPath, 'utf8')]
+  : undefined;
+const restProxyAgent = PROXY_URL
+  ? new ProxyAgent({ uri: PROXY_URL, ...(caBundle ? { requestTls: { ca: caBundle } } : {}) })
+  : undefined;
+if (restProxyAgent) {
+  setGlobalDispatcher(restProxyAgent);
+}
+class CaHttpsProxyAgent extends HttpsProxyAgent {
+  connect(req, opts) {
+    return super.connect(req, caBundle ? { ...opts, ca: caBundle } : opts);
+  }
+}
+
+const wsProxyAgent = PROXY_URL
+  ? new CaHttpsProxyAgent(PROXY_URL)
+  : undefined;
+if (wsProxyAgent) {
+  https.globalAgent = wsProxyAgent;
+}
 const EXTRA_WORDS = (process.env.AUTOMOD_BLOCKED_WORDS || '')
   .split(',')
   .map((w) => w.trim())
@@ -46,14 +76,36 @@ async function hubApi(endpoint, { method = 'GET', body } = {}) {
   return data;
 }
 
+async function registerCommandsForGuild(guildId) {
+  const rest = new REST({ version: '10', ...(restProxyAgent ? { agent: restProxyAgent } : {}) }).setToken(DISCORD_TOKEN);
+  await rest.put(Routes.applicationGuildCommands(DISCORD_CLIENT_ID, guildId), { body: SLASH_COMMANDS });
+  console.log(`[P5PSP Bot] Registered ${SLASH_COMMANDS.length} guild slash commands for ${guildId}`);
+}
+
 async function registerCommands() {
-  const rest = new REST({ version: '10' }).setToken(DISCORD_TOKEN);
+  const rest = new REST({ version: '10', ...(restProxyAgent ? { agent: restProxyAgent } : {}) }).setToken(DISCORD_TOKEN);
   if (DISCORD_GUILD_ID) {
-    await rest.put(Routes.applicationGuildCommands(DISCORD_CLIENT_ID, DISCORD_GUILD_ID), { body: SLASH_COMMANDS });
-    console.log(`[P5PSP Bot] Registered ${SLASH_COMMANDS.length} guild slash commands for ${DISCORD_GUILD_ID}`);
+    await registerCommandsForGuild(DISCORD_GUILD_ID);
   } else {
+    for (const guild of client.guilds.cache.values()) {
+      await registerCommandsForGuild(guild.id).catch((err) =>
+        console.error(`[P5PSP Bot] Guild command registration failed (${guild.id}):`, err.message)
+      );
+    }
     await rest.put(Routes.applicationCommands(DISCORD_CLIENT_ID), { body: SLASH_COMMANDS });
     console.log(`[P5PSP Bot] Registered ${SLASH_COMMANDS.length} global slash commands`);
+  }
+}
+
+async function autoProvisionGuild(guild) {
+  if (!AUTO_SETUP_ON_START) return;
+  try {
+    const res = await provisionP5PspServer(guild);
+    console.log(
+      `[P5PSP Bot] Provisioned "${guild.name}" (${guild.id}): +${res.createdRoles.length} roles, +${res.createdChannels.length} channels`
+    );
+  } catch (err) {
+    console.error(`[P5PSP Bot] Auto-provision failed for "${guild.name}":`, err.message);
   }
 }
 
@@ -64,6 +116,8 @@ const client = new Client({
     GatewayIntentBits.GuildMessages,
     GatewayIntentBits.MessageContent,
   ],
+  ...(restProxyAgent ? { rest: { agent: restProxyAgent } } : {}),
+  ...(wsProxyAgent ? { ws: { agent: wsProxyAgent } } : {}),
 });
 
 // Live Hub SSE Listener -> Broadcasts newly opened PS5 Ad-Hoc rooms into #live-lobbies
@@ -130,9 +184,18 @@ async function broadcastNewLobbyToDiscord(room) {
 }
 
 client.once('ready', async () => {
-  console.log(`[P5PSP Bot] Logged in as ${client.user.tag}`);
+  console.log(`[P5PSP Bot] Logged in as ${client.user.tag} (in ${client.guilds.cache.size} server(s))`);
   await registerCommands().catch((err) => console.error('[P5PSP Bot] Slash command registration failed:', err.message));
+  for (const guild of client.guilds.cache.values()) {
+    await autoProvisionGuild(guild);
+  }
   void startHubSseListener();
+});
+
+client.on('guildCreate', async (guild) => {
+  console.log(`[P5PSP Bot] Joined new server "${guild.name}" (${guild.id}) — running blueprint setup...`);
+  await registerCommandsForGuild(guild.id).catch(() => {});
+  await autoProvisionGuild(guild);
 });
 
 // Auto-Mod message watcher

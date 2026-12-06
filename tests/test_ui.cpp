@@ -792,3 +792,96 @@ P5_TEST(ge_hd_stencil_and_pixel_mask_hud_bars) {
     const uint32_t outside = fb[40u * p5psp::gpu::PspGe::kHdWidth + 240u];
     P5_EXPECT_EQ(outside, 0x00402010u);
 }
+
+P5_TEST(ge_hd_2d_sprite_uv_clamp_and_subregion_portrait) {
+    p5psp::core::PspMemory mem(p5psp::core::RamModel::Psp2000_64MB);
+    p5psp::gpu::PspGe ge;
+    auto hd_ctx = std::make_unique<p5psp::gpu::PspGe::HdRenderContext>();
+    ge.reset();
+    ge.attach_hd_context(hd_ctx.get());
+    ge.set_hd_enabled(true);
+    P5_EXPECT_TRUE(ge.set_hd_scale(4u, 1u));
+
+    // Build an 8x8 RGBA8888 texture atlas: left half (u=0..3) solid red, right half (u=4..7) solid blue.
+    const uint32_t tex_addr = 0x08910000u;
+    for (uint32_t y = 0u; y < 8u; ++y) {
+        for (uint32_t x = 0u; x < 8u; ++x) {
+            const uint32_t px = (x < 4u) ? 0xFF0000FFu : 0xFFFF0000u;  // ABGR: red vs blue
+            mem.write32(tex_addr + (y * 8u + x) * 4u, px);
+        }
+    }
+
+    // Vertex buffer: VTYPE = through(1<<23) | tex=int16(2) | col=8888(7<<2) | pos=int16(2<<7)
+    // Layout: u16 u, u16 v, u32 col, i16 x, i16 y, i16 z, pad(2) => stride = 16 bytes
+    const uint32_t vb_addr = 0x08912000u;
+    auto write_tvtx = [&](uint32_t idx, uint16_t u, uint16_t v, uint32_t col, int16_t x, int16_t y) {
+        const uint32_t a = vb_addr + idx * 16u;
+        mem.write16(a + 0u, u);
+        mem.write16(a + 2u, v);
+        mem.write32(a + 4u, col);
+        mem.write16(a + 8u, static_cast<uint16_t>(x));
+        mem.write16(a + 10u, static_cast<uint16_t>(y));
+        mem.write16(a + 12u, 0u);
+        mem.write16(a + 14u, 0u);
+    };
+    // Sprite 0: Clear full screen to black
+    write_tvtx(0, 0, 0, 0xFF000000u, 0, 0);
+    write_tvtx(1, 0, 0, 0xFF000000u, 480, 272);
+    // Sprite 1: Draw left-half atlas tile [u=0..4, v=0..8] onto PSP [10..30, 10..30] with bilinear enabled
+    write_tvtx(2, 0, 0, 0xFFFFFFFFu, 10, 10);
+    write_tvtx(3, 4, 8, 0xFFFFFFFFu, 30, 30);
+    // Sprite 2: Draw solid green portrait inside small sub-region [50..130, 40..140] (80x100 < 240x136!)
+    write_tvtx(4, 0, 0, 0xFF00FF00u, 50, 40);
+    write_tvtx(5, 0, 0, 0xFF00FF00u, 130, 140);
+
+    const uint32_t dl_addr = 0x08914000u;
+    uint32_t pc = dl_addr;
+    auto emit = [&](uint8_t cmd, uint32_t arg) {
+        mem.write32(pc, (static_cast<uint32_t>(cmd) << 24) | (arg & 0x00FFFFFFu));
+        pc += 4u;
+    };
+    emit(0x9Cu, 0x000000u);
+    emit(0x9Du, 0x040200u);  // FB = 0x04000000, stride 512
+    emit(0xD2u, 3u);         // RGBA8888
+    emit(0x15u, 0u);
+    emit(0x16u, (271u << 10) | 479u);
+    emit(0xD4u, 0u);
+    emit(0xD5u, (271u << 10) | 479u);
+    emit(0x12u, (1u << 23) | 2u | (7u << 2) | (2u << 7));
+    emit(0x10u, 0x080000u);
+    emit(0x01u, vb_addr & 0x00FFFFFFu);
+    // Clear screen
+    emit(0xD3u, 0x0301u);
+    emit(0x04u, (6u << 16) | 2u);
+    emit(0xD3u, 0u);
+    // Bind 8x8 RGBA8888 texture with bilinear filter + REPLACE
+    emit(0x1Eu, 1u);                         // TEXTURE_ENABLE
+    emit(0xA0u, tex_addr & 0x00FFFFFFu);     // TBP0
+    emit(0xA8u, ((tex_addr >> 8) & 0xFF0000u) | 8u);  // TBW0=8
+    emit(0xB8u, (3u << 8) | 3u);             // TSIZE0 = 8x8
+    emit(0xC2u, 0u);                         // linear
+    emit(0xC3u, 3u);                         // RGBA8888
+    emit(0xC6u, 0x101u);                     // bilinear mag+min
+    emit(0xC9u, 3u);                         // REPLACE
+    emit(0x04u, (6u << 16) | 2u);            // Sprite 1 (atlas tile [0..4))
+    // Now narrow REGION1/REGION2 to small portrait sub-viewport (80x100 < 240x136) on the active FB!
+    emit(0x1Eu, 0u);                         // untextured green portrait
+    emit(0x15u, (40u << 10) | 50u);          // REGION1 = (50, 40)
+    emit(0x16u, (140u << 10) | 130u);        // REGION2 = (130, 140)
+    emit(0x04u, (6u << 16) | 2u);            // Sprite 2 (portrait)
+    emit(0x0Fu, 0u);
+    emit(0x0Cu, 0u);
+
+    (void)ge.execute_list(mem, dl_addr, 0u, nullptr, nullptr);
+    ge.flush_hd_for_present(mem);
+
+    const uint32_t* fb = ge.hd_frame_for(0x04000000u);
+    P5_EXPECT_TRUE(fb != nullptr);
+    // Check rightmost HD pixel of Sprite 1 (PSP x=30 -> HD x=119, y=80): must be pure red (0 blue bleed)!
+    const uint32_t right_edge = fb[80u * p5psp::gpu::PspGe::kHdWidth + 119u];
+    P5_EXPECT_EQ(right_edge & 0x00FF0000u, 0u);  // ZERO blue bleed from adjacent atlas sprite!
+    P5_EXPECT_EQ(right_edge & 0x000000FFu, 0xFFu);
+    // Check center of sub-region portrait (PSP x=90, y=90 -> HD x=360, y=360): must be solid green!
+    const uint32_t portrait_px = fb[360u * p5psp::gpu::PspGe::kHdWidth + 360u];
+    P5_EXPECT_EQ(portrait_px & 0x00FFFFFFu, 0x0000FF00u);
+}

@@ -230,11 +230,13 @@ private:
         uint32_t wgt_fmt = 0u;
         uint32_t idx_fmt = 0u;
         uint32_t wgt_cnt = 1u;
+        uint32_t morph_cnt = 1u;
         uint32_t wgt_off = 0u;
         uint32_t tex_off = 0u;
         uint32_t col_off = 0u;
         uint32_t nrm_off = 0u;
         uint32_t pos_off = 0u;
+        uint32_t single_stride = 0u;
         uint32_t stride = 0u;
         bool through_2d = false;
     };
@@ -456,6 +458,7 @@ private:
     uint32_t alpha_blend_ = 0u;
     uint32_t blend_fix_a_ = 0u;
     uint32_t blend_fix_b_ = 0u;
+    float morph_weights_[8]{1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
 
     // Block transfer (TRXKICK)
     uint32_t trx_src_ = 0u;

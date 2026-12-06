@@ -166,5 +166,27 @@ export async function provisionP5PspServer(guild) {
     }
   }
 
+  // Post official Welcome & Quick Start embed if #welcome is empty
+  const welcomeCh = guild.channels.cache.find((c) => c.type === ChannelType.GuildText && c.name === 'welcome');
+  if (welcomeCh) {
+    const msgs = await welcomeCh.messages.fetch({ limit: 3 }).catch(() => null);
+    if (msgs && msgs.size === 0) {
+      const embed = new EmbedBuilder()
+        .setTitle('Welcome to P5PSP — PlayStation Portable on PS5')
+        .setColor(0x3a72ff)
+        .setDescription(
+          'Native clean-room PSP emulation for PlayStation 5 (FW 13.60) with bare-metal Oberon RDNA2 HD 4X compute shaders, Console OS UI, Instant Save States, and live Online Ad-Hoc Multiplayer.'
+        )
+        .addFields(
+          { name: 'Link Your PS5 Console', value: 'Open **P5PSP -> Network -> Player Profile** on your PS5 to read your 6-char code, then run `/link-ps5 <CODE>` in `#link-your-ps5` to unlock the **PS5 Player** role.' },
+          { name: 'Live Multiplayer Lobbies', value: 'Check `#live-lobbies` or run `/lobbies` anytime to see open PS5 Ad-Hoc rooms in real time.' },
+          { name: 'Check Game Compatibility', value: 'Run `/compat <game>` or browse `#game-compatibility` for tested FPS & multiplayer notes.' },
+          { name: 'Hub Status', value: 'Run `/status` to see live online PS5 consoles, active rooms, and relayed packets.' }
+        )
+        .setFooter({ text: 'P5PSP Official Community & Multiplayer Hub' });
+      await welcomeCh.send({ embeds: [embed] });
+    }
+  }
+
   return { createdRoles, createdChannels };
 }

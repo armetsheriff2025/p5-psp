@@ -216,7 +216,7 @@ struct ShellStepResult {
 /// Per-Game Hub, 4-column Glass Grid View, filter/sort tabs, Saves & Media Gallery, OSK, and live DualSense tester.
 class UiShell {
 public:
-    static constexpr size_t kMaxGames = 16u;
+    static constexpr size_t kMaxGames = 64u;
     static constexpr size_t kMaxSaves = 32u;
     static constexpr size_t kMaxScreenshots = 24u;
     static constexpr size_t kMaxSaveStates = 5u;

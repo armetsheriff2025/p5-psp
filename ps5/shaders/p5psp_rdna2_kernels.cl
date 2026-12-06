@@ -912,6 +912,12 @@ kernel void ge_rasterize_hd_tiles(global u32* fb,
                     if (use_tex) {
                         u_tex = p->uw_init + dx * p->duw_dx;
                         v_tex = p->vw_init + dy * p->dvw_dy;
+                        if ((cz_tl & 0x00800000u) != 0u) {
+                            if (u_tex < p->a0) u_tex = p->a0;
+                            else if (u_tex > p->b0) u_tex = p->b0;
+                            if (v_tex < p->a1) v_tex = p->a1;
+                            else if (v_tex > p->b1) v_tex = p->b1;
+                        }
                     }
                 } else {
                     const float e0 = p->e0_init + dx * p->a0 + dy * p->b0;
