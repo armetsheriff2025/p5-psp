@@ -1165,18 +1165,18 @@ void PspHleKernel::tick_adhoc_matching(core::PspMemory& mem, core::AllegrexCpu& 
                 invoke_matching_cb(1u, pkt.src_mac, opt_ptr, safe_len);
             } else if (mtype == 2u) {   // JOIN -> PSP_ADHOC_MATCHING_EVENT_JOIN (2)
                 invoke_matching_cb(2u, pkt.src_mac, opt_ptr, safe_len);
-            } else if (mtype == 3u) {   // ACCEPT -> ACCEPT (4) + ESTABLISHED (10)
+            } else if (mtype == 3u) {   // ACCEPT -> ACCEPT (6) + COMPLETE (7)
                 add_member(pkt.src_mac);
-                invoke_matching_cb(4u, pkt.src_mac, opt_ptr, safe_len);
-                invoke_matching_cb(10u, pkt.src_mac, nullptr, 0u);
-            } else if (mtype == 4u) {   // CANCEL/REJECT -> REJECT (5)
+                invoke_matching_cb(6u, pkt.src_mac, opt_ptr, safe_len);
+                invoke_matching_cb(7u, pkt.src_mac, nullptr, 0u);
+            } else if (mtype == 4u) {   // CANCEL/REJECT -> REJECT (4)
                 remove_member(pkt.src_mac);
-                invoke_matching_cb(5u, pkt.src_mac, opt_ptr, safe_len);
-            } else if (mtype == 5u) {   // DATA -> DATA (7) + send DATA_ACK (6)
-                invoke_matching_cb(7u, pkt.src_mac, opt_ptr, safe_len);
+                invoke_matching_cb(4u, pkt.src_mac, opt_ptr, safe_len);
+            } else if (mtype == 5u) {   // DATA -> DATA (11) + send DATA_ACK (6)
+                invoke_matching_cb(11u, pkt.src_mac, opt_ptr, safe_len);
                 send_matching_pkt(pkt.src_mac, 6u, nullptr, 0u);
-            } else if (mtype == 6u) {   // DATA_ACK -> DATA_CONFIRM (9)
-                invoke_matching_cb(9u, pkt.src_mac, nullptr, 0u);
+            } else if (mtype == 6u) {   // DATA_ACK -> DATA_CONFIRM (12)
+                invoke_matching_cb(12u, pkt.src_mac, nullptr, 0u);
             } else if (mtype == 7u) {   // LEFT -> LEFT (3)
                 remove_member(pkt.src_mac);
                 invoke_matching_cb(3u, pkt.src_mac, nullptr, 0u);
@@ -4612,11 +4612,11 @@ bool PspHleKernel::dispatch_nid(core::AllegrexState& st,
                         if (!exists && adhoc_matching_.member_count < 8u) {
                             std::memcpy(adhoc_matching_.members[adhoc_matching_.member_count++], tmac, 6u);
                         }
-                        // Defer ESTABLISHED (10) delivery to next tick so it fires cleanly even when
-                        // SelectTarget was invoked from inside the JOIN callback (where in_callback_ == true)!
+                        // Defer PSP_ADHOC_MATCHING_EVENT_COMPLETE (7) delivery to next tick so it fires
+                        // cleanly even when SelectTarget was called from inside the JOIN callback!
                         if (adhoc_matching_.pending_event_count < 8u) {
                             auto& ev = adhoc_matching_.pending_events[adhoc_matching_.pending_event_count++];
-                            ev.event_id = 10u;  // PSP_ADHOC_MATCHING_EVENT_ESTABLISHED
+                            ev.event_id = 7u;  // PSP_ADHOC_MATCHING_EVENT_COMPLETE
                             std::memcpy(ev.mac, tmac, 6u);
                         }
                     }
