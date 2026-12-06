@@ -18,6 +18,8 @@ enum class ControlCenterAction : uint8_t {
     ReturnToHome,
     CaptureScreenshot,
     ExportBackup,
+    SaveState,
+    LoadState,
 };
 
 struct ControlCenterStep {
@@ -26,6 +28,7 @@ struct ControlCenterStep {
     bool render_mode_changed = false;
     bool audio_filter_changed = false;
     uint8_t rumble_test_pulse = 0u;
+    uint8_t state_slot = 0u;  // 0..4 (Slot 1..5)
 };
 
 struct PerfHudTelemetry {
@@ -55,6 +58,9 @@ public:
               const PerfHudTelemetry& perf) noexcept;
 
     void set_status_message(const char* msg, uint32_t accent_color = theme::kAccentCyan) noexcept;
+    void set_slot_occupied(uint8_t slot, bool occupied) noexcept {
+        if (slot < 5u) slot_occupied_[slot] = occupied;
+    }
 
     [[nodiscard]] ControlCenterStep update_60hz(const platform::PadState& pad,
                                                 core::GameConfig& cfg,
@@ -84,9 +90,11 @@ private:
     uint32_t status_accent_ = theme::kAccentCyan;
     PerfHudTelemetry perf_{};
 
-    uint8_t dock_idx_ = 0u;  // 0=Resume, 1=Display, 2=Controls, 3=Audio, 4=Capture, 5=Backup, 6=Home
+    uint8_t dock_idx_ = 0u;  // 0=Resume, 1=Display, 2=Controls, 3=Audio, 4=Capture, 5=States, 6=Home
     uint8_t card_row_ = 0u;
     bool focus_card_ = false;  // false=Dock Bar, true=Inside Quick Card
+    uint8_t state_slot_ = 0u;  // 0..4
+    bool slot_occupied_[5]{};
 
     float time_sec_ = 0.0f;
     SpringValue open_slide_{};

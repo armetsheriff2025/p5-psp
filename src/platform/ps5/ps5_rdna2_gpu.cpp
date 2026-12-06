@@ -166,7 +166,7 @@ struct GePrimHeaderView {
     uint32_t tex_limit;
 };
 static_assert(sizeof(GePrimHeaderView) == 40u, "GePrimHeaderView layout mismatch");
-constexpr size_t kGpuHdPrimStrideBytes = 208u;
+constexpr size_t kGpuHdPrimStrideBytes = 216u;
 
 struct Rdna2Arena {
     alignas(256) uint32_t dcb[2][512];

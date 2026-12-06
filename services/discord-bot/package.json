@@ -1,0 +1,17 @@
+{
+  "name": "p5psp-discord-bot",
+  "version": "1.0.0",
+  "description": "Official P5PSP Discord Moderation, Server Provisioning & Live Multiplayer Hub Bot",
+  "type": "module",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node src/index.js",
+    "test": "node --test test/automod.test.js"
+  },
+  "dependencies": {
+    "discord.js": "^14.16.3"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

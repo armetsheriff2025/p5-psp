@@ -132,6 +132,20 @@ public:
                             int32_t radius,
                             uint8_t opacity = 255u) noexcept;
 
+    /// Aspect-preserving cover-art rounded square blit:
+    /// - Square/portrait artwork fills edge-to-edge via center-crop ("object-fit: cover").
+    /// - Wide PSP ICON0.PNG (e.g. 144x80) composites a rich darkened full-bleed cover fill
+    ///   with the crisp un-squished icon seamlessly feathered in the center.
+    void blit_image_cover_rounded(int32_t dst_x,
+                                  int32_t dst_y,
+                                  int32_t dst_w,
+                                  int32_t dst_h,
+                                  const uint32_t* src,
+                                  uint32_t src_w,
+                                  uint32_t src_h,
+                                  int32_t radius,
+                                  uint8_t opacity = 255u) noexcept;
+
     /// 16-strip parallel PS5 + PSP XMB Fusion full-screen backdrop:
     /// cross-fading full-bleed PIC1.PNG (with Ken Burns zoom/parallax & unsharp boost), bottom-dock vignette,
     /// and 60 fps adaptive dual-tone aurora silk wave ribbons.

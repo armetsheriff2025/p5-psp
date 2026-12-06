@@ -1,5 +1,6 @@
 #include "test_harness.hpp"
 #include "core/config/game_config.hpp"
+#include "core/state/save_state.hpp"
 #include "core/loader/png_decoder.hpp"
 #include "core/loader/png_encoder.hpp"
 #include "platform/ps5/ps5_rdna2_gpu.hpp"
@@ -205,14 +206,14 @@ P5_TEST(ui_shell_hub_navigation_hover_and_all_hub_renders) {
     }
     P5_EXPECT_TRUE(got_snd0);
 
-    // 3. Cycle all 4 Console Hubs via R1 and render each at 1920x1080 cleanly.
+    // 3. Cycle all 5 Console Hubs via R1 (My games, Media, Library, Network, Settings) and render each cleanly.
     std::vector<uint32_t> fb(1920u * 1080u, 0u);
     UiCanvas canvas;
     canvas.attach(fb.data(), 1920u, 1080u, SurfaceLayout::LinearRgba8);
 
     p5psp::platform::PadState r1 = idle;
     r1.buttons = p5psp::platform::kPadR1;
-    for (int h = 0; h < 4; ++h) {
+    for (int h = 0; h < static_cast<int>(ConsoleHub::Count); ++h) {
         P5_EXPECT_EQ(static_cast<int>(shell->active_hub()), h);
         shell->render(canvas, *font, sfx.get());
         P5_EXPECT_TRUE(canvas.get_pixel(960, 540) != 0u);
@@ -321,7 +322,7 @@ P5_TEST(ui_frosted_glass_adaptive_accent_game_hub_and_grid_view) {
     c.draw_specular_sweep(220, 220, 240, 120, 18, 0.45f, 80u);
     P5_EXPECT_TRUE(c.get_pixel(300, 270) != rgba(255, 180, 40));
 
-    // 3. Two-depth Home (Down -> Per-Game Hub, Circle -> Home, R3 -> Grid View).
+    // 3. Home: D-Pad Down must NOT pop open Game Hub; Options -> Game Details opens Hub; R3 toggles Grid View.
     auto font = std::make_unique<UiFontAtlas>();
     font->bake();
     auto sfx = std::make_unique<UiSoundscape>();
@@ -343,6 +344,19 @@ P5_TEST(ui_frosted_glass_adaptive_accent_game_hub_and_grid_view) {
     p5psp::platform::PadState down = idle;
     down.buttons = p5psp::platform::kPadDown;
     (void)shell->update_60hz(down, sfx.get());
+    (void)shell->update_60hz(idle, sfx.get());
+    P5_EXPECT_TRUE(!shell->in_game_hub());
+
+    // Open Per-Game Hub via Options -> row 4 ("Game Details & Saves") -> Cross
+    p5psp::platform::PadState opt = idle; opt.buttons = p5psp::platform::kPadOptions;
+    p5psp::platform::PadState cross = idle; cross.buttons = p5psp::platform::kPadCross;
+    (void)shell->update_60hz(opt, sfx.get());
+    (void)shell->update_60hz(idle, sfx.get());
+    for (int i = 0; i < 4; ++i) {
+        (void)shell->update_60hz(down, sfx.get());
+        (void)shell->update_60hz(idle, sfx.get());
+    }
+    (void)shell->update_60hz(cross, sfx.get());
     P5_EXPECT_TRUE(shell->in_game_hub());
     for (int f = 0; f < 30; ++f) (void)shell->update_60hz(idle, sfx.get());
     shell->render(c, *font, sfx.get(), false);
@@ -416,7 +430,7 @@ P5_TEST(ui_control_center_perf_hud_and_png_encoder_roundtrip) {
 
     p5psp::platform::PadState idle{};
     idle.connected = true;
-    // Release touchpad, move right to Display tab (1), enter card (Cross), move down to Display Shader (1), press Right -> Crisp(1)!
+    // Release touchpad, move right to Display tab (1), enter card (Cross) -> row 0 is Display Shader, press Right -> Crisp(1)!
     (void)cc.update_60hz(idle, cfg, sfx.get());
     p5psp::platform::PadState right = idle; right.buttons = p5psp::platform::kPadRight;
     (void)cc.update_60hz(right, cfg, sfx.get());
@@ -425,12 +439,11 @@ P5_TEST(ui_control_center_perf_hud_and_png_encoder_roundtrip) {
     p5psp::platform::PadState cross = idle; cross.buttons = p5psp::platform::kPadCross;
     (void)cc.update_60hz(cross, cfg, sfx.get());
     (void)cc.update_60hz(idle, cfg, sfx.get());
-    p5psp::platform::PadState down = idle; down.buttons = p5psp::platform::kPadDown;
-    (void)cc.update_60hz(down, cfg, sfx.get());
-    (void)cc.update_60hz(idle, cfg, sfx.get());
     auto st = cc.update_60hz(right, cfg, sfx.get());
     P5_EXPECT_TRUE(st.config_changed);
     P5_EXPECT_EQ(cfg.display_shader, 1u);
+    P5_EXPECT_EQ(cfg.render_mode, 3u);
+    P5_EXPECT_EQ(cfg.fullscreen_zoom, 1u);
 
     std::vector<uint32_t> fb(1920u * 1080u, rgba(20, 30, 50));
     UiCanvas canvas;
@@ -438,4 +451,344 @@ P5_TEST(ui_control_center_perf_hud_and_png_encoder_roundtrip) {
     cc.render(canvas, *font, cfg);
     UiControlCenter::draw_perf_hud(canvas, *font, 2u, perf);
     P5_EXPECT_TRUE(canvas.get_pixel(960, 600) != rgba(20, 30, 50));
+}
+
+P5_TEST(ui_shell_on_demand_tabs_options_menu_and_debug_console) {
+    auto font = std::make_unique<UiFontAtlas>();
+    font->bake();
+    auto sfx = std::make_unique<UiSoundscape>();
+    sfx->reset();
+    sfx->set_haptics_enabled(false);
+    auto shell = std::make_unique<UiShell>();
+    shell->init(ShellSettings{}, false);
+
+    p5psp::platform::log_info("Debug ring unit-test probe line");
+    char logs[p5psp::platform::kDebugLogMaxEntries][p5psp::platform::kDebugLogLineCap]{};
+    uint64_t total_logs = 0u;
+    const size_t got_logs = p5psp::platform::get_recent_logs(logs, 8u, &total_logs);
+    P5_EXPECT_TRUE(got_logs >= 1u && total_logs >= 1u);
+
+    p5psp::platform::PadState idle{};
+    idle.connected = true;
+    p5psp::platform::PadState l1 = idle; l1.buttons = p5psp::platform::kPadL1;
+    p5psp::platform::PadState down = idle; down.buttons = p5psp::platform::kPadDown;
+    p5psp::platform::PadState cross = idle; cross.buttons = p5psp::platform::kPadCross;
+    p5psp::platform::PadState circ = idle; circ.buttons = p5psp::platform::kPadCircle;
+    p5psp::platform::PadState opt = idle; opt.buttons = p5psp::platform::kPadOptions;
+    p5psp::platform::PadState touch = idle; touch.buttons = p5psp::platform::kPadTouchPad;
+
+    // 1. Touchpad MUST NOT open Emulator Debug Console anymore!
+    (void)shell->update_60hz(touch, sfx.get());
+    (void)shell->update_60hz(idle, sfx.get());
+    P5_EXPECT_TRUE(!shell->in_debug_panel());
+
+    // 2. Switching to Settings via L1 shows the Categories List directly (no right panel open yet).
+    //    D-Pad Down moves down the category list (never opens a panel like X!).
+    (void)shell->update_60hz(l1, sfx.get());
+    (void)shell->update_60hz(idle, sfx.get());
+    P5_EXPECT_TRUE(shell->active_hub() == ConsoleHub::System);
+    P5_EXPECT_TRUE(!shell->in_tab_panel());
+
+    // Move Down 3 times to Controller (cat 3), verify panel is STILL closed until Cross is pressed!
+    for (int i = 0; i < 3; ++i) {
+        (void)shell->update_60hz(down, sfx.get());
+        (void)shell->update_60hz(idle, sfx.get());
+    }
+    P5_EXPECT_TRUE(!shell->in_tab_panel());
+
+    // 3. Press Cross -> opens Controller category panel; navigate to "Test Controller Inputs" (row 3) and start!
+    (void)shell->update_60hz(cross, sfx.get());
+    (void)shell->update_60hz(idle, sfx.get());
+    P5_EXPECT_TRUE(shell->in_tab_panel());
+
+    for (int i = 0; i < 3; ++i) {
+        (void)shell->update_60hz(down, sfx.get());
+        (void)shell->update_60hz(idle, sfx.get());
+    }
+    (void)shell->update_60hz(cross, sfx.get());
+    (void)shell->update_60hz(idle, sfx.get());
+    P5_EXPECT_TRUE(shell->in_controller_test());
+
+    // 4. Inside Controller Tester, tapping Circle, Options, or L1 MUST NOT close or navigate!
+    (void)shell->update_60hz(circ, sfx.get());
+    (void)shell->update_60hz(idle, sfx.get());
+    (void)shell->update_60hz(opt, sfx.get());
+    (void)shell->update_60hz(idle, sfx.get());
+    (void)shell->update_60hz(l1, sfx.get());
+    (void)shell->update_60hz(idle, sfx.get());
+    P5_EXPECT_TRUE(shell->in_controller_test());
+    P5_EXPECT_TRUE(!shell->in_options_menu());
+    P5_EXPECT_TRUE(shell->active_hub() == ConsoleHub::System);
+
+    // Holding Circle continuously for 90 frames (1.5s) exits the Controller Tester cleanly!
+    for (int f = 0; f < 90; ++f) {
+        (void)shell->update_60hz(circ, sfx.get());
+    }
+    (void)shell->update_60hz(idle, sfx.get());
+    P5_EXPECT_TRUE(!shell->in_controller_test());
+    P5_EXPECT_TRUE(shell->in_tab_panel());
+
+    // Press Circle -> returns to Settings Categories list.
+    (void)shell->update_60hz(circ, sfx.get());
+    (void)shell->update_60hz(idle, sfx.get());
+    P5_EXPECT_TRUE(!shell->in_tab_panel());
+
+    // 5. Open Emulator Debug Console via Options -> Emulator Debug (row 8) -> Cross!
+    (void)shell->update_60hz(opt, sfx.get());
+    (void)shell->update_60hz(idle, sfx.get());
+    P5_EXPECT_TRUE(shell->in_options_menu());
+    for (int i = 0; i < 8; ++i) {
+        (void)shell->update_60hz(down, sfx.get());
+        (void)shell->update_60hz(idle, sfx.get());
+    }
+    (void)shell->update_60hz(cross, sfx.get());
+    (void)shell->update_60hz(idle, sfx.get());
+    P5_EXPECT_TRUE(shell->in_debug_panel());
+
+    // 6. Press Cross inside Debug Console -> triggers ExportDebugReport!
+    auto exp = shell->update_60hz(cross, sfx.get());
+    P5_EXPECT_TRUE(exp.action == ShellActionKind::ExportDebugReport);
+
+    std::vector<uint32_t> fb(1920u * 1080u, 0u);
+    UiCanvas canvas;
+    canvas.attach(fb.data(), 1920u, 1080u, SurfaceLayout::LinearRgba8);
+    shell->render(canvas, *font, sfx.get(), false);
+    P5_EXPECT_TRUE(canvas.get_pixel(960, 540) != 0u);
+}
+
+P5_TEST(ui_triangle_search_live_filter_and_save_state_roundtrip) {
+    // 1. Triangle Search overlay live-filters the library and Circle clears it.
+    auto font = std::make_unique<UiFontAtlas>();
+    font->bake();
+    auto sfx = std::make_unique<UiSoundscape>();
+    sfx->reset();
+    sfx->set_haptics_enabled(false);
+    auto shell = std::make_unique<UiShell>();
+    shell->init(ShellSettings{}, false);
+
+    ShellGameItem items[2]{};
+    std::snprintf(items[0].title, sizeof(items[0].title), "God of War: Ghost of Sparta");
+    std::snprintf(items[0].disc_id, sizeof(items[0].disc_id), "UCUS98737");
+    std::snprintf(items[1].title, sizeof(items[1].title), "Naruto Shippuden: Ultimate Ninja Impact");
+    std::snprintf(items[1].disc_id, sizeof(items[1].disc_id), "ULUS10582");
+    shell->set_games(items, 2u);
+
+    p5psp::platform::PadState idle{}; idle.connected = true;
+    p5psp::platform::PadState tri = idle; tri.buttons = p5psp::platform::kPadTriangle;
+    p5psp::platform::PadState down = idle; down.buttons = p5psp::platform::kPadDown;
+    p5psp::platform::PadState right = idle; right.buttons = p5psp::platform::kPadRight;
+    p5psp::platform::PadState cross = idle; cross.buttons = p5psp::platform::kPadCross;
+    p5psp::platform::PadState opt = idle; opt.buttons = p5psp::platform::kPadOptions;
+    p5psp::platform::PadState circ = idle; circ.buttons = p5psp::platform::kPadCircle;
+
+    // Open Search with Triangle, move to row 3 col 5 ('N') and type 'N' -> matches Naruto (index 1)!
+    (void)shell->update_60hz(tri, sfx.get());
+    (void)shell->update_60hz(idle, sfx.get());
+    P5_EXPECT_TRUE(shell->in_search());
+    for (int i = 0; i < 2; ++i) { (void)shell->update_60hz(down, sfx.get()); (void)shell->update_60hz(idle, sfx.get()); }
+    for (int i = 0; i < 5; ++i) { (void)shell->update_60hz(right, sfx.get()); (void)shell->update_60hz(idle, sfx.get()); }
+    (void)shell->update_60hz(cross, sfx.get());
+    (void)shell->update_60hz(idle, sfx.get());
+    P5_EXPECT_EQ(shell->selected_game(), 1u);
+
+    // Apply search via Options, then clear via Circle.
+    (void)shell->update_60hz(opt, sfx.get());
+    (void)shell->update_60hz(idle, sfx.get());
+    P5_EXPECT_TRUE(!shell->in_search());
+    P5_EXPECT_TRUE(shell->search_query()[0] == 'N');
+    (void)shell->update_60hz(circ, sfx.get());
+    (void)shell->update_60hz(idle, sfx.get());
+    P5_EXPECT_TRUE(shell->search_query()[0] == '\0');
+
+    // 2. Full core Save State round-trip (CPU + HLE + RAM + VRAM + 160x90 thumbnail)!
+    p5psp::core::PspMemory mem(p5psp::core::RamModel::Psp2000_64MB);
+    P5_EXPECT_TRUE(mem.is_ready());
+    p5psp::core::AllegrexCpu cpu(mem);
+    auto hle = std::make_unique<p5psp::hle::PspHleKernel>();
+    hle->reset(mem);
+
+    mem.write32(0x08900000u, 0xCAFEBABEu);
+    mem.write32(0x04000040u, 0x11223344u);
+    cpu.state().set_reg(4u, 0xDEAD1337u);
+    cpu.state().pc = 0x08804120u;
+
+    std::vector<uint32_t> thumb(p5psp::core::kSaveStateThumbW * p5psp::core::kSaveStateThumbH, rgba(40, 120, 255));
+    P5_EXPECT_TRUE(p5psp::core::save_state_to_slot("TEST99999", "Unit Test Game", 0u, mem, cpu, *hle, thumb.data()));
+
+    // Mutate memory & CPU registers
+    mem.write32(0x08900000u, 0x00000000u);
+    mem.write32(0x04000040u, 0x00000000u);
+    cpu.state().set_reg(4u, 0u);
+    cpu.state().pc = 0x08800000u;
+
+    // Probe metadata + thumbnail
+    p5psp::core::SaveStateSlotInfo sinfo{};
+    std::vector<uint32_t> read_thumb(p5psp::core::kSaveStateThumbW * p5psp::core::kSaveStateThumbH, 0u);
+    P5_EXPECT_TRUE(p5psp::core::probe_save_state_slot("TEST99999", 0u, sinfo, read_thumb.data()));
+    P5_EXPECT_TRUE(sinfo.occupied);
+    P5_EXPECT_EQ(read_thumb[0], rgba(40, 120, 255));
+
+    // Load save state -> verifies exact RAM, VRAM & CPU register restoration!
+    P5_EXPECT_TRUE(p5psp::core::load_state_from_slot("TEST99999", 0u, mem, cpu, *hle));
+    P5_EXPECT_EQ(mem.read32(0x08900000u), 0xCAFEBABEu);
+    P5_EXPECT_EQ(mem.read32(0x04000040u), 0x11223344u);
+    P5_EXPECT_EQ(cpu.state().reg(4u), 0xDEAD1337u);
+    P5_EXPECT_EQ(cpu.state().pc, 0x08804120u);
+
+    P5_EXPECT_TRUE(p5psp::core::delete_save_state_slot("TEST99999", 0u));
+}
+
+P5_TEST(adhoc_hub_client_and_network_tab_actions) {
+    // 1. PAL IPv4 parsing/formatting & AdhocHubClient endpoint/MAC helpers.
+    uint32_t ip_be = 0u;
+    P5_EXPECT_TRUE(p5psp::platform::net_parse_ipv4("192.168.12.157", ip_be));
+    char formatted[32]{};
+    p5psp::platform::net_format_ipv4(ip_be, formatted, sizeof(formatted));
+    P5_EXPECT_TRUE(std::strcmp(formatted, "192.168.12.157") == 0);
+    P5_EXPECT_TRUE(!p5psp::platform::net_parse_ipv4("999.1.2.3", ip_be));
+
+    auto hub = std::make_unique<p5psp::core::AdhocHubClient>();
+    hub->init("TesterPS5", "127.0.0.1");
+    P5_EXPECT_TRUE(hub->set_hub_endpoint("127.0.0.1:27399", 27312u, false));
+    P5_EXPECT_EQ(hub->hub_port(), 27399u);
+    char mac_str[24]{};
+    hub->format_local_mac(mac_str, sizeof(mac_str));
+    P5_EXPECT_TRUE(std::strncmp(mac_str, "02:50:55:", 9u) == 0);
+    hub->shutdown();
+
+    // 2. Network tab Online Hub panel renders live rooms and emits Host/Join/Refresh actions.
+    auto font = std::make_unique<UiFontAtlas>();
+    font->bake();
+    auto sfx = std::make_unique<UiSoundscape>();
+    sfx->reset();
+    auto shell = std::make_unique<UiShell>();
+    shell->init(ShellSettings{}, false);
+
+    ShellGameItem games[1]{};
+    std::snprintf(games[0].title, sizeof(games[0].title), "Naruto Shippuden");
+    std::snprintf(games[0].disc_id, sizeof(games[0].disc_id), "ULUS10582");
+    shell->set_games(games, 1u);
+
+    ShellHubState hs{};
+    hs.connected = true;
+    hs.online_mode = true;
+    hs.online_players = 3u;
+    std::snprintf(hs.hub_host, sizeof(hs.hub_host), "192.168.12.157");
+    hs.hub_port = 27312u;
+    std::snprintf(hs.local_mac, sizeof(hs.local_mac), "02:50:55:12:00:01");
+    std::snprintf(hs.discord_link_code, sizeof(hs.discord_link_code), "A3F91C");
+    hs.room_count = 1u;
+    hs.rooms[0].room_id = 7u;
+    std::snprintf(hs.rooms[0].disc_id, sizeof(hs.rooms[0].disc_id), "ULUS10582");
+    std::snprintf(hs.rooms[0].game_title, sizeof(hs.rooms[0].game_title), "Naruto Shippuden");
+    std::snprintf(hs.rooms[0].host_nick, sizeof(hs.rooms[0].host_nick), "ArmetPS5");
+    hs.rooms[0].players = 1u;
+    hs.rooms[0].max_players = 4u;
+    shell->set_hub_state(hs);
+    shell->set_active_hub(ConsoleHub::Multiplayer);
+
+    p5psp::platform::PadState idle{}; idle.connected = true;
+    p5psp::platform::PadState down = idle; down.buttons = p5psp::platform::kPadDown;
+    p5psp::platform::PadState cross = idle; cross.buttons = p5psp::platform::kPadCross;
+
+    // Move to item 2 ("P5PSP Online Hub") and press Cross -> opens Online Hub panel & emits HubSetModeOnline
+    (void)shell->update_60hz(down, sfx.get()); (void)shell->update_60hz(idle, sfx.get());
+    (void)shell->update_60hz(down, sfx.get()); (void)shell->update_60hz(idle, sfx.get());
+    const auto open_step = shell->update_60hz(cross, sfx.get());
+    P5_EXPECT_EQ(static_cast<uint8_t>(open_step.action), static_cast<uint8_t>(ShellActionKind::HubSetModeOnline));
+    (void)shell->update_60hz(idle, sfx.get());
+
+    // Render panel to verify zero crashes & valid bounds
+    std::vector<uint32_t> fb(1920u * 1080u, 0u);
+    UiCanvas c;
+    c.attach(fb.data(), 1920u, 1080u, SurfaceLayout::LinearRgba8);
+    shell->render(c, *font, sfx.get(), false);
+
+    // Move down to Room #7 and press Cross -> emits HubJoinRoom with room_id=7
+    (void)shell->update_60hz(down, sfx.get()); (void)shell->update_60hz(idle, sfx.get());
+    const auto join_step = shell->update_60hz(cross, sfx.get());
+    P5_EXPECT_EQ(static_cast<uint8_t>(join_step.action), static_cast<uint8_t>(ShellActionKind::HubJoinRoom));
+    P5_EXPECT_EQ(join_step.hub_room_id, 7u);
+}
+
+P5_TEST(ge_hd_stencil_and_pixel_mask_hud_bars) {
+    // Verify 2-pass Naruto-style HUD bar masking in PspGe HD mode:
+    // Pass 1 writes stencil ref=0x7F into alpha channel only (PMSKC=0xFFFFFF preserves RGB).
+    // Pass 2 draws a green bar across the whole screen with STST=(EQUAL 0x7F) & PMSKA=0xFF.
+    p5psp::core::PspMemory mem(p5psp::core::RamModel::Psp2000_64MB);
+    P5_EXPECT_TRUE(mem.is_ready());
+    auto hd_ctx = std::make_unique<p5psp::gpu::PspGe::HdRenderContext>();
+    p5psp::gpu::PspGe ge;
+    ge.reset();
+    ge.attach_hd_context(hd_ctx.get());
+    P5_EXPECT_TRUE(ge.set_hd_scale(2u, 1u));
+
+    // Write vertex buffer for 3 sprites (thru-mode 2D: 32-bit color + int16 x,y,z + 2B pad = 12B/vtx)
+    const uint32_t vb_addr = 0x08900000u;
+    auto write_vtx = [&](uint32_t idx, uint32_t abgr, int16_t x, int16_t y, int16_t z) {
+        const uint32_t a = vb_addr + idx * 12u;
+        mem.write32(a + 0u, abgr);
+        mem.write16(a + 4u, static_cast<uint16_t>(x));
+        mem.write16(a + 6u, static_cast<uint16_t>(y));
+        mem.write16(a + 8u, static_cast<uint16_t>(z));
+        mem.write16(a + 10u, 0u);
+    };
+    // Sprite 0: clear full 480x272 to dark blue (alpha=0)
+    write_vtx(0, 0x00402010u, 0, 0, 0);
+    write_vtx(1, 0x00402010u, 480, 272, 0);
+    // Sprite 1: stencil mask box [20..80, 10..30]
+    write_vtx(2, 0x7F0000FFu, 20, 10, 0);
+    write_vtx(3, 0x7F0000FFu, 80, 30, 0);
+    // Sprite 2: full green health bar [0..200, 0..50] masked by stencil == 0x7F
+    write_vtx(4, 0xFF00FF00u, 0, 0, 0);
+    write_vtx(5, 0xFF00FF00u, 200, 50, 0);
+
+    const uint32_t dl_addr = 0x08901000u;
+    uint32_t pc = dl_addr;
+    auto emit = [&](uint8_t cmd, uint32_t arg) {
+        mem.write32(pc, (static_cast<uint32_t>(cmd) << 24) | (arg & 0x00FFFFFFu));
+        pc += 4u;
+    };
+    emit(0x9Cu, 0x000000u);  // FBP = 0x04000000
+    emit(0x9Du, 0x040200u);  // FBW = 512, high byte 0x04
+    emit(0xD2u, 3u);         // RGBA8888
+    emit(0x15u, 0u);         // REGION1 = (0,0)
+    emit(0x16u, (271u << 10) | 479u);  // REGION2
+    emit(0xD4u, 0u);         // SCISSOR1
+    emit(0xD5u, (271u << 10) | 479u);  // SCISSOR2
+    // VTYPE: through (1<<23) | pos=int16 (2<<7) | col=8888 (7<<2)
+    emit(0x12u, (1u << 23) | (2u << 7) | (7u << 2));
+    emit(0x10u, 0x080000u);  // BASE high bits
+    emit(0x01u, vb_addr & 0x00FFFFFFu);  // VADDR
+    // Clear full screen (color + alpha)
+    emit(0xD3u, 0x0301u);    // CLEAR_MODE: enable | color | alpha
+    emit(0x04u, (6u << 16) | 2u);  // PRIM_SPRITES count=2
+    emit(0xD3u, 0u);         // CLEAR_MODE off
+    // Pass 1: Write stencil=0x7F only (PMSKC=0xFFFFFF, PMSKA=0x00, STENCIL ALWAYS -> REPLACE)
+    emit(0xE8u, 0xFFFFFFu);  // PMSKC mask all RGB
+    emit(0xE9u, 0x00u);      // PMSKA allow alpha/stencil write
+    emit(0x24u, 1u);         // STENCIL_TEST enable
+    emit(0xDCu, (0xFFu << 16) | (0x7Fu << 8) | 1u);  // STST: ALWAYS, ref=0x7F, mask=0xFF
+    emit(0xDDu, (2u << 16) | (0u << 8) | 0u);        // SOP: zpass=REPLACE
+    emit(0x04u, (6u << 16) | 2u);  // Sprite 1 [20..80, 10..30]
+    // Pass 2: Draw green health bar where stencil == 0x7F (PMSKC=0, PMSKA=0xFF)
+    emit(0xE8u, 0x000000u);  // PMSKC allow RGB
+    emit(0xE9u, 0xFFu);      // PMSKA preserve stencil
+    emit(0xDCu, (0xFFu << 16) | (0x7Fu << 8) | 2u);  // STST: EQUAL 0x7F
+    emit(0xDDu, 0u);         // SOP: KEEP
+    emit(0x04u, (6u << 16) | 2u);  // Sprite 2 [0..200, 0..50]
+    emit(0x0Fu, 0u);         // FINISH
+    emit(0x0Cu, 0u);         // END
+
+    (void)ge.execute_list(mem, dl_addr, 0u, nullptr, nullptr);
+    ge.flush_hd_for_present(mem);
+
+    const uint32_t* fb = ge.hd_frame_for(0x04000000u);
+    P5_EXPECT_TRUE(fb != nullptr);
+    // Inside mask (PSP x=50, y=20 -> HD2x x=100, y=40): green RGB (0x00FF00) + preserved stencil alpha 0x7F!
+    const uint32_t inside = fb[40u * p5psp::gpu::PspGe::kHdWidth + 100u];
+    P5_EXPECT_EQ(inside, 0x7F00FF00u);
+    // Outside mask (PSP x=120, y=20 -> HD2x x=240, y=40): untouched dark blue background (0x00402010)!
+    const uint32_t outside = fb[40u * p5psp::gpu::PspGe::kHdWidth + 240u];
+    P5_EXPECT_EQ(outside, 0x00402010u);
 }

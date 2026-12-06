@@ -71,12 +71,16 @@ public:
         float g_init = 255.0f, dg_dx = 0.0f, dg_dy = 0.0f;
         float b_init = 255.0f, db_dx = 0.0f, db_dy = 0.0f;
         float al_init = 255.0f, dal_dx = 0.0f, dal_dy = 0.0f;
-        uint32_t pad1 = 0u;
+        uint32_t pmsk_rgba = 0u;     // bit=1 masks (preserves) destination bit: [23:0]=PMSKC, [31:24]=PMSKA
+        uint32_t stencil_test = 0u;  // [2:0]=func, [3]=enable, [15:8]=ref, [23:16]=mask
+        uint32_t stencil_op = 0u;    // [2:0]=sfail, [10:8]=zfail, [18:16]=zpass
     };
-    static_assert(sizeof(HdQueuedPrim) == 208u, "HdQueuedPrim ABI must match GpuHdPrim (208 bytes)");
+    static_assert(sizeof(HdQueuedPrim) == 216u, "HdQueuedPrim ABI must match GpuHdPrim (216 bytes)");
     static_assert(offsetof(HdQueuedPrim, tex_ptr) == 24u, "HdQueuedPrim::tex_ptr offset mismatch");
     static_assert(offsetof(HdQueuedPrim, a0) == 72u, "HdQueuedPrim::a0 offset mismatch");
-    static_assert(offsetof(HdQueuedPrim, pad1) == 204u, "HdQueuedPrim::pad1 offset mismatch");
+    static_assert(offsetof(HdQueuedPrim, pmsk_rgba) == 204u, "HdQueuedPrim::pmsk_rgba offset mismatch");
+    static_assert(offsetof(HdQueuedPrim, stencil_test) == 208u, "HdQueuedPrim::stencil_test offset mismatch");
+    static_assert(offsetof(HdQueuedPrim, stencil_op) == 212u, "HdQueuedPrim::stencil_op offset mismatch");
 
     /// Caller-owned backing store for 2x HD (960x544 RGBA8888) double-buffered rendering + deferred queue.
     struct HdRenderContext {
@@ -175,6 +179,37 @@ public:
                                       uint32_t stride,
                                       uint32_t pixel_format,
                                       uint32_t* out_480x272) noexcept;
+
+    struct RuntimeBindings {
+        HdRenderContext* hd_ctx = nullptr;
+        HdGpuFlushFn hd_gpu_flush_fn = nullptr;
+        HdGpuSyncFn hd_gpu_sync_fn = nullptr;
+        void* hd_gpu_user = nullptr;
+        bool hd_enabled = true;
+        uint32_t hd_num = 4u;
+        uint32_t hd_den = 1u;
+    };
+
+    [[nodiscard]] RuntimeBindings get_runtime_bindings() const noexcept {
+        return RuntimeBindings{hd_ctx_, hd_gpu_flush_fn_, hd_gpu_sync_fn_, hd_gpu_user_, hd_enabled_, hd_num_, hd_den_};
+    }
+    void clear_runtime_bindings() noexcept {
+        hd_ctx_ = nullptr;
+        hd_gpu_flush_fn_ = nullptr;
+        hd_gpu_sync_fn_ = nullptr;
+        hd_gpu_user_ = nullptr;
+        hd_async_pending_ = false;
+    }
+    void restore_runtime_bindings(const RuntimeBindings& b) noexcept {
+        hd_ctx_ = b.hd_ctx;
+        hd_gpu_flush_fn_ = b.hd_gpu_flush_fn;
+        hd_gpu_sync_fn_ = b.hd_gpu_sync_fn;
+        hd_gpu_user_ = b.hd_gpu_user;
+        hd_enabled_ = b.hd_enabled;
+        hd_async_pending_ = false;
+        (void)set_hd_scale(b.hd_num, b.hd_den);
+        invalidate_hd_slots();
+    }
 
     [[nodiscard]] uint32_t framebuf_ptr() const noexcept { return fb_ptr_; }
     [[nodiscard]] uint32_t framebuf_stride() const noexcept { return fb_stride_; }
@@ -411,6 +446,12 @@ private:
     uint32_t alpha_test_func_ = 1u;
     uint32_t alpha_test_ref_ = 0u;
     uint32_t alpha_test_mask_ = 0xFFu;
+    uint32_t stencil_func_ = 1u;
+    uint32_t stencil_ref_ = 0u;
+    uint32_t stencil_mask_ = 0xFFu;
+    uint32_t stencil_sfail_ = 0u;
+    uint32_t stencil_zfail_ = 0u;
+    uint32_t stencil_zpass_ = 0u;
     uint32_t ztest_func_ = 7u;  // GEQUAL default
     uint32_t alpha_blend_ = 0u;
     uint32_t blend_fix_a_ = 0u;
@@ -464,6 +505,8 @@ private:
     }
     void rebuild_hd_edges() noexcept;
     void invalidate_hd_slots() noexcept;
+    void resolve_hd_slot_to_vram(core::PspMemory& mem, uint32_t slot) noexcept;
+    void ensure_vram_texture_resolved(core::PspMemory& mem) noexcept;
 
     HdRenderContext* hd_ctx_ = nullptr;
     bool hd_enabled_ = true;
@@ -476,6 +519,9 @@ private:
     uint16_t hd_y_edge_[kScreenHeight + 1u]{};
     uint32_t hd_slot_fb_off_[2]{0xFFFFFFFFu, 0xFFFFFFFFu};
     bool hd_slot_valid_[2]{false, false};
+    bool hd_slot_dirty_for_vram_[2]{false, false};
+    uint32_t hd_slot_pixel_mode_[2]{3u, 3u};
+    uint32_t hd_slot_fb_stride_[2]{512u, 512u};
     uint32_t hd_slot_age_[2]{0u, 0u};
     uint32_t hd_age_counter_ = 0u;
     uint32_t hd_active_slot_ = 0u;

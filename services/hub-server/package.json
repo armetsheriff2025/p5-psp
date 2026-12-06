@@ -1,0 +1,14 @@
+{
+  "name": "p5psp-hub-server",
+  "version": "1.0.0",
+  "description": "P5PSP Unified Multiplayer Ad-Hoc Relay, REST/SSE API, and Website Server",
+  "type": "module",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "test": "node --test test/hub.test.js"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

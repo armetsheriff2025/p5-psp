@@ -186,6 +186,8 @@ build_inside_linux() {
     "$clangxx_bin" "${target_flags[@]}" -c "$native_dir/app_crt.cpp" -o "$obj_dir/app_crt.o"
     "$clangxx_bin" "${target_flags[@]}" -c "$native_dir/app_cpp_runtime.cpp" -o "$obj_dir/app_cpp_runtime.o"
     "$clangxx_bin" "${target_flags[@]}" -c "$ROOT_DIR/src/core/config/game_config.cpp" -o "$obj_dir/game_config.o"
+    "$clangxx_bin" "${target_flags[@]}" -c "$ROOT_DIR/src/core/state/save_state.cpp" -o "$obj_dir/save_state.o"
+    "$clangxx_bin" "${target_flags[@]}" -c "$ROOT_DIR/src/core/net/adhoc_hub.cpp" -o "$obj_dir/adhoc_hub.o"
     "$clangxx_bin" "${target_flags[@]}" -c "$ROOT_DIR/src/core/memory/psp_memory.cpp" -o "$obj_dir/psp_memory.o"
     "$clangxx_bin" "${target_flags[@]}" -c "$ROOT_DIR/src/core/cpu/allegrex.cpp" -o "$obj_dir/allegrex.o"
     "$clangxx_bin" "${target_flags[@]}" -c "$ROOT_DIR/src/core/cpu/vfpu.cpp" -o "$obj_dir/vfpu.o"
@@ -222,6 +224,8 @@ build_inside_linux() {
         "$obj_dir/app_crt.o" \
         "$obj_dir/app_cpp_runtime.o" \
         "$obj_dir/game_config.o" \
+        "$obj_dir/save_state.o" \
+        "$obj_dir/adhoc_hub.o" \
         "$obj_dir/psp_memory.o" \
         "$obj_dir/allegrex.o" \
         "$obj_dir/vfpu.o" \

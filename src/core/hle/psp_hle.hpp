@@ -12,6 +12,7 @@
 #include "core/loader/elf_loader.hpp"
 #include "core/loader/iso_loader.hpp"
 #include "core/memory/psp_memory.hpp"
+#include "core/net/adhoc_hub.hpp"
 #include "platform/pal.hpp"
 
 namespace p5psp::hle {
@@ -116,6 +117,33 @@ enum class AudioFilterMode : uint8_t {
 
 using HleLogFn = void (*)(const char* line, void* user_data) noexcept;
 
+struct HleSaveSlotOption {
+    char save_name[24]{};
+    char savedata_title[64]{};
+    char detail[96]{};
+    bool exists = false;
+    uint64_t size_bytes = 0u;
+};
+
+enum class HleSavePickerKind : uint8_t {
+    Load = 0u,
+    Save = 1u,
+    Delete = 2u,
+};
+
+using HleSavePickerFn = bool (*)(HleSavePickerKind kind,
+                                 const char* game_name,
+                                 const HleSaveSlotOption* slots,
+                                 size_t slot_count,
+                                 size_t& in_out_selected,
+                                 void* user_data) noexcept;
+
+using HleOskPromptFn = bool (*)(const char* prompt_title,
+                                const char* initial_text,
+                                char* out_text,
+                                size_t out_cap,
+                                void* user_data) noexcept;
+
 /// Clean-room PSP HLE OS kernel (SysMem, ThreadMan, LoadExec, Display, Ctrl, IoFileMgr, GE, Audio, Rtc, Utils).
 class PspHleKernel {
 public:
@@ -165,6 +193,18 @@ public:
     [[nodiscard]] const audio::PspSasEngine& sas() const noexcept { return sas_; }
     [[nodiscard]] audio::PspSasEngine& sas_mut() noexcept { return sas_; }
     [[nodiscard]] const audio::PspAtracEngine& atrac() const noexcept { return atrac_; }
+    void set_adhoc_hub(core::AdhocHubClient* hub) noexcept { adhoc_hub_ = hub; }
+    [[nodiscard]] core::AdhocHubClient* adhoc_hub() const noexcept { return adhoc_hub_; }
+    void set_system_nickname(const char* nick) noexcept;
+    [[nodiscard]] const char* system_nickname() const noexcept { return system_nickname_; }
+    void set_osk_prompt_callback(HleOskPromptFn fn, void* user_data) noexcept {
+        osk_prompt_fn_ = fn;
+        osk_prompt_user_ = user_data;
+    }
+    void set_save_picker_callback(HleSavePickerFn fn, void* user_data) noexcept {
+        save_picker_fn_ = fn;
+        save_picker_user_ = user_data;
+    }
     [[nodiscard]] bool exit_requested() const noexcept { return exit_requested_; }
     [[nodiscard]] bool cpu_halted() const noexcept { return cpu_halted_; }
     [[nodiscard]] uint32_t halt_pc() const noexcept { return halt_pc_; }
@@ -175,6 +215,14 @@ public:
     [[nodiscard]] uint32_t last_frame_cycles() const noexcept { return last_frame_cycles_; }
     [[nodiscard]] uint64_t total_cycles() const noexcept { return total_cycles_; }
     [[nodiscard]] uint64_t audio_frames_emitted() const noexcept { return audio_frames_emitted_; }
+
+    /// Snapshot/restore full HLE kernel state (preserving host/PS5 runtime pointers & open file handles).
+    [[nodiscard]] static constexpr size_t snapshot_byte_size() noexcept { return sizeof(PspHleKernel); }
+    bool capture_snapshot(core::AllegrexCpu& cpu, void* out_bytes, size_t out_cap) noexcept;
+    bool restore_snapshot(core::PspMemory& mem,
+                          core::AllegrexCpu& cpu,
+                          const void* in_bytes,
+                          size_t in_size) noexcept;
 
 private:
     struct BoundImport {
@@ -365,6 +413,13 @@ private:
     bool yield_requested_ = false;
     bool stop_slice_ = false;
     core::AllegrexCpu* active_cpu_ = nullptr;
+    core::AdhocHubClient* adhoc_hub_ = nullptr;
+    HleOskPromptFn osk_prompt_fn_ = nullptr;
+    void* osk_prompt_user_ = nullptr;
+    HleSavePickerFn save_picker_fn_ = nullptr;
+    void* save_picker_user_ = nullptr;
+    char system_nickname_[24]{'P','L','A','Y','E','R','_','P','S','5','\0'};
+    uint16_t adhoc_pdp_ports_[8]{};
     uint32_t last_frame_cycles_ = 0u;
     uint64_t frame_start_cycles_ = 0u;
     uint64_t total_cycles_ = 0u;

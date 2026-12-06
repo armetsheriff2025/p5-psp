@@ -93,6 +93,34 @@ struct Ps5PadData {
 int32_t sceUserServiceInitialize(void* params);
 int32_t sceUserServiceGetInitialUser(int32_t* user_id);
 int32_t sceUserServiceGetLoginUserIdList(int32_t user_ids[4]);
+int32_t sceUserServiceGetUserName(int32_t user_id, char* user_name, size_t size);
+
+struct alignas(16) Ps5NetCtlInfo {
+    uint8_t raw[256];
+};
+
+int32_t sceNetCtlInit(void);
+int32_t sceNetCtlGetState(int32_t* state);
+int32_t sceNetCtlGetInfo(int32_t code, Ps5NetCtlInfo* info);
+
+struct Ps5NetSockaddrIn {
+    uint8_t sin_len;
+    uint8_t sin_family;
+    uint16_t sin_port;
+    uint32_t sin_addr;
+    uint8_t sin_zero[8];
+};
+
+int32_t sceNetInit(void);
+int32_t sceNetSocket(const char* name, int32_t domain, int32_t type, int32_t protocol);
+int32_t sceNetConnect(int32_t s, const void* addr, uint32_t addrlen);
+int32_t sceNetBind(int32_t s, const void* addr, uint32_t addrlen);
+int32_t sceNetSend(int32_t s, const void* msg, size_t len, int32_t flags);
+int32_t sceNetSendto(int32_t s, const void* msg, size_t len, int32_t flags, const void* addr, uint32_t tolen);
+int32_t sceNetRecv(int32_t s, void* buf, size_t len, int32_t flags);
+int32_t sceNetRecvfrom(int32_t s, void* buf, size_t len, int32_t flags, void* addr, uint32_t* paddrlen);
+int32_t sceNetSetsockopt(int32_t s, int32_t level, int32_t optname, const void* optval, uint32_t optlen);
+int32_t sceNetSocketClose(int32_t s);
 
 struct Ps5PadVibrationParam {
     uint8_t largeMotor;
@@ -106,10 +134,15 @@ struct Ps5PadLightBarParam {
     uint8_t reserved;
 };
 
+struct alignas(16) Ps5PadControllerInfo {
+    uint8_t raw[128];
+};
+
 int32_t scePadInit(void);
 int32_t scePadOpen(int32_t user_id, int32_t type, int32_t index, void* param);
 int32_t scePadGetHandle(int32_t user_id, int32_t type, int32_t index);
 int32_t scePadReadState(int32_t handle, Ps5PadData* data);
+int32_t scePadGetControllerInformation(int32_t handle, Ps5PadControllerInfo* info);
 int32_t scePadSetVibration(int32_t handle, const Ps5PadVibrationParam* param);
 int32_t scePadSetLightBar(int32_t handle, const Ps5PadLightBarParam* param);
 int32_t scePadResetLightBar(int32_t handle);
@@ -142,18 +175,37 @@ int32_t scePthreadCondWait(void** cond, void** mutex);
 int32_t scePthreadCondBroadcast(void** cond);
 int32_t sceKernelUsleep(uint32_t microseconds);
 
+struct Ps5Timeval {
+    int64_t tv_sec;
+    int64_t tv_usec;
+};
+
+struct Ps5Timezone {
+    int32_t tz_minuteswest;
+    int32_t tz_dsttime;
+};
+
 uint64_t sceKernelGetProcessTime(void);
+int32_t sceKernelGettimeofday(Ps5Timeval* tv);
+int32_t sceKernelGettimezone(Ps5Timezone* tz);
 int32_t sceKernelJitCreateSharedMemory(int32_t flags,
                                        size_t size,
                                        int32_t max_protection,
                                        int32_t* executable_handle);
 }
 #else
+#include <arpa/inet.h>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
+#include <ctime>
 #include <dirent.h>
 #include <fcntl.h>
 #include <mutex>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
@@ -279,6 +331,13 @@ bool g_pad_light_valid = false;
 uint8_t g_pad_light_r = 0u;
 uint8_t g_pad_light_g = 0u;
 uint8_t g_pad_light_b = 0u;
+uint8_t g_pad_battery_bars = 3u;
+bool g_pad_is_charging = false;
+uint32_t g_pad_info_tick = 0u;
+bool g_pad_info_logged = false;
+bool g_netctl_inited = false;
+uint64_t g_netctl_last_us = 0u;
+NetworkStatus g_netctl_cached{};
 
 [[nodiscard]] constexpr size_t round_up_align(size_t value, size_t align) noexcept {
     return ((value + align - 1u) / align) * align;
@@ -542,8 +601,122 @@ PadState poll_pad() noexcept {
     state.ry = raw.rightStick.y;
     state.l2 = raw.analogButtons.l2;
     state.r2 = raw.analogButtons.r2;
+
+    if (state.connected && (g_pad_info_tick++ % 120u) == 0u) {
+        Ps5PadControllerInfo pinfo{};
+        if (scePadGetControllerInformation(g_pad_handle, &pinfo) == 0) {
+            // ScePadControllerInformation: offset 12 = connectionType (0=Local/BT, 1=Remote, 2=USB/Wired)
+            const uint8_t conn_type = pinfo.raw[12];
+            g_pad_is_charging = (conn_type == 2u);
+            g_pad_battery_bars = 3u;
+            if (!g_pad_info_logged) {
+                g_pad_info_logged = true;
+                char pmsg[128];
+                std::snprintf(pmsg, sizeof(pmsg),
+                              "DualSense info: connType=%u connCnt=%u connected=%u devClass=%u",
+                              static_cast<unsigned>(pinfo.raw[12]),
+                              static_cast<unsigned>(pinfo.raw[13]),
+                              static_cast<unsigned>(pinfo.raw[14]),
+                              static_cast<unsigned>(pinfo.raw[16]));
+                log_info(pmsg);
+            }
+        }
+    }
+    state.battery_bars = state.connected ? g_pad_battery_bars : 0u;
+    state.is_charging = state.connected && g_pad_is_charging;
 #endif
     return state;
+}
+
+bool get_system_user_name(char* out_name, size_t cap) noexcept {
+    if (!out_name || cap == 0u) return false;
+    out_name[0] = '\0';
+#ifdef P5PSP_PLATFORM_PS5
+    if (!g_pad_subsystem_ready) {
+        (void)init_pad();
+    }
+    int32_t uid = g_pad_user_id;
+    if (uid < 0) {
+        int32_t users[4] = {-1, -1, -1, -1};
+        if (sceUserServiceGetLoginUserIdList(users) == 0) {
+            for (int i = 0; i < 4; ++i) {
+                if (users[i] != -1) {
+                    uid = users[i];
+                    break;
+                }
+            }
+        }
+        if (uid < 0) {
+            (void)sceUserServiceGetInitialUser(&uid);
+        }
+    }
+    if (uid >= 0) {
+        char buf[64]{};
+        if (sceUserServiceGetUserName(uid, buf, sizeof(buf)) == 0 && buf[0] != '\0') {
+            copy_cstr(out_name, cap, buf);
+            return true;
+        }
+    }
+    return false;
+#else
+    const char* env_user = std::getenv("USER");
+    if (env_user && env_user[0] != '\0') {
+        copy_cstr(out_name, cap, env_user);
+        return true;
+    }
+    return false;
+#endif
+}
+
+NetworkStatus query_network_status() noexcept {
+#ifdef P5PSP_PLATFORM_PS5
+    const uint64_t now = monotonic_time_us();
+    if (g_netctl_last_us != 0u && (now - g_netctl_last_us) < 2000000ULL) {
+        return g_netctl_cached;
+    }
+    g_netctl_last_us = now;
+    if (!g_netctl_inited) {
+        (void)sceNetCtlInit();
+        g_netctl_inited = true;
+    }
+    NetworkStatus st{};
+    int32_t net_state = 0;
+    if (sceNetCtlGetState(&net_state) == 0 && net_state == 3) {
+        st.connected = true;
+        Ps5NetCtlInfo info{};
+        // SCE_NET_CTL_INFO_DEVICE = 1 (0=Wired Ethernet, 1=Wi-Fi)
+        if (sceNetCtlGetInfo(1, &info) == 0) {
+            uint32_t dev = 0u;
+            std::memcpy(&dev, info.raw, sizeof(dev));
+            st.is_wifi = (dev == 1u);
+        }
+        if (st.is_wifi) {
+            std::memset(&info, 0, sizeof(info));
+            // SCE_NET_CTL_INFO_RSSI_PERCENTAGE = 9
+            if (sceNetCtlGetInfo(9, &info) == 0) {
+                const uint8_t pct = info.raw[0];
+                st.signal_percent = (pct <= 100u) ? pct : 100u;
+            }
+        } else {
+            st.signal_percent = 100u;
+        }
+        std::memset(&info, 0, sizeof(info));
+        // SCE_NET_CTL_INFO_IP_ADDRESS = 14 (char[16])
+        if (sceNetCtlGetInfo(14, &info) == 0 && info.raw[0] != '\0') {
+            info.raw[23] = '\0';
+            copy_cstr(st.ip_address, sizeof(st.ip_address), reinterpret_cast<const char*>(info.raw));
+        }
+    }
+    g_netctl_cached = st;
+    return g_netctl_cached;
+#else
+    NetworkStatus st{};
+    st.connected = true;
+    st.is_wifi = true;
+    st.signal_percent = 100u;
+    copy_cstr(st.ip_address, sizeof(st.ip_address), "127.0.0.1");
+    return st;
+#endif
 }
 
 void shutdown_pad() noexcept {
@@ -783,6 +956,36 @@ uint64_t monotonic_time_us() noexcept {
 #else
     using namespace std::chrono;
     return static_cast<uint64_t>(duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count());
+#endif
+}
+
+bool get_local_time_hm(uint32_t& out_hour24, uint32_t& out_minute) noexcept {
+#ifdef P5PSP_PLATFORM_PS5
+    Ps5Timeval tv{};
+    if (sceKernelGettimeofday(&tv) != 0) {
+        out_hour24 = 12u;
+        out_minute = 0u;
+        return false;
+    }
+    Ps5Timezone tz{};
+    (void)sceKernelGettimezone(&tz);
+    int64_t local_sec = tv.tv_sec - static_cast<int64_t>(tz.tz_minuteswest) * 60LL;
+    int64_t day_sec = local_sec % 86400LL;
+    if (day_sec < 0) day_sec += 86400LL;
+    out_hour24 = static_cast<uint32_t>((day_sec / 3600LL) % 24LL);
+    out_minute = static_cast<uint32_t>((day_sec / 60LL) % 60LL);
+    return true;
+#else
+    const std::time_t now = std::time(nullptr);
+    std::tm local_tm{};
+    if (localtime_r(&now, &local_tm) == nullptr) {
+        out_hour24 = 12u;
+        out_minute = 0u;
+        return false;
+    }
+    out_hour24 = static_cast<uint32_t>(local_tm.tm_hour % 24);
+    out_minute = static_cast<uint32_t>(local_tm.tm_min % 60);
+    return true;
 #endif
 }
 
@@ -1473,10 +1676,48 @@ size_t copy_directory_tree(const char* src_dir, const char* dst_dir, uint32_t ma
     return copied;
 }
 
+namespace {
+
+struct DebugLogRing {
+    std::atomic_flag lock = ATOMIC_FLAG_INIT;
+    uint64_t total_count = 0u;
+    char lines[kDebugLogMaxEntries][kDebugLogLineCap]{};
+
+    void push(const char* msg) noexcept {
+        while (lock.test_and_set(std::memory_order_acquire)) {
+        }
+        const size_t slot = static_cast<size_t>(total_count % kDebugLogMaxEntries);
+        std::snprintf(lines[slot], kDebugLogLineCap, "%s", msg ? msg : "");
+        ++total_count;
+        lock.clear(std::memory_order_release);
+    }
+
+    size_t copy_recent(char (*out_lines)[kDebugLogLineCap], size_t max_lines, uint64_t* out_total) noexcept {
+        while (lock.test_and_set(std::memory_order_acquire)) {
+        }
+        if (out_total) *out_total = total_count;
+        const size_t avail = static_cast<size_t>(
+            total_count < kDebugLogMaxEntries ? total_count : kDebugLogMaxEntries);
+        const size_t want = (max_lines < avail) ? max_lines : avail;
+        const uint64_t start_seq = total_count - static_cast<uint64_t>(want);
+        for (size_t i = 0u; i < want; ++i) {
+            const size_t slot = static_cast<size_t>((start_seq + i) % kDebugLogMaxEntries);
+            std::memcpy(out_lines[i], lines[slot], kDebugLogLineCap);
+        }
+        lock.clear(std::memory_order_release);
+        return want;
+    }
+};
+
+DebugLogRing g_debug_log_ring{};
+
+}  // namespace
+
 void log_info(const char* message) noexcept {
     if (!message) {
         return;
     }
+    g_debug_log_ring.push(message);
 #ifdef P5PSP_PLATFORM_PS5
     char line[512];
     const int n = std::snprintf(line, sizeof(line), "[P5PSP] %s\n", message);
@@ -1486,6 +1727,19 @@ void log_info(const char* message) noexcept {
 #else
     std::printf("[P5PSP] %s\n", message);
 #endif
+}
+
+size_t get_recent_logs(char (*out_lines)[kDebugLogLineCap],
+                       size_t max_lines,
+                       uint64_t* out_total_count) noexcept {
+    if (!out_lines || max_lines == 0u) {
+        if (out_total_count) {
+            char dummy[1][kDebugLogLineCap]{};
+            (void)g_debug_log_ring.copy_recent(dummy, 0u, out_total_count);
+        }
+        return 0u;
+    }
+    return g_debug_log_ring.copy_recent(out_lines, max_lines, out_total_count);
 }
 
 namespace {
@@ -1781,6 +2035,348 @@ void shutdown_worker_pool() noexcept {
     }
 #endif
     g_pool.worker_count = 0u;
+}
+
+namespace {
+[[nodiscard]] constexpr uint16_t net_htons(uint16_t v) noexcept {
+    return static_cast<uint16_t>((v >> 8u) | (v << 8u));
+}
+
+#ifdef P5PSP_PLATFORM_PS5
+bool g_sce_net_inited = false;
+constexpr int32_t kSceAfInet = 2;
+constexpr int32_t kSceSockStream = 1;
+constexpr int32_t kSceSockDgram = 2;
+constexpr int32_t kSceSolSocket = 0xFFFF;
+constexpr int32_t kSceSoReuseAddr = 0x0004;
+constexpr int32_t kSceSoBroadcast = 0x0020;
+constexpr int32_t kSceSoNbio = 0x1200;
+constexpr int32_t kSceIpprotoTcp = 6;
+constexpr int32_t kSceTcpNodelay = 1;
+constexpr uint32_t kSceNetEagain = 0x80410123u;
+constexpr uint32_t kSceNetEinprogress = 0x80410124u;
+constexpr uint32_t kSceNetEalready = 0x80410125u;
+constexpr uint32_t kSceNetEisconn = 0x80410138u;
+#endif
+}  // namespace
+
+bool net_init() noexcept {
+#ifdef P5PSP_PLATFORM_PS5
+    if (!g_sce_net_inited) {
+        (void)sceNetInit();
+        g_sce_net_inited = true;
+    }
+    return true;
+#else
+    return true;
+#endif
+}
+
+bool net_parse_ipv4(const char* ipv4_str, uint32_t& out_ip_be) noexcept {
+    if (!ipv4_str || ipv4_str[0] == '\0') return false;
+    uint8_t octets[4]{};
+    const char* p = ipv4_str;
+    for (int part = 0; part < 4; ++part) {
+        if (*p < '0' || *p > '9') return false;
+        uint32_t val = 0u;
+        int digits = 0;
+        while (*p >= '0' && *p <= '9') {
+            val = val * 10u + static_cast<uint32_t>(*p - '0');
+            if (val > 255u) return false;
+            ++p;
+            ++digits;
+        }
+        if (digits == 0) return false;
+        octets[part] = static_cast<uint8_t>(val);
+        if (part < 3) {
+            if (*p != '.') return false;
+            ++p;
+        }
+    }
+    if (*p != '\0' && *p != ' ' && *p != '\r' && *p != '\n' && *p != ':') return false;
+    std::memcpy(&out_ip_be, octets, 4u);
+    return true;
+}
+
+void net_format_ipv4(uint32_t ip_be, char* out_str, size_t cap) noexcept {
+    if (!out_str || cap == 0u) return;
+    uint8_t b[4]{};
+    std::memcpy(b, &ip_be, 4u);
+    std::snprintf(out_str, cap, "%u.%u.%u.%u",
+                  static_cast<unsigned>(b[0]),
+                  static_cast<unsigned>(b[1]),
+                  static_cast<unsigned>(b[2]),
+                  static_cast<unsigned>(b[3]));
+}
+
+NetSocket net_tcp_connect_nb(uint32_t ip_be, uint16_t port_host) noexcept {
+    NetSocket sock{};
+    if (!net_init() || port_host == 0u) return sock;
+
+#ifdef P5PSP_PLATFORM_PS5
+    const int32_t s = sceNetSocket("p5psp_hub_tcp", kSceAfInet, kSceSockStream, 0);
+    if (s < 0) return sock;
+    const int32_t one = 1;
+    (void)sceNetSetsockopt(s, kSceSolSocket, kSceSoNbio, &one, sizeof(one));
+    (void)sceNetSetsockopt(s, kSceIpprotoTcp, kSceTcpNodelay, &one, sizeof(one));
+
+    Ps5NetSockaddrIn addr{};
+    addr.sin_len = sizeof(addr);
+    addr.sin_family = static_cast<uint8_t>(kSceAfInet);
+    addr.sin_port = net_htons(port_host);
+    addr.sin_addr = ip_be;
+
+    const int32_t rc = sceNetConnect(s, &addr, sizeof(addr));
+    const uint32_t urc = static_cast<uint32_t>(rc);
+    if (rc == 0 || urc == kSceNetEinprogress || urc == kSceNetEagain || urc == kSceNetEalready) {
+        sock.fd = s;
+        return sock;
+    }
+    (void)sceNetSocketClose(s);
+    return sock;
+#else
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return sock;
+    const int flags = ::fcntl(fd, F_GETFL, 0);
+    if (flags >= 0) (void)::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    const int one = 1;
+    (void)::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+#ifdef SO_NOSIGPIPE
+    (void)::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = net_htons(port_host);
+    addr.sin_addr.s_addr = ip_be;
+
+    const int rc = ::connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr));
+    if (rc == 0 || errno == EINPROGRESS || errno == EWOULDBLOCK || errno == EALREADY) {
+        sock.fd = fd;
+        return sock;
+    }
+    ::close(fd);
+    return sock;
+#endif
+}
+
+NetIoResult net_tcp_poll_connect(NetSocket sock, uint32_t ip_be, uint16_t port_host) noexcept {
+    if (!sock.valid()) return NetIoResult::Error;
+#ifdef P5PSP_PLATFORM_PS5
+    Ps5NetSockaddrIn addr{};
+    addr.sin_len = sizeof(addr);
+    addr.sin_family = static_cast<uint8_t>(kSceAfInet);
+    addr.sin_port = net_htons(port_host);
+    addr.sin_addr = ip_be;
+    const int32_t rc = sceNetConnect(sock.fd, &addr, sizeof(addr));
+    const uint32_t urc = static_cast<uint32_t>(rc);
+    if (rc == 0 || urc == kSceNetEisconn) return NetIoResult::Ok;
+    if (urc == kSceNetEinprogress || urc == kSceNetEalready || urc == kSceNetEagain) {
+        return NetIoResult::WouldBlock;
+    }
+    return NetIoResult::Error;
+#else
+    (void)ip_be;
+    (void)port_host;
+    pollfd pfd{};
+    pfd.fd = sock.fd;
+    pfd.events = POLLOUT;
+    const int prc = ::poll(&pfd, 1, 0);
+    if (prc == 0) return NetIoResult::WouldBlock;
+    if (prc < 0) return (errno == EINTR) ? NetIoResult::WouldBlock : NetIoResult::Error;
+    int err = 0;
+    socklen_t err_len = sizeof(err);
+    if (::getsockopt(sock.fd, SOL_SOCKET, SO_ERROR, &err, &err_len) != 0 || err != 0) {
+        return NetIoResult::Error;
+    }
+    return NetIoResult::Ok;
+#endif
+}
+
+NetIoResult net_tcp_send(NetSocket sock, const uint8_t* data, size_t len, size_t& out_sent) noexcept {
+    out_sent = 0u;
+    if (!sock.valid()) return NetIoResult::Error;
+    if (!data || len == 0u) return NetIoResult::Ok;
+#ifdef P5PSP_PLATFORM_PS5
+    const int32_t rc = sceNetSend(sock.fd, data, len, 0);
+    if (rc > 0) {
+        out_sent = static_cast<size_t>(rc);
+        return NetIoResult::Ok;
+    }
+    if (rc == 0) return NetIoResult::Closed;
+    if (static_cast<uint32_t>(rc) == kSceNetEagain) return NetIoResult::WouldBlock;
+    return NetIoResult::Error;
+#else
+    int flags = 0;
+#ifdef MSG_NOSIGNAL
+    flags |= MSG_NOSIGNAL;
+#endif
+    const ssize_t rc = ::send(sock.fd, data, len, flags);
+    if (rc > 0) {
+        out_sent = static_cast<size_t>(rc);
+        return NetIoResult::Ok;
+    }
+    if (rc == 0) return NetIoResult::Closed;
+    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return NetIoResult::WouldBlock;
+    return NetIoResult::Error;
+#endif
+}
+
+NetIoResult net_tcp_recv(NetSocket sock, uint8_t* dst, size_t cap, size_t& out_recv) noexcept {
+    out_recv = 0u;
+    if (!sock.valid()) return NetIoResult::Error;
+    if (!dst || cap == 0u) return NetIoResult::Ok;
+#ifdef P5PSP_PLATFORM_PS5
+    const int32_t rc = sceNetRecv(sock.fd, dst, cap, 0);
+    if (rc > 0) {
+        out_recv = static_cast<size_t>(rc);
+        return NetIoResult::Ok;
+    }
+    if (rc == 0) return NetIoResult::Closed;
+    if (static_cast<uint32_t>(rc) == kSceNetEagain) return NetIoResult::WouldBlock;
+    return NetIoResult::Error;
+#else
+    const ssize_t rc = ::recv(sock.fd, dst, cap, 0);
+    if (rc > 0) {
+        out_recv = static_cast<size_t>(rc);
+        return NetIoResult::Ok;
+    }
+    if (rc == 0) return NetIoResult::Closed;
+    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return NetIoResult::WouldBlock;
+    return NetIoResult::Error;
+#endif
+}
+
+NetSocket net_udp_open_nb(uint16_t bind_port_host, bool enable_broadcast) noexcept {
+    NetSocket sock{};
+    if (!net_init()) return sock;
+#ifdef P5PSP_PLATFORM_PS5
+    const int32_t s = sceNetSocket("p5psp_hub_udp", kSceAfInet, kSceSockDgram, 0);
+    if (s < 0) return sock;
+    const int32_t one = 1;
+    (void)sceNetSetsockopt(s, kSceSolSocket, kSceSoNbio, &one, sizeof(one));
+    (void)sceNetSetsockopt(s, kSceSolSocket, kSceSoReuseAddr, &one, sizeof(one));
+    if (enable_broadcast) {
+        (void)sceNetSetsockopt(s, kSceSolSocket, kSceSoBroadcast, &one, sizeof(one));
+    }
+    if (bind_port_host != 0u) {
+        Ps5NetSockaddrIn addr{};
+        addr.sin_len = sizeof(addr);
+        addr.sin_family = static_cast<uint8_t>(kSceAfInet);
+        addr.sin_port = net_htons(bind_port_host);
+        addr.sin_addr = 0u;
+        if (sceNetBind(s, &addr, sizeof(addr)) != 0) {
+            (void)sceNetSocketClose(s);
+            return sock;
+        }
+    }
+    sock.fd = s;
+    return sock;
+#else
+    const int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return sock;
+    const int flags = ::fcntl(fd, F_GETFL, 0);
+    if (flags >= 0) (void)::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    const int one = 1;
+    (void)::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+#ifdef SO_REUSEPORT
+    (void)::setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
+#endif
+    if (enable_broadcast) {
+        (void)::setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &one, sizeof(one));
+    }
+    if (bind_port_host != 0u) {
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = net_htons(bind_port_host);
+        addr.sin_addr.s_addr = INADDR_ANY;
+        if (::bind(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
+            ::close(fd);
+            return sock;
+        }
+    }
+    sock.fd = fd;
+    return sock;
+#endif
+}
+
+NetIoResult net_udp_send_to(NetSocket sock,
+                            uint32_t ip_be,
+                            uint16_t port_host,
+                            const uint8_t* data,
+                            size_t len) noexcept {
+    if (!sock.valid() || !data || len == 0u || port_host == 0u) return NetIoResult::Error;
+#ifdef P5PSP_PLATFORM_PS5
+    Ps5NetSockaddrIn addr{};
+    addr.sin_len = sizeof(addr);
+    addr.sin_family = static_cast<uint8_t>(kSceAfInet);
+    addr.sin_port = net_htons(port_host);
+    addr.sin_addr = ip_be;
+    const int32_t rc = sceNetSendto(sock.fd, data, len, 0, &addr, sizeof(addr));
+    if (rc >= 0) return NetIoResult::Ok;
+    if (static_cast<uint32_t>(rc) == kSceNetEagain) return NetIoResult::WouldBlock;
+    return NetIoResult::Error;
+#else
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = net_htons(port_host);
+    addr.sin_addr.s_addr = ip_be;
+    const ssize_t rc = ::sendto(sock.fd, data, len, 0,
+                                reinterpret_cast<const sockaddr*>(&addr), sizeof(addr));
+    if (rc >= 0) return NetIoResult::Ok;
+    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return NetIoResult::WouldBlock;
+    return NetIoResult::Error;
+#endif
+}
+
+NetIoResult net_udp_recv_from(NetSocket sock,
+                              uint8_t* dst,
+                              size_t cap,
+                              size_t& out_recv,
+                              uint32_t& out_src_ip_be,
+                              uint16_t& out_src_port_host) noexcept {
+    out_recv = 0u;
+    out_src_ip_be = 0u;
+    out_src_port_host = 0u;
+    if (!sock.valid() || !dst || cap == 0u) return NetIoResult::Error;
+#ifdef P5PSP_PLATFORM_PS5
+    Ps5NetSockaddrIn addr{};
+    uint32_t alen = sizeof(addr);
+    const int32_t rc = sceNetRecvfrom(sock.fd, dst, cap, 0, &addr, &alen);
+    if (rc > 0) {
+        out_recv = static_cast<size_t>(rc);
+        out_src_ip_be = addr.sin_addr;
+        out_src_port_host = net_htons(addr.sin_port);
+        return NetIoResult::Ok;
+    }
+    if (rc == 0) return NetIoResult::WouldBlock;
+    if (static_cast<uint32_t>(rc) == kSceNetEagain) return NetIoResult::WouldBlock;
+    return NetIoResult::Error;
+#else
+    sockaddr_in addr{};
+    socklen_t alen = sizeof(addr);
+    const ssize_t rc = ::recvfrom(sock.fd, dst, cap, 0,
+                                  reinterpret_cast<sockaddr*>(&addr), &alen);
+    if (rc > 0) {
+        out_recv = static_cast<size_t>(rc);
+        out_src_ip_be = addr.sin_addr.s_addr;
+        out_src_port_host = net_htons(addr.sin_port);
+        return NetIoResult::Ok;
+    }
+    if (rc == 0) return NetIoResult::WouldBlock;
+    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return NetIoResult::WouldBlock;
+    return NetIoResult::Error;
+#endif
+}
+
+void net_close(NetSocket& sock) noexcept {
+    if (!sock.valid()) return;
+#ifdef P5PSP_PLATFORM_PS5
+    (void)sceNetSocketClose(sock.fd);
+#else
+    ::close(sock.fd);
+#endif
+    sock.fd = -1;
 }
 
 }  // namespace p5psp::platform

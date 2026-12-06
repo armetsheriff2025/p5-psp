@@ -129,8 +129,8 @@ void xmb_backdrop_strip_worker(uint32_t strip, void* ctx_ptr) noexcept {
     const bool has_prev = (job->pic_prev != nullptr && job->prev_w > 1u && job->prev_h > 1u && job->crossfade < 255u);
     const uint32_t w_den = (w > 1u) ? (w - 1u) : 1u;
     const uint32_t h_den = (h > 1u) ? (h - 1u) : 1u;
-    const uint32_t a1 = (job->accent1_rgb != 0u) ? job->accent1_rgb : rgba(245, 152, 42);
-    const uint32_t a2 = (job->accent2_rgb != 0u) ? job->accent2_rgb : rgba(42, 198, 236);
+    const uint32_t a1 = (job->accent1_rgb != 0u) ? job->accent1_rgb : rgba(58, 114, 255);
+    const uint32_t a2 = (job->accent2_rgb != 0u) ? job->accent2_rgb : rgba(130, 168, 255);
     const uint32_t a1_hi = rgba(static_cast<uint8_t>(((a1 & 0xFFu) + 255u) >> 1),
                                 static_cast<uint8_t>((((a1 >> 8) & 0xFFu) + 255u) >> 1),
                                 static_cast<uint8_t>((((a1 >> 16) & 0xFFu) + 255u) >> 1));
@@ -147,24 +147,24 @@ void xmb_backdrop_strip_worker(uint32_t strip, void* ctx_ptr) noexcept {
         const uint32_t yx = tiled ? ps5_y_xor(y) : 0u;
         uint32_t* linear_row = tiled ? nullptr : (reinterpret_cast<uint32_t*>(job->dst_bytes) + static_cast<size_t>(y) * w);
 
-        // Obsidian & Adaptive Aura fallback gradient
+        // Sleek PS5 deep slate-charcoal fallback gradient
         const uint32_t ym = (y < h / 2u) ? y : (h - y);
-        const uint32_t grad_r = 7u + (ym * 13u) / h;
-        const uint32_t grad_g = 8u + (ym * 14u) / h;
-        const uint32_t grad_b = 13u + (ym * 24u) / h;
+        const uint32_t grad_r = 9u + (ym * 10u) / h;
+        const uint32_t grad_g = 11u + (ym * 13u) / h;
+        const uint32_t grad_b = 16u + (ym * 22u) / h;
         const uint32_t base_grad = rgba(static_cast<uint8_t>(grad_r),
                                         static_cast<uint8_t>(grad_g),
                                         static_cast<uint8_t>(grad_b));
 
-        // Cinematic Bottom-Dock vignette: keeps upper 55% PIC1 artwork vivid, fades lower stage into obsidian.
+        // PS5 Hero Vignette: seamless top fade for navbar, bright center/right art, deep bottom fade for cover row & prompts
         const uint32_t y_norm = (y * 256u) / h_den;
-        uint32_t vig = 234u;
-        if (y_norm < 24u) {
-            vig = 158u + (y_norm * 76u) / 24u;
-        } else if (y_norm > 134u) {
-            const uint32_t t = y_norm - 134u;
-            const uint32_t drop = (t * 198u) / 122u;
-            vig = (234u > drop) ? (234u - drop) : 36u;
+        uint32_t vig = 244u;
+        if (y_norm < 38u) {
+            vig = 86u + (y_norm * 158u) / 38u;
+        } else if (y_norm > 148u) {
+            const uint32_t t = y_norm - 148u;
+            const uint32_t drop = (t * 204u) / 108u;
+            vig = (244u > drop) ? (244u - drop) : 34u;
         }
 
         const float nv = clamp_01((static_cast<float>(y) * inv_h_den - 0.5f) * inv_z + 0.5f);
@@ -208,41 +208,41 @@ void xmb_backdrop_strip_worker(uint32_t strip, void* ctx_ptr) noexcept {
                 } else {
                     col = c_curr;
                 }
-                // Apply cinematic vignette + slight left-edge darkening for Hero Title legibility.
+                // Subtle left-side atmospheric vignette so hero title & stats read crisply over bright art
                 uint32_t lv = vig;
-                if (x < 720u && y > 480u) {
-                    const uint32_t lfade = ((720u - x) * 32u) >> 9;
-                    lv = (lv > lfade + 30u) ? (lv - lfade) : 30u;
+                if (x < 920u) {
+                    const uint32_t lfade = ((920u - x) * 92u) / 920u;
+                    lv = (lv > lfade + 42u) ? (lv - lfade) : 42u;
                 }
                 const uint32_t ilv = 256u - lv;
-                const uint32_t r = (((col & 0xFFu) * lv) + (8u * ilv)) >> 8;
-                const uint32_t g = ((((col >> 8) & 0xFFu) * lv) + (9u * ilv)) >> 8;
-                const uint32_t b = ((((col >> 16) & 0xFFu) * lv) + (15u * ilv)) >> 8;
+                const uint32_t r = (((col & 0xFFu) * lv) + (9u * ilv)) >> 8;
+                const uint32_t g = ((((col >> 8) & 0xFFu) * lv) + (11u * ilv)) >> 8;
+                const uint32_t b = ((((col >> 16) & 0xFFu) * lv) + (16u * ilv)) >> 8;
                 col = 0xFF000000u | (b << 16) | (g << 8) | r;
-            } else if (y < 520u) {
-                const int32_t dx = static_cast<int32_t>(x) - static_cast<int32_t>(w / 2u);
-                const int32_t dy = static_cast<int32_t>(y) - 160;
-                const uint32_t d2 = static_cast<uint32_t>(dx * dx) / 2200u + static_cast<uint32_t>(dy * dy) / 480u;
+            } else if (y < 600u) {
+                const int32_t dx = static_cast<int32_t>(x) - static_cast<int32_t>((w * 3u) / 5u);
+                const int32_t dy = static_cast<int32_t>(y) - 180;
+                const uint32_t d2 = static_cast<uint32_t>(dx * dx) / 2800u + static_cast<uint32_t>(dy * dy) / 620u;
                 if (d2 < 256u) {
-                    const uint32_t ga = ((256u - d2) * 28u) >> 8;
+                    const uint32_t ga = ((256u - d2) * 26u) >> 8;
                     col = add_glow(col, a1, ga);
                 }
             }
 
-            // Dual-tone Adaptive / Liquid Amber & Electric Cyan RDNA2 aurora ribbons.
-            if (job->show_waves && x < UiCanvas::kDefaultWidth) {
+            // Ultra-subtle ambient silk ribbons ONLY when no full-bleed hero artwork is active
+            if (job->show_waves && !has_curr && !has_prev && x < UiCanvas::kDefaultWidth) {
                 const float d1 = fy - job->wave1_y[x];
                 const float h1 = job->wave1_h[x];
                 if (d1 >= -4.0f && d1 <= h1) {
                     if (d1 < 0.0f) {
-                        const uint32_t edge_a = static_cast<uint32_t>((4.0f + d1) * 16.0f);
+                        const uint32_t edge_a = static_cast<uint32_t>((4.0f + d1) * 7.0f);
                         col = add_glow(col, a1_hi, edge_a);
                     } else {
                         const float u = 1.0f - (d1 * job->wave1_inv_h[x]);
                         const float falloff = u * u;
-                        uint32_t a = static_cast<uint32_t>(falloff * 56.0f);
-                        if (d1 < 3.5f) {
-                            a += static_cast<uint32_t>((3.5f - d1) * 18.0f);
+                        uint32_t a = static_cast<uint32_t>(falloff * 24.0f);
+                        if (d1 < 3.0f) {
+                            a += static_cast<uint32_t>((3.0f - d1) * 8.0f);
                         }
                         col = add_glow(col, a1, a);
                     }
@@ -251,14 +251,14 @@ void xmb_backdrop_strip_worker(uint32_t strip, void* ctx_ptr) noexcept {
                 const float h2 = job->wave2_h[x];
                 if (d2 >= -4.0f && d2 <= h2) {
                     if (d2 < 0.0f) {
-                        const uint32_t edge_a = static_cast<uint32_t>((4.0f + d2) * 14.0f);
+                        const uint32_t edge_a = static_cast<uint32_t>((4.0f + d2) * 5.0f);
                         col = add_glow(col, a2_hi, edge_a);
                     } else {
                         const float u = 1.0f - (d2 * job->wave2_inv_h[x]);
                         const float falloff = u * u;
-                        uint32_t a = static_cast<uint32_t>(falloff * 44.0f);
-                        if (d2 < 3.0f) {
-                            a += static_cast<uint32_t>((3.0f - d2) * 15.0f);
+                        uint32_t a = static_cast<uint32_t>(falloff * 18.0f);
+                        if (d2 < 2.5f) {
+                            a += static_cast<uint32_t>((2.5f - d2) * 6.0f);
                         }
                         col = add_glow(col, a2, a);
                     }
@@ -595,13 +595,14 @@ void UiCanvas::draw_drop_shadow(int32_t x,
                                 int32_t spread,
                                 uint8_t max_alpha) noexcept {
     if (!pixels_ || w <= 0 || h <= 0 || spread <= 0 || max_alpha == 0u) return;
-    // Soft 2-layer feathered shadow offset slightly downward (+4px) for natural elevation.
-    constexpr int32_t kLayers = 2;
-    for (int32_t i = kLayers; i >= 1; --i) {
-        const int32_t pad = (spread * i) / kLayers;
-        const uint8_t a = static_cast<uint8_t>((static_cast<uint32_t>(max_alpha) * (kLayers + 1 - i)) / (kLayers * 2));
-        fill_rounded_rect(x - pad, y - pad / 2 + 4, w + pad * 2, h + pad * 2, radius + pad / 2, rgba(0, 0, 0, a));
-    }
+    // Fast perimeter-only soft drop shadow: only strokes the visible outer skirt instead of
+    // alpha-blending hundreds of thousands of pixels hidden underneath opaque tiles!
+    const int32_t pad1 = std::max(2, spread / 2);
+    const int32_t pad2 = std::max(4, spread);
+    const uint8_t a_outer = static_cast<uint8_t>((static_cast<uint32_t>(max_alpha) * 3u) / 10u);
+    const uint8_t a_inner = static_cast<uint8_t>((static_cast<uint32_t>(max_alpha) * 5u) / 10u);
+    stroke_rounded_rect(x - pad2, y - pad2 / 2 + 6, w + pad2 * 2, h + pad2 * 2, radius + pad2 / 2, pad2 - pad1 + 2, rgba(0, 0, 0, a_outer));
+    stroke_rounded_rect(x - pad1, y - pad1 / 2 + 4, w + pad1 * 2, h + pad1 * 2, radius + pad1 / 2, pad1 + 3, rgba(0, 0, 0, a_inner));
 }
 
 void UiCanvas::fill_pill(int32_t x, int32_t y, int32_t w, int32_t h, uint32_t color) noexcept {
@@ -665,22 +666,29 @@ void UiCanvas::fill_frosted_glass(int32_t x,
     const uint32_t tg = (tint_rgba >> 8) & 0xFFu;
     const uint32_t tb = (tint_rgba >> 16) & 0xFFu;
     // Keep frosted glass genuinely translucent so the real blurred art gleams through!
-    const uint32_t ta = std::min<uint32_t>((tint_rgba >> 24), 210u);
-    const uint32_t ita = 255u - ta;
+    const uint32_t ta = std::min<uint32_t>((tint_rgba >> 24), 214u);
+    const uint32_t ita = 256u - ta;
+    const uint32_t tr_ta = tr * ta;
+    const uint32_t tg_ta = tg * ta;
+    const uint32_t tb_ta = tb * ta;
     const uint32_t bw = blur_w_;
     const uint32_t bh = blur_h_;
-    const uint32_t w_den = (width_ > 1u) ? (width_ - 1u) : 1u;
-    const uint32_t h_den = (height_ > 1u) ? (height_ - 1u) : 1u;
-    const uint32_t bx_max = (bw - 1u) << 8;
-    const uint32_t by_max = (bh - 1u) << 8;
+    const bool linear = (layout_ == SurfaceLayout::LinearRgba8);
+    const bool exact_half = (bw == (width_ >> 1)) && (bh == (height_ >> 1));
 
     for (int32_t py = y0; py < y1; ++py) {
-        const uint32_t by8 = (static_cast<uint32_t>(py) * by_max) / h_den;
+        const uint32_t by = exact_half
+                                ? std::min<uint32_t>(bh - 1u, static_cast<uint32_t>(py) >> 1)
+                                : std::min<uint32_t>(bh - 1u, (static_cast<uint32_t>(py) * bh) / height_);
+        const uint32_t* blur_row = blur_pixels_ + static_cast<size_t>(by) * bw;
+        uint32_t* dst_row = linear ? (pixels_ + static_cast<size_t>(py) * width_) : nullptr;
         const bool y_in_corner = (r > 0) && ((py < y + r) || (py >= y + h - r));
-        // Subtle vertical acrylic sheen (top is slightly brighter frosted glass than bottom)
         const uint32_t rel_y = static_cast<uint32_t>(py - y);
-        const uint32_t sheen = (rel_y < 40u) ? ((40u - rel_y) * 14u) / 40u : 0u;
+        const uint32_t sheen = (rel_y < 36u) ? ((36u - rel_y) * 12u) / 36u : 0u;
         const bool is_top_edge = (py == y + 1 && specular_top_alpha > 0u);
+        const uint32_t spec_r = is_top_edge ? ((255u * specular_top_alpha) >> 8) : 0u;
+        const uint32_t spec_g = is_top_edge ? ((250u * specular_top_alpha) >> 8) : 0u;
+        const uint32_t spec_b = is_top_edge ? ((244u * specular_top_alpha) >> 8) : 0u;
 
         for (int32_t px = x0; px < x1; ++px) {
             uint8_t cov = 255u;
@@ -689,23 +697,24 @@ void UiCanvas::fill_frosted_glass(int32_t x,
                     static_cast<float>(px) + 0.5f, static_cast<float>(py) + 0.5f, cx, cy, hw, hh, rf);
                 if (cov == 0u) continue;
             }
-            const uint32_t bx8 = (static_cast<uint32_t>(px) * bx_max) / w_den;
-            const uint32_t bpx = sample_bilinear(blur_pixels_, bw, bh, bx8, by8);
-            uint32_t gr = ((bpx & 0xFFu) * ita + tr * ta) / 255u + sheen;
-            uint32_t gg = (((bpx >> 8) & 0xFFu) * ita + tg * ta) / 255u + sheen;
-            uint32_t gb = (((bpx >> 16) & 0xFFu) * ita + tb * ta) / 255u + sheen;
+            const uint32_t bx = exact_half
+                                    ? std::min<uint32_t>(bw - 1u, static_cast<uint32_t>(px) >> 1)
+                                    : std::min<uint32_t>(bw - 1u, (static_cast<uint32_t>(px) * bw) / width_);
+            const uint32_t bpx = blur_row[bx];
+            uint32_t gr = (((bpx & 0xFFu) * ita + tr_ta) >> 8) + sheen;
+            uint32_t gg = ((((bpx >> 8) & 0xFFu) * ita + tg_ta) >> 8) + sheen;
+            uint32_t gb = ((((bpx >> 16) & 0xFFu) * ita + tb_ta) >> 8) + sheen;
             if (is_top_edge && px >= x + r + 2 && px < x + w - r - 2) {
-                const uint32_t sa = specular_top_alpha;
-                gr += (255u * sa) >> 8;
-                gg += (248u * sa) >> 8;
-                gb += (232u * sa) >> 8;
+                gr += spec_r;
+                gg += spec_g;
+                gb += spec_b;
             }
             if (gr > 255u) gr = 255u;
             if (gg > 255u) gg = 255u;
             if (gb > 255u) gb = 255u;
             const uint32_t glass_col = 0xFF000000u | (gb << 16) | (gg << 8) | gr;
-            if (cov >= 255u) {
-                put_pixel_alpha(px, py, glass_col, 255u);
+            if (linear) {
+                dst_row[px] = (cov >= 255u) ? glass_col : blend_over(dst_row[px], glass_col, cov);
             } else {
                 put_pixel_alpha(px, py, glass_col, cov);
             }
@@ -896,6 +905,145 @@ void UiCanvas::blit_image_rounded(int32_t dst_x,
             const uint32_t sa = ((spx >> 24) * mask + 127u) / 255u;
             if (sa > 0u) {
                 put_pixel_alpha(px, py, spx, static_cast<uint8_t>(sa));
+            }
+        }
+    }
+}
+
+void UiCanvas::blit_image_cover_rounded(int32_t dst_x,
+                                        int32_t dst_y,
+                                        int32_t dst_w,
+                                        int32_t dst_h,
+                                        const uint32_t* src,
+                                        uint32_t src_w,
+                                        uint32_t src_h,
+                                        int32_t radius,
+                                        uint8_t opacity) noexcept {
+    if (!pixels_ || !src || src_w == 0u || src_h == 0u || dst_w <= 0 || dst_h <= 0 || opacity == 0u) {
+        return;
+    }
+    const int32_t x0 = std::max(dst_x, scissor_.x);
+    const int32_t y0 = std::max(dst_y, scissor_.y);
+    const int32_t x1 = std::min(dst_x + dst_w, scissor_.x + scissor_.w);
+    const int32_t y1 = std::min(dst_y + dst_h, scissor_.y + scissor_.h);
+    if (x0 >= x1 || y0 >= y1) return;
+
+    const int32_t r = std::clamp(radius, 0, std::min(dst_w, dst_h) / 2);
+    const float cx = static_cast<float>(dst_x) + static_cast<float>(dst_w) * 0.5f;
+    const float cy = static_cast<float>(dst_y) + static_cast<float>(dst_h) * 0.5f;
+    const float hw = static_cast<float>(dst_w) * 0.5f;
+    const float hh = static_cast<float>(dst_h) * 0.5f;
+    const float rf = static_cast<float>(r);
+
+    const float src_aspect = static_cast<float>(src_w) / static_cast<float>(src_h);
+    const float dst_aspect = static_cast<float>(dst_w) / static_cast<float>(dst_h);
+    const bool wide_psp_icon = (src_aspect > dst_aspect * 1.38f);
+
+    // Compute cover-crop UV bounds [u0..u1] x [v0..v1] in source pixel space (fixed-point << 8)
+    float crop_u0 = 0.0f, crop_u1 = static_cast<float>(src_w - 1u);
+    float crop_v0 = 0.0f, crop_v1 = static_cast<float>(src_h - 1u);
+    if (src_aspect > dst_aspect) {
+        const float keep_w = static_cast<float>(src_h) * dst_aspect;
+        const float margin = (static_cast<float>(src_w) - keep_w) * 0.5f;
+        crop_u0 = margin;
+        crop_u1 = static_cast<float>(src_w - 1u) - margin;
+    } else if (src_aspect < dst_aspect) {
+        const float keep_h = static_cast<float>(src_w) / dst_aspect;
+        const float margin = (static_cast<float>(src_h) - keep_h) * 0.5f;
+        crop_v0 = margin;
+        crop_v1 = static_cast<float>(src_h - 1u) - margin;
+    }
+
+    // Fixed-point 16.16 horizontal stepping for blazing-fast inner loop (zero floats/divisions per pixel!)
+    const uint32_t bg_u0_16 = static_cast<uint32_t>(crop_u0 * 65536.0f);
+    const uint32_t bg_du_16 = (dst_w > 1)
+                                  ? static_cast<uint32_t>(((crop_u1 - crop_u0) * 65536.0f) / static_cast<float>(dst_w - 1))
+                                  : 0u;
+    const uint32_t fg_du_16 = (dst_w > 1 && src_w > 1u)
+                                  ? static_cast<uint32_t>((static_cast<uint64_t>(src_w - 1u) << 16) / static_cast<uint64_t>(dst_w - 1))
+                                  : 0u;
+    const float inv_dh = (dst_h > 1) ? (1.0f / static_cast<float>(dst_h - 1)) : 0.0f;
+    const uint32_t max_sx8 = (src_w > 1u) ? ((src_w - 1u) << 8) : 0u;
+    const uint32_t max_sy8 = (src_h > 1u) ? ((src_h - 1u) << 8) : 0u;
+
+    const float fit_h = static_cast<float>(dst_w) / src_aspect;
+    const float fit_y0 = (static_cast<float>(dst_h) - fit_h) * 0.5f;
+    const float fit_y1 = fit_y0 + fit_h;
+    const float feather = std::max(28.0f, fit_h * 0.28f);
+    const bool linear = (layout_ == SurfaceLayout::LinearRgba8);
+    const bool sample_ok = (src_w > 1u && src_h > 1u);
+
+    for (int32_t py = y0; py < y1; ++py) {
+        const float ly = static_cast<float>(py - dst_y);
+        const float tv = ly * inv_dh;
+        const uint32_t bg_fy8 = std::min<uint32_t>(
+            max_sy8, static_cast<uint32_t>((crop_v0 + tv * (crop_v1 - crop_v0)) * 256.0f));
+        const bool y_in_corner = (r > 0) && ((py < dst_y + r) || (py >= dst_y + dst_h - r));
+
+        uint8_t fg_t = 0u;
+        uint32_t fg_fy8 = 0u;
+        if (wide_psp_icon && ly >= fit_y0 && ly <= fit_y1 && fit_h > 1.0f) {
+            const float ftv = clamp_01((ly - fit_y0) / fit_h);
+            fg_fy8 = std::min<uint32_t>(max_sy8, static_cast<uint32_t>(ftv * static_cast<float>(max_sy8)));
+            const float d_top = (ly - fit_y0) / feather;
+            const float d_bot = (fit_y1 - ly) / feather;
+            fg_t = static_cast<uint8_t>(ease_in_out_cubic(clamp_01(std::min(d_top, d_bot))) * 255.0f + 0.5f);
+        }
+
+        uint32_t* dst_row = linear ? (pixels_ + static_cast<size_t>(py) * width_) : nullptr;
+        uint32_t bg_u16 = bg_u0_16 + static_cast<uint32_t>(x0 - dst_x) * bg_du_16;
+        uint32_t fg_u16 = static_cast<uint32_t>(x0 - dst_x) * fg_du_16;
+
+        for (int32_t px = x0; px < x1; ++px, bg_u16 += bg_du_16, fg_u16 += fg_du_16) {
+            uint32_t mask = opacity;
+            if (y_in_corner && ((px < dst_x + r) || (px >= dst_x + dst_w - r))) {
+                const uint8_t cov = rounded_box_coverage(
+                    static_cast<float>(px) + 0.5f, static_cast<float>(py) + 0.5f, cx, cy, hw, hh, rf);
+                if (cov == 0u) continue;
+                mask = (mask * static_cast<uint32_t>(cov) + 127u) / 255u;
+            }
+            uint32_t spx;
+            if (!sample_ok) {
+                spx = src[0];
+            } else if (!wide_psp_icon) {
+                const uint32_t fx8 = std::min<uint32_t>(max_sx8, bg_u16 >> 8);
+                spx = sample_bilinear(src, src_w, src_h, fx8, bg_fy8);
+            } else if (fg_t == 255u) {
+                // Fast path: pure crisp center icon (single bilinear sample, zero lerp!)
+                const uint32_t fx8 = std::min<uint32_t>(max_sx8, fg_u16 >> 8);
+                spx = sample_bilinear(src, src_w, src_h, fx8, fg_fy8) | 0xFF000000u;
+            } else if (fg_t == 0u) {
+                // Fast path: top/bottom darkened ambient cover fill (single bilinear sample!)
+                const uint32_t fx8 = std::min<uint32_t>(max_sx8, bg_u16 >> 8);
+                const uint32_t bpx = sample_bilinear(src, src_w, src_h, fx8, bg_fy8);
+                const uint32_t br = ((bpx & 0xFFu) * 168u) >> 8;
+                const uint32_t bg = (((bpx >> 8) & 0xFFu) * 168u) >> 8;
+                const uint32_t bb = (((bpx >> 16) & 0xFFu) * 168u) >> 8;
+                spx = 0xFF000000u | (bb << 16) | (bg << 8) | br;
+            } else {
+                const uint32_t bfx8 = std::min<uint32_t>(max_sx8, bg_u16 >> 8);
+                const uint32_t ffx8 = std::min<uint32_t>(max_sx8, fg_u16 >> 8);
+                const uint32_t bpx = sample_bilinear(src, src_w, src_h, bfx8, bg_fy8);
+                const uint32_t br = ((bpx & 0xFFu) * 168u) >> 8;
+                const uint32_t bg = (((bpx >> 8) & 0xFFu) * 168u) >> 8;
+                const uint32_t bb = (((bpx >> 16) & 0xFFu) * 168u) >> 8;
+                const uint32_t dark_bg = 0xFF000000u | (bb << 16) | (bg << 8) | br;
+                const uint32_t fpx = sample_bilinear(src, src_w, src_h, ffx8, fg_fy8) | 0xFF000000u;
+                spx = lerp_rgba(dark_bg, fpx, fg_t);
+            }
+
+            if (linear) {
+                const uint32_t sa = (spx >= 0xFF000000u) ? mask : (((spx >> 24) * mask + 127u) / 255u);
+                if (sa >= 255u) {
+                    dst_row[px] = spx | 0xFF000000u;
+                } else if (sa > 0u) {
+                    dst_row[px] = blend_over(dst_row[px], spx, sa);
+                }
+            } else {
+                const uint32_t sa = ((spx >> 24) * mask + 127u) / 255u;
+                if (sa > 0u) {
+                    put_pixel_alpha(px, py, spx, static_cast<uint8_t>(sa));
+                }
             }
         }
     }

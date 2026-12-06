@@ -43,10 +43,16 @@ enum class UiIcon : uint8_t {
     ChevronRight = 21u,  // › (drill-in)
     Volume       = 22u,  // 🔊 (audio)
     Heart        = 23u,  // ♥ (favorite)
-    Count        = 24u,
+    Trophy       = 24u,  // 🏆 (trophy / milestone)
+    Wifi         = 25u,  // Wi-Fi signal arcs
+    Battery      = 26u,  // Controller battery bars
+    Search       = 27u,  // Magnifying glass
+    User         = 28u,  // Profile avatar bust
+    OptionsPill  = 29u,  // DualSense Options vertical capsule
+    Count        = 30u,
 };
 
-/// Clean-room anti-aliased multi-weight geometric sans-serif font + 24-glyph Console Icon atlas.
+/// Clean-room anti-aliased multi-weight geometric sans-serif font + 30-glyph Console Icon atlas.
 /// Pre-baked once at startup into a fixed-size flat alpha buffer (zero heap, zero libm, trivially destructible).
 class UiFontAtlas {
 public:
@@ -55,7 +61,7 @@ public:
     static constexpr uint32_t kIconCount = static_cast<uint32_t>(UiIcon::Count);
     static constexpr uint32_t kTotalGlyphs = kAsciiCount + kIconCount;
     static constexpr uint32_t kSizeCount = static_cast<uint32_t>(FontSize::Count);
-    static constexpr size_t kAtlasBytes = 768u * 1024u;  // 768 KiB covers all 6 multi-weight AA sizes cleanly
+    static constexpr size_t kAtlasBytes = 960u * 1024u;  // 960 KiB covers all 6 multi-weight AA sizes + 30 icons cleanly
 
     UiFontAtlas() = default;
 
@@ -121,6 +127,13 @@ public:
                               const char* label = nullptr,
                               uint32_t label_color = theme::kTextSecondary) const noexcept;
 
+    /// Draw a DualSense vertical Options pill badge + optional caption label.
+    int32_t draw_options_badge(UiCanvas& canvas,
+                               int32_t x,
+                               int32_t y,
+                               const char* label = "Options",
+                               uint32_t label_color = theme::kTextSecondary) const noexcept;
+
     /// Measure width of draw_keycap_badge() for crisp right-aligned footer hints.
     [[nodiscard]] int32_t measure_keycap_badge(const char* cap_text, const char* label = nullptr) const noexcept;
 
@@ -129,6 +142,8 @@ private:
         uint32_t offset = 0u;
         uint16_t width = 0u;
         uint16_t height = 0u;
+        int8_t bearing_x = 0;
+        int8_t bearing_y = 0;
         int16_t advance = 0;
     };
 
@@ -140,7 +155,7 @@ private:
 
     bool ready_ = false;
     uint32_t used_bytes_ = 0u;
-    int32_t line_heights_[kSizeCount]{16, 22, 28, 44, 22, 52};
+    int32_t line_heights_[kSizeCount]{17, 23, 28, 46, 23, 56};
     GlyphMetric metrics_[kSizeCount][kTotalGlyphs]{};
     uint8_t alpha_pool_[kAtlasBytes]{};
 };

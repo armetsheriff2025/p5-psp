@@ -29,31 +29,33 @@ namespace p5psp::ui {
     return r | (g << 8) | (bl << 16) | (al << 24);
 }
 
-/// P5PSP Custom Console OS — Obsidian & Liquid Amber/Cyan canonical color tokens.
+/// P5PSP Minimalist PlayStation 5 Console OS — Clean Monochrome + Royal PS Blue canonical color tokens.
 namespace theme {
-inline constexpr uint32_t kBgAbyss       = rgba(7, 8, 13, 255);      // Pure matte obsidian
-inline constexpr uint32_t kBgDeep        = rgba(14, 16, 24, 255);    // Brushed slate-obsidian
-inline constexpr uint32_t kObsidianDock  = rgba(11, 13, 20, 224);    // Floating bottom dock tray (88%)
-inline constexpr uint32_t kGlassSurface  = rgba(15, 17, 26, 214);    // Smoked obsidian glass (84%)
-inline constexpr uint32_t kGlassElevated = rgba(24, 27, 39, 234);    // Elevated titanium glass (92%)
-inline constexpr uint32_t kGlassFocus    = rgba(42, 34, 22, 238);    // Warm amber-lit obsidian focus
-inline constexpr uint32_t kGlassBorder   = rgba(255, 255, 255, 32);  // Subtle specular hairline
-inline constexpr uint32_t kSpecularTop   = rgba(255, 248, 230, 52);  // Warm top-edge highlight
-inline constexpr uint32_t kAccentAmber   = rgba(255, 184, 56, 255);  // Molten liquid amber (primary)
-inline constexpr uint32_t kAccentGold    = rgba(255, 212, 112, 255); // Bright liquid gold crest
-inline constexpr uint32_t kAccentCyan    = rgba(56, 217, 245, 255);  // Electric RDNA2 cyan (secondary)
-inline constexpr uint32_t kAccentPsBlue  = rgba(56, 217, 245, 255);  // Alias -> Electric RDNA2 cyan
-inline constexpr uint32_t kAccentEmerald = rgba(68, 224, 152, 255);  // Verified / Save OK emerald
-inline constexpr uint32_t kAccentViolet  = rgba(168, 122, 255, 255); // Audio / Multiplayer violet
-inline constexpr uint32_t kAccentRose    = rgba(245, 86, 108, 255);  // Error / warning rose
-inline constexpr uint32_t kTextPrimary   = rgba(247, 248, 252, 255); // Alabaster white
-inline constexpr uint32_t kTextSecondary = rgba(176, 184, 200, 255); // Warm silver-grey
-inline constexpr uint32_t kTextMuted     = rgba(112, 120, 138, 255); // Muted graphite
-// Canonical PlayStation face button glyph accents
-inline constexpr uint32_t kBtnCross      = rgba(92, 184, 255, 255);  // Crisp sky-blue X
-inline constexpr uint32_t kBtnCircle     = rgba(255, 106, 114, 255); // Coral-red O
-inline constexpr uint32_t kBtnSquare     = rgba(226, 122, 224, 255); // Orchid-pink []
-inline constexpr uint32_t kBtnTriangle   = rgba(76, 226, 168, 255);  // Emerald triangle
+inline constexpr uint32_t kBgAbyss       = rgba(9, 11, 16, 255);      // Deep cinema charcoal
+inline constexpr uint32_t kBgDeep        = rgba(15, 18, 26, 255);     // Refined dark slate
+inline constexpr uint32_t kObsidianDock  = rgba(14, 17, 24, 224);     // Smoked dark glass surface
+inline constexpr uint32_t kGlassSurface  = rgba(18, 21, 30, 214);     // Clean dark frosted glass (84%)
+inline constexpr uint32_t kGlassElevated = rgba(30, 34, 46, 228);     // Elevated subtle card surface
+inline constexpr uint32_t kGlassFocus    = rgba(255, 255, 255, 28);   // Crisp subtle white focus wash
+inline constexpr uint32_t kGlassBorder   = rgba(255, 255, 255, 28);   // Whisper-thin 1px hairline
+inline constexpr uint32_t kFocusRing     = rgba(244, 247, 252, 234);  // Pure white PS5 focus border
+inline constexpr uint32_t kSpecularTop   = rgba(255, 255, 255, 42);   // Crisp subtle glass rim light
+inline constexpr uint32_t kAccentPsBlue  = rgba(58, 114, 255, 255);   // Authentic PS5 Royal Blue accent
+inline constexpr uint32_t kAccentBlueSoft= rgba(118, 160, 255, 255);  // Soft atmospheric PS blue highlight
+inline constexpr uint32_t kAccentGold    = rgba(232, 184, 52, 255);   // Trophy / Favorite warm gold
+inline constexpr uint32_t kAccentAmber   = rgba(232, 184, 52, 255);   // Alias -> Trophy gold
+inline constexpr uint32_t kAccentCyan    = rgba(118, 160, 255, 255);  // Alias -> Soft PS blue
+inline constexpr uint32_t kAccentEmerald = rgba(72, 212, 146, 255);   // Verified / Save OK green
+inline constexpr uint32_t kAccentViolet  = rgba(132, 148, 255, 255);  // Refined indigo-blue
+inline constexpr uint32_t kAccentRose    = rgba(238, 92, 108, 255);   // Error / warning coral
+inline constexpr uint32_t kTextPrimary   = rgba(247, 249, 252, 255);  // Pure crisp white
+inline constexpr uint32_t kTextSecondary = rgba(188, 196, 210, 255);  // Clean light cool grey
+inline constexpr uint32_t kTextMuted     = rgba(130, 138, 154, 255);  // Subtle graphite grey
+// PlayStation face button glyph accents (used in live controller diagram)
+inline constexpr uint32_t kBtnCross      = rgba(110, 178, 255, 255);
+inline constexpr uint32_t kBtnCircle     = rgba(248, 112, 120, 255);
+inline constexpr uint32_t kBtnSquare     = rgba(224, 134, 224, 255);
+inline constexpr uint32_t kBtnTriangle   = rgba(86, 218, 164, 255);
 }  // namespace theme
 
 enum class ThemePreset : uint8_t {

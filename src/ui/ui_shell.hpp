@@ -4,6 +4,7 @@
 #include <cstdint>
 
 #include "core/config/game_config.hpp"
+#include "core/net/adhoc_hub.hpp"
 #include "platform/pal.hpp"
 #include "ui/ui_anim.hpp"
 #include "ui/ui_canvas.hpp"
@@ -14,10 +15,11 @@ namespace p5psp::ui {
 
 enum class ConsoleHub : uint8_t {
     Games       = 0u,
-    Saves       = 1u,
-    Multiplayer = 2u,
-    System      = 3u,
-    Count       = 4u,
+    Saves       = 1u,  // "Media"
+    Library     = 2u,  // "Library" (5th dedicated top tab — full 4-column grid + filters)
+    Multiplayer = 3u,  // "Network"
+    System      = 4u,  // "Settings"
+    Count       = 5u,
 };
 
 enum class LibraryFilter : uint8_t {
@@ -70,6 +72,18 @@ struct ShellScreenshotItem {
     uint32_t thumb_h = 0u;
 };
 
+struct ShellSaveStateItem {
+    bool occupied = false;
+    uint8_t slot_index = 0u;  // 0..4 (Slot 1..5)
+    char disc_id[32]{};
+    char game_title[64]{};
+    uint64_t vblank_count = 0u;
+    uint64_t file_size_bytes = 0u;
+    const uint32_t* thumb_rgba = nullptr;
+    uint32_t thumb_w = 0u;
+    uint32_t thumb_h = 0u;
+};
+
 struct ShellDiagnostics {
     bool memory_ready = false;
     bool mirror_ok = false;
@@ -79,6 +93,8 @@ struct ShellDiagnostics {
     bool hle_ge_ok = false;
     bool audio_ready = false;
     bool pad_connected = false;
+    bool rdna2_active = false;
+    bool frosted_blur_active = false;
     uint32_t worker_lanes = 1u;
     uint64_t bus_faults = 0u;
     uint32_t pad_buttons = 0u;
@@ -88,6 +104,33 @@ struct ShellDiagnostics {
     uint8_t pad_ry = 128u;
     uint8_t pad_l2 = 0u;
     uint8_t pad_r2 = 0u;
+    uint8_t pad_battery_bars = 3u;
+    bool pad_charging = false;
+    bool net_connected = false;
+    bool net_is_wifi = true;
+    uint8_t net_signal_percent = 100u;
+    char net_ip[24]{};
+    // Live Launcher / UI performance telemetry
+    uint32_t ui_gpu_bg_us = 0u;
+    uint32_t ui_cpu_us = 0u;
+    uint32_t ui_blit_us = 0u;
+    float ui_fps = 60.0f;
+    uint64_t ui_frame_count = 0u;
+    uint32_t audio_queued_frames = 0u;
+    // Last / Active PSP emulation session debug snapshot
+    char last_game_title[64]{};
+    char last_game_disc_id[32]{};
+    float last_emu_fps = 0.0f;
+    uint32_t last_emu_us = 0u;
+    uint32_t last_blit_us = 0u;
+    uint64_t last_ge_gpu_dispatches = 0u;
+    uint32_t last_ge_gpu_us = 0u;
+    uint32_t last_cycles_per_frame = 0u;
+    uint32_t last_compiled_blocks = 0u;
+    uint32_t last_unresolved_nids = 0u;
+    uint64_t last_session_frames = 0u;
+    uint8_t last_render_mode = 0u;
+    uint8_t last_display_shader = 0u;
     char gpu_probe_summary[192]{};
 
     [[nodiscard]] bool self_test_passed() const noexcept {
@@ -119,16 +162,49 @@ struct ShellSettings {
 enum class ShellActionKind : uint8_t {
     None = 0u,
     LaunchGame,
+    LaunchSaveState,
+    DeleteSaveState,
     RescanLibrary,
     ExportBackup,
     ImportBackup,
     DeleteScreenshot,
+    ExportDebugReport,
+    HubSetModeLan,
+    HubSetModeOnline,
+    HubHostRoom,
+    HubJoinRoom,
+    HubLeaveRoom,
+    HubRefreshRooms,
+    HubSetEndpoint,
+};
+
+struct ShellHubState {
+    static constexpr size_t kMaxVisibleRooms = 8u;
+    bool connected = false;
+    bool connecting = false;
+    bool online_mode = true;
+    uint32_t online_players = 0u;
+    uint32_t active_room_id = 0u;
+    uint8_t active_room_peers = 0u;
+    char active_room_disc[16]{};
+    char active_room_title[48]{};
+    char hub_host[32]{};
+    uint16_t hub_port = 27312u;
+    char local_mac[24]{};
+    char discord_link_code[12]{};
+    uint32_t packets_sent = 0u;
+    uint32_t packets_recv = 0u;
+    core::HubRoomInfo rooms[kMaxVisibleRooms]{};
+    size_t room_count = 0u;
 };
 
 struct ShellStepResult {
     ShellActionKind action = ShellActionKind::None;
     size_t game_index = 0u;
     size_t screenshot_index = 0u;
+    uint8_t state_slot = 0u;
+    uint32_t hub_room_id = 0u;
+    char hub_endpoint[32]{};
     bool need_pic1_refresh = false;
     bool need_snd0_load = false;
     bool favorite_toggled = false;
@@ -143,6 +219,7 @@ public:
     static constexpr size_t kMaxGames = 16u;
     static constexpr size_t kMaxSaves = 32u;
     static constexpr size_t kMaxScreenshots = 24u;
+    static constexpr size_t kMaxSaveStates = 5u;
 
     UiShell() = default;
 
@@ -151,6 +228,9 @@ public:
     void set_games(const ShellGameItem* items, size_t count) noexcept;
     void set_saves(const ShellSaveItem* items, size_t count) noexcept;
     void set_screenshots(const ShellScreenshotItem* items, size_t count) noexcept;
+    void set_save_states(const ShellSaveStateItem* items, size_t count) noexcept;
+    void set_avatar(const uint32_t* rgba, uint32_t w, uint32_t h) noexcept;
+    void set_hub_state(const ShellHubState& hub) noexcept { hub_state_ = hub; }
     void set_diagnostics(const ShellDiagnostics& diag) noexcept { diag_ = diag; }
 
     /// Supply current & previous full-bleed PIC1.PNG pointers + optional PIC0.PNG floating logo overlay.
@@ -180,17 +260,28 @@ public:
     void set_active_hub(ConsoleHub h) noexcept;
     [[nodiscard]] size_t selected_game() const noexcept { return selected_game_; }
     [[nodiscard]] LibraryFilter active_filter() const noexcept { return filter_; }
-    [[nodiscard]] bool in_grid_view() const noexcept { return grid_view_open_; }
+    [[nodiscard]] bool in_grid_view() const noexcept { return hub_ == ConsoleHub::Library || grid_view_open_; }
     [[nodiscard]] bool in_game_hub() const noexcept { return game_hub_open_; }
+    [[nodiscard]] bool in_tab_panel() const noexcept { return tab_panel_open_; }
+    [[nodiscard]] bool in_controller_test() const noexcept { return controller_test_active_; }
+    [[nodiscard]] bool in_options_menu() const noexcept { return game_drawer_open_; }
+    [[nodiscard]] bool in_debug_panel() const noexcept { return debug_panel_open_; }
+    [[nodiscard]] bool debug_hud_enabled() const noexcept { return debug_hud_enabled_; }
     [[nodiscard]] bool in_osk() const noexcept { return osk_open_; }
+    [[nodiscard]] bool in_search() const noexcept { return osk_open_ && osk_search_mode_; }
+    [[nodiscard]] const char* search_query() const noexcept { return search_query_; }
     [[nodiscard]] const ShellSettings& settings() const noexcept { return settings_; }
     [[nodiscard]] ShellSettings& settings_mut() noexcept { return settings_; }
     [[nodiscard]] bool in_boot_splash() const noexcept { return boot_frames_ > 0u; }
     [[nodiscard]] float time_sec() const noexcept { return time_sec_; }
     [[nodiscard]] uint8_t pic_fade_u8() const noexcept;
     [[nodiscard]] bool wants_pic_backdrop() const noexcept { return boot_frames_ == 0u && hub_ == ConsoleHub::Games; }
-    [[nodiscard]] bool wants_waves() const noexcept { return boot_frames_ > 0u || settings_.show_waves; }
-    [[nodiscard]] bool wants_frosted_glass() const noexcept { return settings_.frosted_glass; }
+    [[nodiscard]] bool wants_waves() const noexcept { return boot_frames_ > 0u || (settings_.show_waves && hub_ != ConsoleHub::Games); }
+    [[nodiscard]] bool wants_frosted_glass() const noexcept {
+        if (!settings_.frosted_glass) return false;
+        return tab_panel_open_ || controller_test_active_ || game_drawer_open_ || debug_panel_open_ ||
+               game_hub_open_ || grid_view_open_ || osk_open_ || toast_active_ || hub_ != ConsoleHub::Games;
+    }
 
     /// Live adaptive/theme uniforms for both PS5 RDNA2 backdrop shader & CPU fallback parity.
     [[nodiscard]] uint32_t active_accent1_rgb() const noexcept;
@@ -213,6 +304,9 @@ private:
     void draw_saves_hub(UiCanvas& canvas, const UiFontAtlas& font) const noexcept;
     void draw_multiplayer_hub(UiCanvas& canvas, const UiFontAtlas& font) const noexcept;
     void draw_system_hub(UiCanvas& canvas, const UiFontAtlas& font) const noexcept;
+    void draw_controller_test_modal(UiCanvas& canvas, const UiFontAtlas& font) const noexcept;
+    void draw_debug_panel(UiCanvas& canvas, const UiFontAtlas& font, const UiSoundscape* sfx) const noexcept;
+    void draw_live_debug_hud(UiCanvas& canvas, const UiFontAtlas& font, const UiSoundscape* sfx) const noexcept;
     void draw_dualsense_diagram(UiCanvas& canvas, const UiFontAtlas& font, int32_t x, int32_t y, int32_t w, int32_t h) const noexcept;
     void draw_osk_modal(UiCanvas& canvas, const UiFontAtlas& font) const noexcept;
     void draw_screenshot_lightbox(UiCanvas& canvas, const UiFontAtlas& font) const noexcept;
@@ -236,8 +330,19 @@ private:
     ShellSaveItem saves_[kMaxSaves]{};
     size_t save_count_ = 0u;
     size_t selected_save_ = 0u;
-    uint8_t saves_focus_col_ = 0u;   // 0=Memory Card list, 1=Right Panel (Backup or Gallery)
-    uint8_t saves_right_tab_ = 0u;   // 0=Backup & States, 1=Screenshots Gallery
+    uint8_t media_menu_idx_ = 0u;    // 0=Saved Data, 1=Captures Gallery, 2=USB Backup, 3=Save States
+    uint8_t media_backup_row_ = 0u;  // 0=Export, 1=Import
+    ShellSaveStateItem save_states_[kMaxSaveStates]{};
+    uint8_t selected_state_slot_ = 0u;
+
+    // Optional custom circular profile avatar (/download0/avatar.png)
+    const uint32_t* avatar_rgba_ = nullptr;
+    uint32_t avatar_w_ = 0u;
+    uint32_t avatar_h_ = 0u;
+
+    // Live Triangle Search filter
+    char search_query_[24]{};
+    bool osk_search_mode_ = false;
 
     ShellScreenshotItem screenshots_[kMaxScreenshots]{};
     size_t screenshot_count_ = 0u;
@@ -250,24 +355,33 @@ private:
     bool game_hub_open_ = false;     // Layer 1: Dedicated Per-Game Hub (Down scroll)
     uint8_t game_hub_card_ = 0u;     // 0=Overview, 1=Enhancements, 2=Saves & Captures
     uint8_t game_hub_row_ = 0u;      // Inner row inside active Game Hub card
-    bool grid_view_open_ = false;    // 4-Column Frosted-Glass Library Grid View
-    bool game_drawer_open_ = false;
-    uint8_t game_drawer_row_ = 0u;   // 0..6
+    bool grid_view_open_ = false;    // 4-Column Library Grid View
+    bool game_drawer_open_ = false;  // PS5-style Options context menu
+    uint8_t options_page_ = 0u;      // 0=Root Options, 1=Game Settings, 2=Console Settings
+    uint8_t game_drawer_row_ = 0u;   // Active row in current Options page
+    bool tab_panel_open_ = false;    // Media / Network / Settings open only once selected (X)
+    bool debug_panel_open_ = false;  // Custom Emulator Debug Console modal
+    uint8_t debug_tab_ = 0u;         // 0=Overview/Perf, 1=Emulation Session, 2=Live Log Console
+    uint8_t debug_log_scroll_ = 0u;
+    bool debug_hud_enabled_ = false; // Toggleable live UI perf/debug bar in top-left
     core::GameConfig active_game_cfg_{};
 
     // System hub focus (6 categories)
     uint8_t sys_category_ = 0u;      // 0..5
     uint8_t sys_item_ = 0u;
-    bool sys_focus_right_ = false;
+    bool controller_test_active_ = false;
+    uint16_t controller_test_exit_hold_ = 0u;
 
     // Multiplayer hub & On-Screen Keyboard (OSK)
-    uint8_t mp_mode_ = 0u;           // 0=Local LAN, 1=Online PRO
-    uint8_t mp_focus_ = 0u;          // 0=Lobbies, 1=Edit Nickname
+    ShellHubState hub_state_{};
+    uint8_t net_menu_idx_ = 0u;      // 0=Player Profile, 1=Local LAN, 2=Online Hub
+    uint8_t net_room_cursor_ = 0u;   // 0=Host New Room, 1..N=Discovered Rooms
     bool osk_open_ = false;
+    bool osk_hub_mode_ = false;      // true when editing Hub Server IP:Port
     uint8_t osk_row_ = 0u;           // 0..3
     uint8_t osk_col_ = 0u;           // 0..9
     bool osk_upper_ = true;
-    char osk_buf_[24]{};
+    char osk_buf_[28]{};
 
     // Backdrop crossfade & PIC0 logo state
     const uint32_t* pic_curr_ = nullptr;

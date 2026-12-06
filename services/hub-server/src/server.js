@@ -1,0 +1,545 @@
+import http from 'node:http';
+import net from 'node:net';
+import dgram from 'node:dgram';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { HubStore } from './store.js';
+import {
+  HEADER_SIZE,
+  Opcode,
+  decodeAdhocData,
+  decodeHeader,
+  decodeHello,
+  decodeJoinOrHost,
+  encodeHelloAck,
+  encodeRoomJoined,
+  encodeRoomList,
+} from './adhoc_protocol.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+const MIME_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.png': 'image/png',
+  '.svg': 'image/svg+xml',
+  '.ico': 'image/x-icon',
+  '.ffpfsc': 'application/octet-stream',
+};
+
+export function createP5PspHubServer(options = {}) {
+  const httpPort = options.httpPort ?? Number(process.env.PORT || 8080);
+  const hubPort = options.hubPort ?? Number(process.env.HUB_PORT || 27312);
+  const host = options.host ?? (process.env.BIND_HOST || '0.0.0.0');
+  const apiSecret = options.apiSecret ?? (process.env.HUB_API_SECRET || 'p5psp-dev-secret');
+  const discordInviteUrl = options.discordInviteUrl ?? (process.env.DISCORD_INVITE_URL || 'https://discord.gg/p5psp');
+  const discordWebhookUrl = options.discordWebhookUrl ?? (process.env.DISCORD_LOBBY_WEBHOOK_URL || '');
+  const websiteDir = options.websiteDir ?? (process.env.WEBSITE_DIR || path.resolve(__dirname, '../../website'));
+  const distDir = options.distDir ?? (process.env.DIST_DIR || path.resolve(__dirname, '../../../dist'));
+  const dataDir = options.dataDir ?? (process.env.DATA_DIR || path.resolve(__dirname, '../data'));
+
+  const store = new HubStore(dataDir);
+  const startedAt = Date.now();
+
+  // Active PS5 / Emulator TCP clients and Multiplayer Rooms
+  const clients = new Map(); // clientId -> { id, socket, mac, macBytes, nickname, discId, gameTitle, roomId, linkCode, udpEndpoint, lastSeen }
+  const rooms = new Map(); // roomId -> { id, discId, gameTitle, hostNick, maxPlayers, createdAt, players: [client] }
+  const sseClients = new Set();
+  let nextClientId = 1;
+  let nextRoomId = 1;
+  let totalRelayedPackets = 0;
+
+  function publicRoomSummary(room) {
+    return {
+      id: room.id,
+      discId: room.discId,
+      gameTitle: room.gameTitle,
+      hostNick: room.hostNick,
+      playerCount: room.players.length,
+      maxPlayers: room.maxPlayers,
+      players: room.players.map((p) => ({ nickname: p.nickname, mac: p.mac })),
+      createdAt: room.createdAt,
+    };
+  }
+
+  function getStatusSnapshot() {
+    return {
+      service: 'P5PSP Online Hub',
+      version: '1.0.0',
+      uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
+      hubPort,
+      onlinePlayers: clients.size,
+      activeRooms: rooms.size,
+      totalRelayedPackets,
+      linkedDiscordUsers: Object.keys(store.linkedProfiles).length,
+      downloads: store.downloadCount,
+      discordInviteUrl,
+      rooms: Array.from(rooms.values()).map(publicRoomSummary),
+    };
+  }
+
+  function broadcastSse(eventName, payload) {
+    const frame = `event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`;
+    for (const res of sseClients) {
+      try {
+        res.write(frame);
+      } catch {
+        sseClients.delete(res);
+      }
+    }
+  }
+
+  async function postDiscordWebhook(title, description, color = 0x3a72ff) {
+    if (!discordWebhookUrl) return;
+    try {
+      await fetch(discordWebhookUrl, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          embeds: [{
+            title,
+            description,
+            color,
+            timestamp: new Date().toISOString(),
+            footer: { text: 'P5PSP Live Multiplayer Hub' },
+          }],
+        }),
+      });
+    } catch {
+      // Non-fatal if Discord webhook is unreachable
+    }
+  }
+
+  function leaveCurrentRoom(client) {
+    if (!client.roomId) return;
+    const room = rooms.get(client.roomId);
+    client.roomId = 0;
+    if (!room) return;
+    room.players = room.players.filter((p) => p.id !== client.id);
+    if (room.players.length === 0) {
+      rooms.delete(room.id);
+      broadcastSse('room_closed', { roomId: room.id, discId: room.discId });
+    } else {
+      room.hostNick = room.players[0].nickname;
+      const pkt = encodeRoomJoined(room);
+      for (const peer of room.players) {
+        if (!peer.socket.destroyed) peer.socket.write(pkt);
+      }
+      broadcastSse('room_updated', publicRoomSummary(room));
+    }
+    broadcastSse('status', getStatusSnapshot());
+  }
+
+  function handleClientPacket(client, opcode, payload) {
+    client.lastSeen = Date.now();
+
+    if (opcode === Opcode.HELLO) {
+      const hello = decodeHello(payload);
+      if (!hello) return;
+      client.mac = hello.mac;
+      client.macBytes = hello.macBytes;
+      client.nickname = hello.nickname;
+      client.discId = hello.discId;
+      client.gameTitle = hello.gameTitle;
+      if (!client.linkCode) {
+        client.linkCode = store.issueLinkCode(client.nickname, client.mac);
+      }
+      client.socket.write(encodeHelloAck({
+        onlinePlayers: clients.size,
+        activeRooms: rooms.size,
+        uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
+        linkCode: client.linkCode,
+      }));
+      broadcastSse('status', getStatusSnapshot());
+      return;
+    }
+
+    if (opcode === Opcode.LIST_ROOMS) {
+      const filter = payload.length >= 16
+        ? payload.subarray(0, 16).toString('utf8').replace(/\0.*$/, '').trim().toUpperCase()
+        : '';
+      const matched = Array.from(rooms.values()).filter((r) => !filter || r.discId.toUpperCase() === filter);
+      client.socket.write(encodeRoomList(matched));
+      return;
+    }
+
+    if (opcode === Opcode.JOIN_OR_HOST_ROOM) {
+      const req = decodeJoinOrHost(payload);
+      if (!req) return;
+      leaveCurrentRoom(client);
+
+      let room = null;
+      if (req.roomId > 0 && rooms.has(req.roomId)) {
+        const candidate = rooms.get(req.roomId);
+        if (candidate.players.length < candidate.maxPlayers) room = candidate;
+      }
+      if (!room) {
+        // Auto-match existing open room for same Disc ID if roomId == 0 and one has space
+        for (const r of rooms.values()) {
+          if (r.discId.toUpperCase() === req.discId.toUpperCase() && r.players.length < r.maxPlayers) {
+            room = r;
+            break;
+          }
+        }
+      }
+      const created = !room;
+      if (!room) {
+        room = {
+          id: nextRoomId++,
+          discId: req.discId,
+          gameTitle: req.gameTitle,
+          hostNick: client.nickname || 'Player',
+          maxPlayers: req.maxPlayers || 4,
+          createdAt: new Date().toISOString(),
+          players: [],
+        };
+        rooms.set(room.id, room);
+      }
+
+      room.players.push(client);
+      client.roomId = room.id;
+
+      const joinedPkt = encodeRoomJoined(room);
+      for (const peer of room.players) {
+        if (!peer.socket.destroyed) peer.socket.write(joinedPkt);
+      }
+
+      const summary = publicRoomSummary(room);
+      broadcastSse(created ? 'room_created' : 'room_updated', summary);
+      broadcastSse('status', getStatusSnapshot());
+      if (created) {
+        void postDiscordWebhook(
+          `New PS5 Lobby Open — ${room.gameTitle}`,
+          `**Host:** ${room.hostNick}\n**Disc ID:** \`${room.discId}\`\n**Players:** ${room.players.length}/${room.maxPlayers}\nLaunch **P5PSP → Network → Online Hub** to join!`
+        );
+      }
+      return;
+    }
+
+    if (opcode === Opcode.LEAVE_ROOM) {
+      leaveCurrentRoom(client);
+      return;
+    }
+
+    if (opcode === Opcode.ADHOC_DATA) {
+      const frame = decodeAdhocData(payload);
+      if (!frame) return;
+      const room = rooms.get(frame.roomId || client.roomId);
+      if (!room) return;
+      const isBroadcast = frame.dstMac === 'FF:FF:FF:FF:FF:FF';
+      const rawPacket = Buffer.alloc(HEADER_SIZE + payload.length);
+      rawPacket.writeUInt32LE(0x484e3550, 0);
+      rawPacket.writeUInt8(1, 4);
+      rawPacket.writeUInt8(Opcode.ADHOC_DATA, 5);
+      rawPacket.writeUInt16LE(payload.length, 6);
+      payload.copy(rawPacket, HEADER_SIZE);
+
+      for (const peer of room.players) {
+        if (peer.id === client.id) continue;
+        if (!isBroadcast && peer.mac !== frame.dstMac) continue;
+        if (peer.udpEndpoint) {
+          udpServer.send(rawPacket, peer.udpEndpoint.port, peer.udpEndpoint.address);
+        } else if (!peer.socket.destroyed) {
+          peer.socket.write(rawPacket);
+        }
+        totalRelayedPackets++;
+      }
+    }
+  }
+
+  // 1. TCP Control & Lobby Server (port 27312)
+  const tcpServer = net.createServer((socket) => {
+    socket.setNoDelay(true);
+    const client = {
+      id: nextClientId++,
+      socket,
+      mac: `02:P5:50:00:00:${(nextClientId & 0xff).toString(16).padStart(2, '0').toUpperCase()}`,
+      macBytes: Buffer.from([0x02, 0x50, 0x55, 0x00, 0x00, nextClientId & 0xff]),
+      nickname: 'PS5_Player',
+      discId: '',
+      gameTitle: '',
+      roomId: 0,
+      linkCode: null,
+      udpEndpoint: null,
+      lastSeen: Date.now(),
+      rxBuf: Buffer.alloc(0),
+    };
+    clients.set(client.id, client);
+
+    socket.on('data', (chunk) => {
+      client.rxBuf = Buffer.concat([client.rxBuf, chunk]);
+      while (client.rxBuf.length >= HEADER_SIZE) {
+        const hdr = decodeHeader(client.rxBuf, 0);
+        if (!hdr || hdr.invalid || hdr.payloadLen > 8192) {
+          socket.destroy();
+          return;
+        }
+        const total = HEADER_SIZE + hdr.payloadLen;
+        if (client.rxBuf.length < total) break;
+        const payload = client.rxBuf.subarray(HEADER_SIZE, total);
+        client.rxBuf = client.rxBuf.subarray(total);
+        handleClientPacket(client, hdr.opcode, payload);
+      }
+    });
+
+    const cleanup = () => {
+      leaveCurrentRoom(client);
+      clients.delete(client.id);
+      broadcastSse('status', getStatusSnapshot());
+    };
+    socket.on('close', cleanup);
+    socket.on('error', cleanup);
+  });
+
+  // 2. UDP Low-Latency Ad-Hoc Frame Relay (port 27312)
+  const udpServer = dgram.createSocket('udp4');
+  udpServer.on('message', (msg, rinfo) => {
+    const hdr = decodeHeader(msg, 0);
+    if (!hdr || hdr.invalid || msg.length < HEADER_SIZE + hdr.payloadLen) return;
+    const payload = msg.subarray(HEADER_SIZE, HEADER_SIZE + hdr.payloadLen);
+
+    if (hdr.opcode === Opcode.ADHOC_DATA) {
+      const frame = decodeAdhocData(payload);
+      if (!frame) return;
+      // Associate sender's UDP endpoint by MAC for low-latency return routing
+      for (const c of clients.values()) {
+        if (c.mac === frame.srcMac) {
+          c.udpEndpoint = { address: rinfo.address, port: rinfo.port };
+          break;
+        }
+      }
+      const room = rooms.get(frame.roomId);
+      if (!room) return;
+      const isBroadcast = frame.dstMac === 'FF:FF:FF:FF:FF:FF';
+      for (const peer of room.players) {
+        if (peer.mac === frame.srcMac) continue;
+        if (!isBroadcast && peer.mac !== frame.dstMac) continue;
+        if (peer.udpEndpoint) {
+          udpServer.send(msg, peer.udpEndpoint.port, peer.udpEndpoint.address);
+          totalRelayedPackets++;
+        } else if (!peer.socket.destroyed) {
+          peer.socket.write(msg);
+          totalRelayedPackets++;
+        }
+      }
+    }
+  });
+
+  // 3. HTTP REST API + Live SSE Stream + Official Website Server (port 8080)
+  function sendJson(res, status, data) {
+    const body = JSON.stringify(data);
+    res.writeHead(status, {
+      'content-type': 'application/json; charset=utf-8',
+      'access-control-allow-origin': '*',
+      'cache-control': 'no-store',
+    });
+    res.end(body);
+  }
+
+  function readJsonBody(req) {
+    return new Promise((resolve, reject) => {
+      let raw = '';
+      req.on('data', (chunk) => {
+        raw += chunk;
+        if (raw.length > 65536) {
+          reject(new Error('Body too large'));
+          req.destroy();
+        }
+      });
+      req.on('end', () => {
+        try {
+          resolve(raw ? JSON.parse(raw) : {});
+        } catch (err) {
+          reject(err);
+        }
+      });
+      req.on('error', reject);
+    });
+  }
+
+  function checkAuth(req) {
+    const tok = req.headers['x-p5psp-secret'] || '';
+    return tok === apiSecret;
+  }
+
+  const httpServer = http.createServer(async (req, res) => {
+    const urlObj = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+    const pathname = urlObj.pathname;
+
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204, {
+        'access-control-allow-origin': '*',
+        'access-control-allow-methods': 'GET, POST, DELETE, OPTIONS',
+        'access-control-allow-headers': 'content-type, x-p5psp-secret',
+      });
+      res.end();
+      return;
+    }
+
+    // REST API Endpoints
+    if (pathname === '/api/status' && req.method === 'GET') {
+      return sendJson(res, 200, getStatusSnapshot());
+    }
+    if (pathname === '/api/lobbies' && req.method === 'GET') {
+      return sendJson(res, 200, {
+        rooms: Array.from(rooms.values()).map(publicRoomSummary),
+        onlinePlayers: clients.size,
+      });
+    }
+    if (pathname === '/api/compat' && req.method === 'GET') {
+      const q = (urlObj.searchParams.get('q') || '').trim().toLowerCase();
+      const status = (urlObj.searchParams.get('status') || '').trim().toLowerCase();
+      const filtered = store.compat.filter((g) => {
+        const matchQ = !q || g.title.toLowerCase().includes(q) || g.discId.toLowerCase().includes(q);
+        const matchS = !status || status === 'all' || g.status.toLowerCase() === status;
+        return matchQ && matchS;
+      });
+      return sendJson(res, 200, { total: filtered.length, games: filtered });
+    }
+    if (pathname === '/api/compat' && req.method === 'POST') {
+      if (!checkAuth(req)) return sendJson(res, 401, { error: 'Unauthorized' });
+      try {
+        const body = await readJsonBody(req);
+        const saved = store.upsertCompat(body);
+        if (!saved) return sendJson(res, 400, { error: 'discId required' });
+        broadcastSse('compat_updated', saved);
+        return sendJson(res, 200, saved);
+      } catch {
+        return sendJson(res, 400, { error: 'Invalid JSON' });
+      }
+    }
+    if (pathname === '/api/releases' && req.method === 'GET') {
+      const hasPkg = fs.existsSync(path.join(distDir, 'PPSA99201.ffpfsc'));
+      return sendJson(res, 200, {
+        downloads: store.downloadCount,
+        packageAvailable: hasPkg,
+        downloadUrl: '/downloads/PPSA99201.ffpfsc',
+        releases: store.releases,
+      });
+    }
+    if (pathname === '/api/discord/link' && req.method === 'POST') {
+      if (!checkAuth(req)) return sendJson(res, 401, { error: 'Unauthorized' });
+      try {
+        const body = await readJsonBody(req);
+        const linked = store.claimLinkCode(body.code, body.discordUserId, body.discordTag);
+        if (!linked) return sendJson(res, 404, { error: 'Invalid or expired PS5 link code' });
+        broadcastSse('status', getStatusSnapshot());
+        return sendJson(res, 200, { ok: true, linked });
+      } catch {
+        return sendJson(res, 400, { error: 'Invalid JSON' });
+      }
+    }
+    if (pathname === '/api/modlogs' && req.method === 'GET') {
+      if (!checkAuth(req)) return sendJson(res, 401, { error: 'Unauthorized' });
+      const userId = urlObj.searchParams.get('userId');
+      if (userId) return sendJson(res, 200, { warnings: store.getWarnings(userId) });
+      return sendJson(res, 200, { logs: store.modLogs.slice(-50).reverse() });
+    }
+    if (pathname === '/api/modlogs' && req.method === 'POST') {
+      if (!checkAuth(req)) return sendJson(res, 401, { error: 'Unauthorized' });
+      try {
+        const body = await readJsonBody(req);
+        if (body.action === 'clearwarns' && body.targetId) {
+          const cleared = store.clearWarnings(body.targetId);
+          return sendJson(res, 200, { ok: true, cleared });
+        }
+        const rec = store.addModLog(body);
+        return sendJson(res, 200, { ok: true, record: rec, totalWarnings: store.getWarnings(body.targetId).length });
+      } catch {
+        return sendJson(res, 400, { error: 'Invalid JSON' });
+      }
+    }
+    if (pathname === '/api/events' && req.method === 'GET') {
+      res.writeHead(200, {
+        'content-type': 'text/event-stream; charset=utf-8',
+        'cache-control': 'no-cache',
+        connection: 'keep-alive',
+        'access-control-allow-origin': '*',
+      });
+      res.write(`event: status\ndata: ${JSON.stringify(getStatusSnapshot())}\n\n`);
+      sseClients.add(res);
+      req.on('close', () => sseClients.delete(res));
+      return;
+    }
+
+    // Serve latest built PS5 .ffpfsc package directly from Website Download button!
+    if (pathname === '/downloads/PPSA99201.ffpfsc' && req.method === 'GET') {
+      const pkgPath = path.join(distDir, 'PPSA99201.ffpfsc');
+      if (!fs.existsSync(pkgPath)) {
+        return sendJson(res, 404, { error: 'PPSA99201.ffpfsc not built yet (run bash ps5/tools/package_ps5.sh ffpfsc)' });
+      }
+      store.downloadCount++;
+      store.save();
+      const stat = fs.statSync(pkgPath);
+      res.writeHead(200, {
+        'content-type': 'application/octet-stream',
+        'content-length': stat.size,
+        'content-disposition': 'attachment; filename="PPSA99201.ffpfsc"',
+      });
+      fs.createReadStream(pkgPath).pipe(res);
+      return;
+    }
+
+    // Static Website Files
+    const relPath = pathname === '/' ? '/index.html' : pathname;
+    const resolved = path.resolve(websiteDir, '.' + relPath);
+    if (!resolved.startsWith(path.resolve(websiteDir))) {
+      res.writeHead(403);
+      res.end('Forbidden');
+      return;
+    }
+    if (fs.existsSync(resolved) && fs.statSync(resolved).isFile()) {
+      const ext = path.extname(resolved).toLowerCase();
+      res.writeHead(200, { 'content-type': MIME_TYPES[ext] || 'application/octet-stream' });
+      fs.createReadStream(resolved).pipe(res);
+      return;
+    }
+    res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
+    res.end('Not found');
+  });
+
+  // Periodic stale client pruning (90s idle timeout)
+  const pruneTimer = setInterval(() => {
+    const cutoff = Date.now() - 90000;
+    for (const c of clients.values()) {
+      if (c.lastSeen < cutoff) c.socket.destroy();
+    }
+  }, 30000);
+  pruneTimer.unref();
+
+  return {
+    store,
+    async start() {
+      await new Promise((resolve) => tcpServer.listen(hubPort, host, resolve));
+      await new Promise((resolve) => udpServer.bind(hubPort, host, resolve));
+      await new Promise((resolve) => httpServer.listen(httpPort, host, resolve));
+      return {
+        httpPort: httpServer.address().port,
+        hubPort: tcpServer.address().port,
+      };
+    },
+    async stop() {
+      clearInterval(pruneTimer);
+      for (const res of sseClients) res.end();
+      sseClients.clear();
+      for (const c of clients.values()) c.socket.destroy();
+      await Promise.all([
+        new Promise((r) => httpServer.close(r)),
+        new Promise((r) => tcpServer.close(r)),
+        new Promise((r) => udpServer.close(r)),
+      ]);
+    },
+  };
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const srv = createP5PspHubServer();
+  srv.start().then(({ httpPort, hubPort }) => {
+    console.log(`[P5PSP Hub] Website & API listening on http://0.0.0.0:${httpPort}`);
+    console.log(`[P5PSP Hub] Binary Ad-Hoc TCP + UDP Relay listening on 0.0.0.0:${hubPort}`);
+  });
+}

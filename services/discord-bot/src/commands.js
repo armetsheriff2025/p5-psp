@@ -1,0 +1,344 @@
+import {
+  ChannelType,
+  EmbedBuilder,
+  PermissionFlagsBits,
+  SlashCommandBuilder,
+} from 'discord.js';
+import { provisionP5PspServer } from './server_blueprint.js';
+
+export const SLASH_COMMANDS = [
+  // --- Hub & Community ---
+  new SlashCommandBuilder()
+    .setName('lobbies')
+    .setDescription('List all live PS5 Ad-Hoc multiplayer rooms on the P5PSP Hub'),
+
+  new SlashCommandBuilder()
+    .setName('status')
+    .setDescription('Check P5PSP Online Hub status, online players, and relayed packet telemetry'),
+
+  new SlashCommandBuilder()
+    .setName('compat')
+    .setDescription('Search the P5PSP Game Compatibility database')
+    .addStringOption((opt) => opt.setName('query').setDescription('Game title or Disc ID (e.g. ULUS10582)').setRequired(true)),
+
+  new SlashCommandBuilder()
+    .setName('link-ps5')
+    .setDescription('Link your PS5 console using the 6-char code from Network -> Player Profile')
+    .addStringOption((opt) => opt.setName('code').setDescription('6-character Discord Link Code shown on your PS5').setRequired(true)),
+
+  new SlashCommandBuilder()
+    .setName('setup-server')
+    .setDescription('Provision all official P5PSP roles, categories, channels, permissions, and rules')
+    .setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
+
+  // --- Moderation Suite ---
+  new SlashCommandBuilder()
+    .setName('warn')
+    .setDescription('Issue a logged warning to a member')
+    .setDefaultMemberPermissions(PermissionFlagsBits.ModerateMembers)
+    .addUserOption((opt) => opt.setName('user').setDescription('Member to warn').setRequired(true))
+    .addStringOption((opt) => opt.setName('reason').setDescription('Reason for warning').setRequired(true)),
+
+  new SlashCommandBuilder()
+    .setName('warnings')
+    .setDescription('View logged warnings for a member')
+    .setDefaultMemberPermissions(PermissionFlagsBits.ModerateMembers)
+    .addUserOption((opt) => opt.setName('user').setDescription('Member to inspect').setRequired(true)),
+
+  new SlashCommandBuilder()
+    .setName('clearwarns')
+    .setDescription('Clear all warnings for a member')
+    .setDefaultMemberPermissions(PermissionFlagsBits.ModerateMembers)
+    .addUserOption((opt) => opt.setName('user').setDescription('Member to clear').setRequired(true)),
+
+  new SlashCommandBuilder()
+    .setName('timeout')
+    .setDescription('Timeout (mute) a member for a number of minutes')
+    .setDefaultMemberPermissions(PermissionFlagsBits.ModerateMembers)
+    .addUserOption((opt) => opt.setName('user').setDescription('Member to timeout').setRequired(true))
+    .addIntegerOption((opt) => opt.setName('minutes').setDescription('Duration in minutes (1-40320)').setMinValue(1).setMaxValue(40320).setRequired(true))
+    .addStringOption((opt) => opt.setName('reason').setDescription('Reason for timeout').setRequired(false)),
+
+  new SlashCommandBuilder()
+    .setName('kick')
+    .setDescription('Kick a member from the server')
+    .setDefaultMemberPermissions(PermissionFlagsBits.KickMembers)
+    .addUserOption((opt) => opt.setName('user').setDescription('Member to kick').setRequired(true))
+    .addStringOption((opt) => opt.setName('reason').setDescription('Reason for kick').setRequired(false)),
+
+  new SlashCommandBuilder()
+    .setName('ban')
+    .setDescription('Ban a member from the server')
+    .setDefaultMemberPermissions(PermissionFlagsBits.BanMembers)
+    .addUserOption((opt) => opt.setName('user').setDescription('Member to ban').setRequired(true))
+    .addStringOption((opt) => opt.setName('reason').setDescription('Reason for ban').setRequired(false)),
+
+  new SlashCommandBuilder()
+    .setName('unban')
+    .setDescription('Unban a user by Discord User ID')
+    .setDefaultMemberPermissions(PermissionFlagsBits.BanMembers)
+    .addStringOption((opt) => opt.setName('userid').setDescription('Discord User ID to unban').setRequired(true)),
+
+  new SlashCommandBuilder()
+    .setName('purge')
+    .setDescription('Bulk-delete recent messages in this channel (1-100)')
+    .setDefaultMemberPermissions(PermissionFlagsBits.ManageMessages)
+    .addIntegerOption((opt) => opt.setName('count').setDescription('Number of messages to delete').setMinValue(1).setMaxValue(100).setRequired(true)),
+
+  new SlashCommandBuilder()
+    .setName('lock')
+    .setDescription('Lock the current text channel for @everyone')
+    .setDefaultMemberPermissions(PermissionFlagsBits.ManageChannels),
+
+  new SlashCommandBuilder()
+    .setName('unlock')
+    .setDescription('Unlock the current text channel for @everyone')
+    .setDefaultMemberPermissions(PermissionFlagsBits.ManageChannels),
+
+  new SlashCommandBuilder()
+    .setName('slowmode')
+    .setDescription('Set channel slowmode in seconds (0 to disable)')
+    .setDefaultMemberPermissions(PermissionFlagsBits.ManageChannels)
+    .addIntegerOption((opt) => opt.setName('seconds').setDescription('Slowmode interval (0-21600)').setMinValue(0).setMaxValue(21600).setRequired(true)),
+
+  new SlashCommandBuilder()
+    .setName('modlog')
+    .setDescription('Show recent moderation audit log entries from the Hub')
+    .setDefaultMemberPermissions(PermissionFlagsBits.ModerateMembers),
+].map((cmd) => cmd.toJSON());
+
+export async function logModAction({ guild, hubApi, action, targetId, targetTag, moderatorTag, reason }) {
+  await hubApi('/api/modlogs', {
+    method: 'POST',
+    body: { action, targetId, targetTag, moderator: moderatorTag, reason },
+  }).catch(() => {});
+
+  if (!guild) return;
+  const modCh = guild.channels.cache.find((c) => c.type === ChannelType.GuildText && c.name === 'mod-logs');
+  if (!modCh) return;
+
+  const embed = new EmbedBuilder()
+    .setTitle(`Moderation: ${action.toUpperCase()}`)
+    .setColor(action === 'ban' ? 0xef4444 : action === 'kick' ? 0xf97316 : action === 'timeout' ? 0xfbbf24 : 0x3a72ff)
+    .addFields(
+      { name: 'Target', value: targetTag ? `${targetTag} (\`${targetId || 'n/a'}\`)` : `\`${targetId || 'channel'}\``, inline: true },
+      { name: 'Moderator', value: moderatorTag || 'Auto-Mod', inline: true },
+      { name: 'Reason', value: reason || 'No reason provided' }
+    )
+    .setTimestamp();
+
+  await modCh.send({ embeds: [embed] }).catch(() => {});
+}
+
+export async function handleSlashCommand(interaction, { hubApi, autoMod }) {
+  const { commandName, guild } = interaction;
+
+  // --- Hub & Community ---
+  if (commandName === 'lobbies') {
+    await interaction.deferReply();
+    const data = await hubApi('/api/lobbies');
+    const rooms = data.rooms || [];
+    const embed = new EmbedBuilder()
+      .setTitle('P5PSP Live Ad-Hoc Lobbies')
+      .setColor(0x3a72ff)
+      .setDescription(
+        rooms.length === 0
+          ? `No active rooms right now (${data.onlinePlayers || 0} PS5 consoles connected).\nOpen **P5PSP -> Network -> Online Hub** to host one!`
+          : `**${rooms.length} Active Room(s)** | **${data.onlinePlayers || 0} PS5 Consoles Online**`
+      )
+      .setTimestamp();
+
+    for (const r of rooms.slice(0, 10)) {
+      const players = (r.players || []).map((p) => p.nickname).join(', ') || r.hostNick;
+      embed.addFields({
+        name: `${r.gameTitle} [${r.discId}] — ${r.playerCount}/${r.maxPlayers}`,
+        value: `Host: **${r.hostNick}** | Room #${r.id}\nPlayers: ${players}`,
+      });
+    }
+    return interaction.editReply({ embeds: [embed] });
+  }
+
+  if (commandName === 'status') {
+    await interaction.deferReply();
+    const s = await hubApi('/api/status');
+    const embed = new EmbedBuilder()
+      .setTitle('P5PSP Online Hub Telemetry')
+      .setColor(0x34d399)
+      .addFields(
+        { name: 'Online Consoles', value: String(s.onlinePlayers ?? 0), inline: true },
+        { name: 'Active Rooms', value: String(s.activeRooms ?? 0), inline: true },
+        { name: 'Ad-Hoc Port', value: `TCP/UDP ${s.hubPort ?? 27312}`, inline: true },
+        { name: 'Relayed Packets', value: String(s.totalRelayedPackets ?? 0), inline: true },
+        { name: 'Linked PS5s', value: String(s.linkedDiscordUsers ?? 0), inline: true },
+        { name: 'Downloads', value: String(s.downloads ?? 0), inline: true }
+      )
+      .setFooter({ text: `Uptime: ${s.uptimeSec ?? 0}s | Protocol P5NH v1` })
+      .setTimestamp();
+    return interaction.editReply({ embeds: [embed] });
+  }
+
+  if (commandName === 'compat') {
+    await interaction.deferReply();
+    const q = interaction.options.getString('query', true);
+    const data = await hubApi(`/api/compat?q=${encodeURIComponent(q)}`);
+    const games = data.games || [];
+    if (games.length === 0) {
+      return interaction.editReply(`No compatibility entries matched \`${q}\`.`);
+    }
+    const embed = new EmbedBuilder()
+      .setTitle(`Compatibility Results for "${q}"`)
+      .setColor(0x3a72ff);
+    for (const g of games.slice(0, 6)) {
+      embed.addFields({
+        name: `${g.title} (\`${g.discId}\`) — ${g.status}`,
+        value: `**FPS:** ${g.fps} | **Multiplayer:** ${g.multiplayer}\n${g.notes}`,
+      });
+    }
+    return interaction.editReply({ embeds: [embed] });
+  }
+
+  if (commandName === 'link-ps5') {
+    await interaction.deferReply({ ephemeral: true });
+    const code = interaction.options.getString('code', true).trim().toUpperCase();
+    try {
+      const res = await hubApi('/api/discord/link', {
+        method: 'POST',
+        body: {
+          code,
+          discordUserId: interaction.user.id,
+          discordTag: interaction.user.tag,
+        },
+      });
+      // Grant PS5 Player role if present
+      if (guild && interaction.member) {
+        const role = guild.roles.cache.find((r) => r.name.toLowerCase() === 'ps5 player');
+        if (role && 'roles' in interaction.member) {
+          await interaction.member.roles.add(role).catch(() => {});
+        }
+      }
+      return interaction.editReply(
+        `PS5 console linked! Profile **${res.linked.nickname}** (\`${res.linked.mac}\`) is now connected to your Discord account and the **PS5 Player** role has been granted.`
+      );
+    } catch (err) {
+      return interaction.editReply(`Link failed: ${err.message}. Check your 6-char code in **P5PSP -> Network -> Player Profile**.`);
+    }
+  }
+
+  if (commandName === 'setup-server') {
+    if (!guild) return interaction.reply({ content: 'Run this inside a Discord server.', ephemeral: true });
+    await interaction.deferReply({ ephemeral: true });
+    const result = await provisionP5PspServer(guild);
+    return interaction.editReply(
+      `P5PSP Server Blueprint applied!\n**Roles created (${result.createdRoles.length}):** ${result.createdRoles.join(', ') || 'All already existed'}\n**Channels created (${result.createdChannels.length}):** ${result.createdChannels.join(', ') || 'All already existed'}`
+    );
+  }
+
+  // --- Moderation Suite ---
+  if (commandName === 'warn') {
+    const user = interaction.options.getUser('user', true);
+    const reason = interaction.options.getString('reason', true);
+    const res = await hubApi('/api/modlogs', {
+      method: 'POST',
+      body: {
+        action: 'warn',
+        targetId: user.id,
+        targetTag: user.tag,
+        moderator: interaction.user.tag,
+        reason,
+      },
+    });
+    await logModAction({
+      guild,
+      hubApi: async () => {},
+      action: 'warn',
+      targetId: user.id,
+      targetTag: user.tag,
+      moderatorTag: interaction.user.tag,
+      reason,
+    });
+    return interaction.reply({ content: `Warned **${user.tag}** (Total warnings: **${res.totalWarnings}**). Reason: ${reason}` });
+  }
+
+  if (commandName === 'warnings') {
+    const user = interaction.options.getUser('user', true);
+    const data = await hubApi(`/api/modlogs?userId=${encodeURIComponent(user.id)}`);
+    const warns = data.warnings || [];
+    if (warns.length === 0) return interaction.reply({ content: `**${user.tag}** has 0 warnings.`, ephemeral: true });
+    const lines = warns.slice(-10).map((w, i) => `${i + 1}. **${w.reason}** — by ${w.moderator} (${w.timestamp.slice(0, 10)})`);
+    return interaction.reply({ content: `Warnings for **${user.tag}** (${warns.length}):\n${lines.join('\n')}`, ephemeral: true });
+  }
+
+  if (commandName === 'clearwarns') {
+    const user = interaction.options.getUser('user', true);
+    const res = await hubApi('/api/modlogs', {
+      method: 'POST',
+      body: { action: 'clearwarns', targetId: user.id },
+    });
+    autoMod.resetUser(user.id);
+    return interaction.reply({ content: `Cleared **${res.cleared || 0}** warning(s) and Auto-Mod strikes for **${user.tag}**.` });
+  }
+
+  if (commandName === 'timeout') {
+    const user = interaction.options.getUser('user', true);
+    const minutes = interaction.options.getInteger('minutes', true);
+    const reason = interaction.options.getString('reason') || 'Moderator timeout';
+    const member = await guild.members.fetch(user.id);
+    await member.timeout(minutes * 60 * 1000, reason);
+    await logModAction({ guild, hubApi, action: 'timeout', targetId: user.id, targetTag: user.tag, moderatorTag: interaction.user.tag, reason: `${minutes}m — ${reason}` });
+    return interaction.reply({ content: `Timed out **${user.tag}** for **${minutes} minute(s)**. Reason: ${reason}` });
+  }
+
+  if (commandName === 'kick') {
+    const user = interaction.options.getUser('user', true);
+    const reason = interaction.options.getString('reason') || 'Moderator kick';
+    const member = await guild.members.fetch(user.id);
+    await member.kick(reason);
+    await logModAction({ guild, hubApi, action: 'kick', targetId: user.id, targetTag: user.tag, moderatorTag: interaction.user.tag, reason });
+    return interaction.reply({ content: `Kicked **${user.tag}**. Reason: ${reason}` });
+  }
+
+  if (commandName === 'ban') {
+    const user = interaction.options.getUser('user', true);
+    const reason = interaction.options.getString('reason') || 'Moderator ban';
+    await guild.members.ban(user.id, { reason });
+    await logModAction({ guild, hubApi, action: 'ban', targetId: user.id, targetTag: user.tag, moderatorTag: interaction.user.tag, reason });
+    return interaction.reply({ content: `Banned **${user.tag}**. Reason: ${reason}` });
+  }
+
+  if (commandName === 'unban') {
+    const userId = interaction.options.getString('userid', true).trim();
+    await guild.members.unban(userId);
+    await logModAction({ guild, hubApi, action: 'unban', targetId: userId, targetTag: userId, moderatorTag: interaction.user.tag, reason: 'Moderator unban' });
+    return interaction.reply({ content: `Unbanned user ID \`${userId}\`.` });
+  }
+
+  if (commandName === 'purge') {
+    const count = interaction.options.getInteger('count', true);
+    const deleted = await interaction.channel.bulkDelete(count, true);
+    await logModAction({ guild, hubApi, action: 'purge', targetId: interaction.channel.id, targetTag: `#${interaction.channel.name}`, moderatorTag: interaction.user.tag, reason: `Deleted ${deleted.size} messages` });
+    return interaction.reply({ content: `Deleted **${deleted.size}** message(s).`, ephemeral: true });
+  }
+
+  if (commandName === 'lock' || commandName === 'unlock') {
+    const locking = commandName === 'lock';
+    await interaction.channel.permissionOverwrites.edit(guild.roles.everyone, {
+      SendMessages: locking ? false : null,
+    });
+    await logModAction({ guild, hubApi, action: commandName, targetId: interaction.channel.id, targetTag: `#${interaction.channel.name}`, moderatorTag: interaction.user.tag, reason: locking ? 'Channel locked' : 'Channel unlocked' });
+    return interaction.reply({ content: locking ? 'Channel locked for `@everyone`.' : 'Channel unlocked.' });
+  }
+
+  if (commandName === 'slowmode') {
+    const seconds = interaction.options.getInteger('seconds', true);
+    await interaction.channel.setRateLimitPerUser(seconds);
+    return interaction.reply({ content: seconds > 0 ? `Slowmode set to **${seconds}s**.` : 'Slowmode disabled.' });
+  }
+
+  if (commandName === 'modlog') {
+    const data = await hubApi('/api/modlogs');
+    const logs = (data.logs || []).slice(0, 10);
+    if (logs.length === 0) return interaction.reply({ content: 'No moderation logs recorded yet.', ephemeral: true });
+    const lines = logs.map((l) => `\`${l.timestamp.slice(0, 16).replace('T', ' ')}\` **${l.action.toUpperCase()}** ${l.targetTag || l.targetId} by ${l.moderator} — ${l.reason || ''}`);
+    return interaction.reply({ content: lines.join('\n'), ephemeral: true });
+  }
+}

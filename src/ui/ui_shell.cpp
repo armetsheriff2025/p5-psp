@@ -11,53 +11,35 @@ namespace {
 const char* render_mode_short(uint8_t m) noexcept {
     switch (m) {
         case 1u: return "HD 2X";
-        case 2u: return "1X PAR";
+        case 2u: return "1X";
         case 3u: return "HD 4X";
-        default: return "HD 1.5X";
-    }
-}
-
-const char* render_mode_long(uint8_t m) noexcept {
-    switch (m) {
-        case 1u: return "HD 2X (960x544 Bilinear)";
-        case 2u: return "1X Parallel (480x272)";
-        case 3u: return "HD 4X (1920x1088 RDNA2 1080p)";
-        default: return "HD 1.5X (720x408 Bilinear)";
-    }
-}
-
-const char* display_shader_short(uint8_t s) noexcept {
-    switch (s) {
-        case 1u: return "CRISP";
-        case 2u: return "PSP LCD";
-        case 3u: return "CRT";
-        default: return "BILINEAR";
+        default: return "HD 4X";
     }
 }
 
 const char* display_shader_long(uint8_t s) noexcept {
     switch (s) {
         case 1u: return "Crisp Sharp Pixel";
-        case 2u: return "PSP LCD Subpixel Grid";
-        case 3u: return "Retro CRT Scanlines";
+        case 2u: return "PSP LCD Grid";
+        case 3u: return "CRT Scanlines";
         default: return "Clean Bilinear";
     }
 }
 
 const char* perf_hud_label(uint8_t m) noexcept {
     switch (m) {
-        case 1u: return "Compact FPS Pill";
-        case 2u: return "Full Telemetry Graph";
+        case 1u: return "Compact FPS";
+        case 2u: return "Full Telemetry";
         default: return "Off";
     }
 }
 
 const char* theme_preset_label(uint8_t p) noexcept {
     switch (p) {
-        case 1u: return "Obsidian & Liquid Amber";
-        case 2u: return "Electric RDNA2 Cyan";
-        case 3u: return "OLED Stealth Platinum";
-        default: return "Hybrid Adaptive Key-Art";
+        case 1u: return "PlayStation Blue";
+        case 2u: return "Cool Platinum";
+        case 3u: return "Pure OLED Dark";
+        default: return "Adaptive Key-Art";
     }
 }
 
@@ -80,17 +62,17 @@ const char* audio_filter_name(uint8_t m) noexcept {
 
 const char* filter_name(LibraryFilter f) noexcept {
     switch (f) {
-        case LibraryFilter::Recent:    return "RECENT";
-        case LibraryFilter::Favorites: return "FAVORITES";
-        case LibraryFilter::Retail:    return "RETAIL";
-        case LibraryFilter::Homebrew:  return "HOMEBREW";
-        default:                       return "ALL";
+        case LibraryFilter::Recent:    return "Recent";
+        case LibraryFilter::Favorites: return "Favorites";
+        case LibraryFilter::Retail:    return "Retail";
+        case LibraryFilter::Homebrew:  return "Homebrew";
+        default:                       return "All";
     }
 }
 
 void format_playtime(uint32_t secs, char* out, size_t cap) noexcept {
     if (secs < 60u) {
-        std::snprintf(out, cap, secs == 0u ? "NEW" : "< 1m");
+        std::snprintf(out, cap, secs == 0u ? "0m" : "< 1m");
         return;
     }
     const uint32_t mins = secs / 60u;
@@ -134,21 +116,41 @@ uint8_t step_rumble(uint8_t cur, int dir) noexcept {
     return kPresets[(idx + dir + 4) % 4];
 }
 
-constexpr const char* kHubNames[4] = {"GAMES", "SAVES & MEDIA", "NETWORK", "SYSTEM"};
+// Clean title-case PlayStation 5 top-bar tabs (5 tabs matching PS5 Home layout)
+constexpr const char* kHubNames[5] = {"My games", "Media", "Library", "Network", "Settings"};
 
-// Top-bar pill geometry (centered inside 1920px)
-struct HubTabGeom {
-    int32_t x;
-    int32_t w;
+struct HubTabSlot {
+    int32_t center_x;
+    int32_t bar_w;
 };
-constexpr HubTabGeom kHubTabs[4] = {
-    {620, 126},
-    {754, 212},
-    {974, 152},
-    {1134, 134},
+constexpr HubTabSlot kHubSlots[5] = {
+    {620, 48},
+    {784, 42},
+    {948, 44},
+    {1112, 46},
+    {1276, 46},
 };
-constexpr int32_t kSwitcherX = 610;
-constexpr int32_t kSwitcherW = 668;
+
+bool contains_icase(const char* haystack, const char* needle) noexcept {
+    if (!needle || needle[0] == '\0') return true;
+    if (!haystack || haystack[0] == '\0') return false;
+    auto lower = [](char c) noexcept -> char {
+        return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c;
+    };
+    const size_t nlen = std::strlen(needle);
+    for (size_t i = 0u; haystack[i] != '\0'; ++i) {
+        size_t j = 0u;
+        while (j < nlen && haystack[i + j] != '\0' && lower(haystack[i + j]) == lower(needle[j])) {
+            ++j;
+        }
+        if (j == nlen) return true;
+    }
+    return false;
+}
+
+constexpr uint8_t kOptionsRootCount = 9u;
+constexpr uint8_t kOptionsGameCfgCount = 5u;
+constexpr uint8_t kOptionsConsoleCfgCount = 8u;
 
 // On-Screen Keyboard layout (4 rows x 10 cols)
 constexpr const char* kOskRowsUpper[4] = {
@@ -170,11 +172,89 @@ constexpr const char* kOskRowsLower[4] = {
     return (u - 0.5f) * 0.65f;
 }
 
+void draw_bottom_hw_status(UiCanvas& canvas,
+                           const UiFontAtlas& font,
+                           bool pad_connected,
+                           uint8_t battery_bars,
+                           bool is_charging) noexcept {
+    const uint32_t pad_col = pad_connected ? rgba(235, 240, 248, 224) : theme::kTextMuted;
+    const int32_t bat_w = 34;
+    const int32_t bat_h = 18;
+    const int32_t bat_x = 1824 - bat_w;
+    const int32_t bat_y = 1005;
+    const int32_t pad_w = font.icon_width(UiIcon::Controller, FontSize::Heading);
+    const int32_t pad_x = bat_x - 20 - pad_w;
+    font.draw_icon(canvas, pad_x, 999, UiIcon::Controller, FontSize::Heading, pad_col);
+
+    // Dynamic DualSense Battery icon (outline + terminal nub + 0..3 live charge bars + charging accent)
+    const uint32_t outline_col = pad_connected
+                                     ? (is_charging ? theme::kAccentEmerald : rgba(235, 240, 248, 224))
+                                     : theme::kTextMuted;
+    canvas.stroke_rounded_rect(bat_x, bat_y, bat_w - 4, bat_h, 4, 2, outline_col);
+    canvas.fill_rect(bat_x + bat_w - 3, bat_y + 5, 3, 8, outline_col);
+    const uint8_t bars = pad_connected ? std::min<uint8_t>(battery_bars, 3u) : 0u;
+    const uint32_t bar_col = is_charging ? theme::kAccentEmerald
+                           : (bars <= 1u) ? theme::kAccentRose
+                                          : rgba(235, 240, 248, 232);
+    for (uint8_t b = 0u; b < bars; ++b) {
+        canvas.fill_rect(bat_x + 4 + static_cast<int32_t>(b) * 8, bat_y + 4, 6, bat_h - 8, bar_col);
+    }
+    if (is_charging && pad_connected) {
+        // Subtle green charging dot next to controller icon
+        canvas.fill_circle(static_cast<float>(bat_x - 8), static_cast<float>(bat_y + 9), 3.0f, theme::kAccentEmerald);
+    }
+}
+
+void draw_fallback_cover_tile(UiCanvas& canvas,
+                              const UiFontAtlas& font,
+                              int32_t x,
+                              int32_t y,
+                              int32_t sz,
+                              int32_t rad,
+                              const ShellGameItem& g,
+                              bool is_focused) noexcept {
+    canvas.fill_rounded_rect(x, y, sz, sz, rad, is_focused ? rgba(24, 29, 42, 244) : rgba(18, 22, 32, 236));
+    canvas.set_scissor(x, y, sz, sz);
+    canvas.fill_circle(static_cast<float>(x + sz / 2),
+                       static_cast<float>(y + sz * 4 / 10),
+                       static_cast<float>(sz) * 0.22f,
+                       rgba(255, 255, 255, is_focused ? 18 : 11));
+    const UiIcon emblem = g.is_builtin ? UiIcon::Sparkles : UiIcon::Controller;
+    const FontSize ic_sz = (sz >= 320) ? FontSize::Hero : FontSize::Heading;
+    const int32_t iw = font.icon_width(emblem, ic_sz);
+    font.draw_icon(canvas,
+                   x + (sz - iw) / 2,
+                   y + (sz * 4 / 10) - font.line_height(ic_sz) / 2,
+                   emblem,
+                   ic_sz,
+                   rgba(235, 242, 255, is_focused ? 210 : 150));
+
+    const FontSize title_fs = (sz >= 320) ? FontSize::Heading : FontSize::BodyBold;
+    font.draw_text_ellipsis(canvas,
+                            x + 22,
+                            y + sz - (sz >= 320 ? 64 : 52),
+                            sz - 44,
+                            g.title,
+                            title_fs,
+                            theme::kTextPrimary,
+                            true);
+    if (g.disc_id[0] != '\0') {
+        font.draw_text(canvas,
+                       x + 22,
+                       y + sz - 28,
+                       g.disc_id,
+                       FontSize::Caption,
+                       rgba(188, 196, 210, 175));
+    }
+    canvas.reset_scissor();
+}
+
 }  // namespace
 
 void ShellSettings::from_profile(const core::ShellProfileConfig& p) noexcept {
-    default_render_mode = p.default_render_mode;
-    default_fullscreen_4x = p.default_fullscreen_4x;
+    // Always enforce maximum HD 4X resolution & fullscreen output.
+    default_render_mode = 3u;
+    default_fullscreen_4x = 1u;
     default_right_stick_mode = p.default_right_stick_mode;
     default_rumble_strength = p.default_rumble_strength;
     default_audio_filter = p.default_audio_filter;
@@ -187,13 +267,13 @@ void ShellSettings::from_profile(const core::ShellProfileConfig& p) noexcept {
     hover_music_enabled = p.hover_music_enabled != 0u;
     ui_haptics_enabled = p.ui_haptics_enabled != 0u;
     fast_boot = p.fast_boot != 0u;
-    std::snprintf(player_nickname, sizeof(player_nickname), "%s", p.player_nickname[0] ? p.player_nickname : "PLAYER_PS5");
+    std::snprintf(player_nickname, sizeof(player_nickname), "%s", p.player_nickname[0] ? p.player_nickname : "Player");
 }
 
 void ShellSettings::to_profile(core::ShellProfileConfig& out) const noexcept {
     out = core::ShellProfileConfig{};
-    out.default_render_mode = default_render_mode;
-    out.default_fullscreen_4x = default_fullscreen_4x;
+    out.default_render_mode = 3u;
+    out.default_fullscreen_4x = 1u;
     out.default_right_stick_mode = default_right_stick_mode;
     out.default_rumble_strength = default_rumble_strength;
     out.default_audio_filter = default_audio_filter;
@@ -206,11 +286,13 @@ void ShellSettings::to_profile(core::ShellProfileConfig& out) const noexcept {
     out.hover_music_enabled = hover_music_enabled ? 1u : 0u;
     out.ui_haptics_enabled = ui_haptics_enabled ? 1u : 0u;
     out.fast_boot = fast_boot ? 1u : 0u;
-    std::snprintf(out.player_nickname, sizeof(out.player_nickname), "%s", player_nickname[0] ? player_nickname : "PLAYER_PS5");
+    std::snprintf(out.player_nickname, sizeof(out.player_nickname), "%s", player_nickname[0] ? player_nickname : "Player");
 }
 
 void UiShell::init(const ShellSettings& settings, bool play_boot_splash) noexcept {
     settings_ = settings;
+    settings_.default_render_mode = 3u;
+    settings_.default_fullscreen_4x = 1u;
     hub_ = ConsoleHub::Games;
     filter_ = LibraryFilter::All;
     filtered_count_ = 0u;
@@ -222,17 +304,26 @@ void UiShell::init(const ShellSettings& settings, bool play_boot_splash) noexcep
     game_hub_row_ = 0u;
     grid_view_open_ = false;
     game_drawer_open_ = false;
+    options_page_ = 0u;
     game_drawer_row_ = 0u;
+    tab_panel_open_ = false;
+    debug_panel_open_ = false;
+    debug_tab_ = 0u;
+    debug_log_scroll_ = 0u;
+    debug_hud_enabled_ = false;
     sys_category_ = 0u;
     sys_item_ = 0u;
-    sys_focus_right_ = false;
-    saves_focus_col_ = 0u;
-    saves_right_tab_ = 0u;
+    controller_test_active_ = false;
+    controller_test_exit_hold_ = 0u;
+    media_menu_idx_ = 0u;
+    media_backup_row_ = 0u;
+    selected_state_slot_ = 0u;
     selected_shot_ = 0u;
     lightbox_open_ = false;
-    mp_mode_ = 0u;
-    mp_focus_ = 0u;
+    net_menu_idx_ = 0u;
     osk_open_ = false;
+    osk_search_mode_ = false;
+    search_query_[0] = '\0';
     time_sec_ = 0.0f;
     boot_frames_ = play_boot_splash ? (settings_.fast_boot ? 20u : 46u) : 0u;
     hover_frames_ = 0u;
@@ -248,8 +339,8 @@ void UiShell::init(const ShellSettings& settings, bool play_boot_splash) noexcep
     grid_blend_.snap(0.0f);
     hub_slide_offset_.snap(0.0f);
     sync_tab_indicator(true);
-    accent1_.snap(theme::kAccentAmber);
-    accent2_.snap(theme::kAccentCyan);
+    accent1_.snap(theme::kAccentPsBlue);
+    accent2_.snap(theme::kAccentBlueSoft);
     update_adaptive_accent_target();
     accent1_.snap(accent1_.to_rgba());
     toast_active_ = false;
@@ -265,19 +356,24 @@ void UiShell::init(const ShellSettings& settings, bool play_boot_splash) noexcep
 void UiShell::set_active_hub(ConsoleHub h) noexcept {
     if (hub_ == h) return;
     hub_ = h;
+    tab_panel_open_ = false;
+    controller_test_active_ = false;
+    controller_test_exit_hold_ = 0u;
     sync_tab_indicator(true);
     update_adaptive_accent_target();
     apply_hub_lightbar();
 }
 
 void UiShell::sync_tab_indicator(bool snap) noexcept {
-    const uint32_t hi = std::min<uint32_t>(static_cast<uint32_t>(hub_), 3u);
+    const uint32_t hi = std::min<uint32_t>(static_cast<uint32_t>(hub_), 4u);
+    const float target_x = static_cast<float>(kHubSlots[hi].center_x - kHubSlots[hi].bar_w / 2);
+    const float target_w = static_cast<float>(kHubSlots[hi].bar_w);
     if (snap) {
-        tab_indicator_x_.snap(static_cast<float>(kHubTabs[hi].x));
-        tab_indicator_w_.snap(static_cast<float>(kHubTabs[hi].w));
+        tab_indicator_x_.snap(target_x);
+        tab_indicator_w_.snap(target_w);
     } else {
-        tab_indicator_x_.target = static_cast<float>(kHubTabs[hi].x);
-        tab_indicator_w_.target = static_cast<float>(kHubTabs[hi].w);
+        tab_indicator_x_.target = target_x;
+        tab_indicator_w_.target = target_w;
     }
 }
 
@@ -300,12 +396,14 @@ void UiShell::rebuild_filtered_list() noexcept {
             case LibraryFilter::All:
             default:                       keep = true; break;
         }
+        if (keep && search_query_[0] != '\0') {
+            keep = contains_icase(g.title, search_query_) || contains_icase(g.disc_id, search_query_);
+        }
         if (keep && filtered_count_ < kMaxGames) {
             filtered_indices_[filtered_count_++] = i;
         }
     }
     if (filter_ == LibraryFilter::Recent && filtered_count_ > 1u) {
-        // Stable insertion sort descending by last_played_seq then playtime_seconds
         for (size_t i = 1u; i < filtered_count_; ++i) {
             const size_t key_idx = filtered_indices_[i];
             const auto& kg = games_[key_idx];
@@ -322,7 +420,6 @@ void UiShell::rebuild_filtered_list() noexcept {
             filtered_indices_[j] = key_idx;
         }
     }
-    // Re-anchor cursor onto selected_game_ if still present in filtered set.
     filtered_cursor_ = 0u;
     bool found = false;
     for (size_t i = 0u; i < filtered_count_; ++i) {
@@ -375,6 +472,23 @@ void UiShell::set_screenshots(const ShellScreenshotItem* items, size_t count) no
     }
 }
 
+void UiShell::set_save_states(const ShellSaveStateItem* items, size_t count) noexcept {
+    for (size_t i = 0u; i < kMaxSaveStates; ++i) {
+        save_states_[i] = ShellSaveStateItem{};
+        save_states_[i].slot_index = static_cast<uint8_t>(i);
+    }
+    const size_t n = std::min(count, kMaxSaveStates);
+    for (size_t i = 0u; i < n; ++i) {
+        save_states_[i] = items[i];
+    }
+}
+
+void UiShell::set_avatar(const uint32_t* rgba_px, uint32_t w, uint32_t h) noexcept {
+    avatar_rgba_ = rgba_px;
+    avatar_w_ = w;
+    avatar_h_ = h;
+}
+
 void UiShell::set_backdrop_art(const uint32_t* curr_rgba,
                                uint32_t curr_w,
                                uint32_t curr_h,
@@ -402,14 +516,14 @@ void UiShell::show_toast(const char* title, const char* subtitle, uint32_t accen
     std::snprintf(toast_sub_, sizeof(toast_sub_), "%s", subtitle ? subtitle : "");
     toast_accent_ = accent_color;
     toast_active_ = true;
-    toast_frames_left_ = 210u;  // 3.5 seconds @ 60 Hz
+    toast_frames_left_ = 210u;
     toast_slide_.target = 1.0f;
 }
 
 void UiShell::sync_selected_game_config() noexcept {
     active_game_cfg_ = core::GameConfig{};
-    active_game_cfg_.render_mode = settings_.default_render_mode;
-    active_game_cfg_.fullscreen_zoom = settings_.default_fullscreen_4x;
+    active_game_cfg_.render_mode = 3u;
+    active_game_cfg_.fullscreen_zoom = 1u;
     active_game_cfg_.right_stick_mode = settings_.default_right_stick_mode;
     active_game_cfg_.rumble_strength = settings_.default_rumble_strength;
     active_game_cfg_.audio_filter = settings_.default_audio_filter;
@@ -421,6 +535,8 @@ void UiShell::sync_selected_game_config() noexcept {
         core::GameConfig loaded{};
         if (core::load_game_config(games_[selected_game_].disc_id, loaded)) {
             active_game_cfg_ = loaded;
+            active_game_cfg_.render_mode = 3u;
+            active_game_cfg_.fullscreen_zoom = 1u;
             games_[selected_game_].has_cfg = true;
         }
     }
@@ -428,39 +544,27 @@ void UiShell::sync_selected_game_config() noexcept {
 
 void UiShell::update_adaptive_accent_target() noexcept {
     const auto preset = static_cast<ThemePreset>(settings_.theme_preset < 4u ? settings_.theme_preset : 0u);
-    uint32_t primary = theme::kAccentAmber;
-    uint32_t secondary = theme::kAccentCyan;
+    uint32_t primary = theme::kAccentPsBlue;
+    uint32_t secondary = theme::kAccentBlueSoft;
 
     if (preset == ThemePreset::Rdna2Cyan) {
-        primary = theme::kAccentCyan;
-        secondary = rgba(154, 198, 255);
+        primary = rgba(196, 210, 232);
+        secondary = rgba(132, 162, 212);
     } else if (preset == ThemePreset::OledStealth) {
-        primary = rgba(232, 224, 210);
-        secondary = rgba(132, 168, 210);
+        primary = rgba(120, 148, 224);
+        secondary = rgba(96, 118, 170);
     } else if (preset == ThemePreset::AdaptiveArt && hub_ == ConsoleHub::Games) {
-        // Hybrid Adaptive: gently blend extracted key-art accent with signature Obsidian Amber!
-        uint32_t art_col = theme::kAccentAmber;
+        uint32_t art_col = theme::kAccentPsBlue;
         if (pic_curr_ && pic_curr_w_ > 4u && pic_curr_h_ > 4u) {
-            art_col = extract_art_accent(pic_curr_, pic_curr_w_, pic_curr_h_, theme::kAccentAmber);
+            art_col = extract_art_accent(pic_curr_, pic_curr_w_, pic_curr_h_, theme::kAccentPsBlue);
         } else if (selected_game_ < game_count_ && games_[selected_game_].icon_rgba) {
             art_col = extract_art_accent(games_[selected_game_].icon_rgba,
                                          games_[selected_game_].icon_w,
                                          games_[selected_game_].icon_h,
-                                         theme::kAccentAmber);
+                                         theme::kAccentPsBlue);
         }
-        primary = lerp_rgba(theme::kAccentAmber, art_col, 178u);
-        secondary = theme::kAccentCyan;
-    }
-
-    if (hub_ == ConsoleHub::Saves) {
-        primary = theme::kAccentEmerald;
-        secondary = theme::kAccentCyan;
-    } else if (hub_ == ConsoleHub::Multiplayer) {
-        primary = theme::kAccentViolet;
-        secondary = theme::kAccentCyan;
-    } else if (hub_ == ConsoleHub::System) {
-        primary = theme::kAccentCyan;
-        secondary = theme::kAccentAmber;
+        primary = lerp_rgba(theme::kAccentPsBlue, art_col, 96u);
+        secondary = theme::kAccentBlueSoft;
     }
 
     accent1_.set_target(primary);
@@ -484,15 +588,14 @@ uint32_t UiShell::active_accent2_rgb() const noexcept {
 
 float UiShell::cam_zoom() const noexcept {
     if (hub_ != ConsoleHub::Games || !pic_curr_) return 1.0f;
-    // Gentle 1.00x -> 1.042x Ken Burns breathing zoom + slight zoom-in when opening Per-Game Hub
-    const float breath = 0.5f + 0.5f * core::fmath::vfpu_sin_f(time_sec_ * 0.11f);
-    return 1.0f + breath * 0.036f + game_hub_scroll_.value * 0.03f;
+    const float breath = 0.5f + 0.5f * core::fmath::vfpu_sin_f(time_sec_ * 0.10f);
+    return 1.0f + breath * 0.032f + game_hub_scroll_.value * 0.03f;
 }
 
 float UiShell::cam_pan_x() const noexcept {
     if (hub_ != ConsoleHub::Games || !pic_curr_ || filtered_count_ <= 1u) return 0.0f;
     const float norm = (carousel_scroll_.value / static_cast<float>(filtered_count_ - 1u)) - 0.5f;
-    return norm * 0.022f;
+    return norm * 0.020f;
 }
 
 ShellStepResult UiShell::update_60hz(const platform::PadState& pad, UiSoundscape* sfx) noexcept {
@@ -513,7 +616,7 @@ ShellStepResult UiShell::update_60hz(const platform::PadState& pad, UiSoundscape
     (void)carousel_scroll_.step_60hz(20.0f);
     (void)focus_scale_.step_60hz(24.0f);
     drawer_slide_.target = game_drawer_open_ ? 1.0f : 0.0f;
-    (void)drawer_slide_.step_60hz(22.0f);
+    (void)drawer_slide_.step_60hz(24.0f);
     game_hub_scroll_.target = game_hub_open_ ? 1.0f : 0.0f;
     (void)game_hub_scroll_.step_60hz(18.0f);
     grid_blend_.target = grid_view_open_ ? 1.0f : 0.0f;
@@ -538,10 +641,16 @@ ShellStepResult UiShell::update_60hz(const platform::PadState& pad, UiSoundscape
         sfx->set_sfx_enabled(settings_.sfx_enabled);
         sfx->set_music_enabled(settings_.hover_music_enabled);
         sfx->set_haptics_enabled(settings_.ui_haptics_enabled);
-        sfx->set_music_ducked(game_drawer_open_ || game_hub_open_ || osk_open_ || hub_ != ConsoleHub::Games);
+        // Stop background hover music immediately whenever we are NOT actively browsing My games!
+        if (hub_ != ConsoleHub::Games || debug_panel_open_ || osk_open_ || !settings_.hover_music_enabled) {
+            if (sfx->is_music_playing()) {
+                sfx->stop_music();
+            }
+        } else {
+            sfx->set_music_ducked(game_drawer_open_ || game_hub_open_ || grid_view_open_);
+        }
     }
 
-    // Boot splash countdown
     if (boot_frames_ > 0u) {
         if (boot_frames_ == (settings_.fast_boot ? 19u : 45u) && sfx) {
             sfx->play(UiSound::Boot);
@@ -552,7 +661,7 @@ ShellStepResult UiShell::update_60hz(const platform::PadState& pad, UiSoundscape
         return res;
     }
 
-    // Combine D-Pad + Left Stick into unified directional navigation with smooth held-repeat.
+    // Unified D-Pad + Left Stick directional navigation with held-repeat
     uint8_t stick_dir = 0u;
     if (pad.lx < 64u) stick_dir |= 1u;
     if (pad.lx > 192u) stick_dir |= 2u;
@@ -602,7 +711,27 @@ ShellStepResult UiShell::update_60hz(const platform::PadState& pad, UiSoundscape
         if (sfx) sfx->play(s, pan);
     };
 
+    // Modal -1: Isolated DualSense Controller Input Tester!
+    // Consumes ALL controller inputs exclusively so pressing Circle, Cross, L1/R1, Options, or Touchpad
+    // never closes or navigates the UI. Hold Circle continuously for 1.5s (90 frames) to exit.
+    if (controller_test_active_) {
+        if ((pad.buttons & platform::kPadCircle) != 0u) {
+            ++controller_test_exit_hold_;
+            if (controller_test_exit_hold_ >= 90u) {
+                controller_test_active_ = false;
+                controller_test_exit_hold_ = 0u;
+                play_sfx(UiSound::OverlayClose);
+            }
+        } else {
+            controller_test_exit_hold_ = 0u;
+        }
+        if (sfx) sfx->tick_60hz();
+        return res;
+    }
+
     auto commit_game_cfg = [&](const char* changed_label) {
+        active_game_cfg_.render_mode = 3u;
+        active_game_cfg_.fullscreen_zoom = 1u;
         if (selected_game_ < game_count_ && games_[selected_game_].disc_id[0] != '\0' &&
             !games_[selected_game_].is_builtin) {
             if (core::save_game_config(games_[selected_game_].disc_id, active_game_cfg_)) {
@@ -610,28 +739,101 @@ ShellStepResult UiShell::update_60hz(const platform::PadState& pad, UiSoundscape
             }
         }
         if (changed_label) {
-            show_toast("Game Profile Saved", changed_label, accent1_.to_rgba());
+            show_toast("Game Settings Saved", changed_label, theme::kAccentPsBlue);
         }
     };
 
     auto adjust_game_cfg_row = [&](uint8_t row, int dir) {
         switch (row) {
-            case 0u: active_game_cfg_.render_mode = static_cast<uint8_t>((active_game_cfg_.render_mode + dir + 4) % 4); break;
-            case 1u: active_game_cfg_.display_shader = static_cast<uint8_t>((active_game_cfg_.display_shader + dir + 4) % 4); break;
-            case 2u: active_game_cfg_.fullscreen_zoom ^= 1u; break;
-            case 3u: active_game_cfg_.perf_hud_mode = static_cast<uint8_t>((active_game_cfg_.perf_hud_mode + dir + 3) % 3); break;
-            case 4u: active_game_cfg_.right_stick_mode = static_cast<uint8_t>((active_game_cfg_.right_stick_mode + dir + 4) % 4); break;
-            case 5u: active_game_cfg_.rumble_strength = step_rumble(active_game_cfg_.rumble_strength, dir); break;
-            case 6u: active_game_cfg_.audio_filter = static_cast<uint8_t>((active_game_cfg_.audio_filter + dir + 3) % 3); break;
+            case 0u: active_game_cfg_.display_shader = static_cast<uint8_t>((active_game_cfg_.display_shader + dir + 4) % 4); break;
+            case 1u: active_game_cfg_.perf_hud_mode = static_cast<uint8_t>((active_game_cfg_.perf_hud_mode + dir + 3) % 3); break;
+            case 2u: active_game_cfg_.right_stick_mode = static_cast<uint8_t>((active_game_cfg_.right_stick_mode + dir + 4) % 4); break;
+            case 3u: active_game_cfg_.rumble_strength = step_rumble(active_game_cfg_.rumble_strength, dir); break;
+            case 4u: active_game_cfg_.audio_filter = static_cast<uint8_t>((active_game_cfg_.audio_filter + dir + 3) % 3); break;
             default: break;
         }
         commit_game_cfg(nullptr);
     };
 
-    // Modal 1: On-Screen Keyboard (Nickname Editor)
+    auto adjust_console_cfg_row = [&](uint8_t row, int dir) {
+        switch (row) {
+            case 0u: settings_.default_display_shader = static_cast<uint8_t>((settings_.default_display_shader + dir + 4) % 4); break;
+            case 1u: settings_.default_perf_hud_mode = static_cast<uint8_t>((settings_.default_perf_hud_mode + dir + 3) % 3); break;
+            case 2u: settings_.default_audio_filter = static_cast<uint8_t>((settings_.default_audio_filter + dir + 3) % 3); break;
+            case 3u: settings_.sfx_enabled = !settings_.sfx_enabled; break;
+            case 4u:
+                settings_.hover_music_enabled = !settings_.hover_music_enabled;
+                if (!settings_.hover_music_enabled && sfx) sfx->stop_music();
+                break;
+            case 5u:
+                settings_.default_rumble_strength = step_rumble(settings_.default_rumble_strength, dir);
+                if (settings_.default_rumble_strength > 0u) {
+                    platform::set_pad_vibration(static_cast<uint8_t>((settings_.default_rumble_strength * 140u) / 100u), 0u);
+                }
+                break;
+            case 6u: settings_.ui_haptics_enabled = !settings_.ui_haptics_enabled; break;
+            case 7u: settings_.fast_boot = !settings_.fast_boot; break;
+            default: break;
+        }
+        settings_.default_render_mode = 3u;
+        settings_.default_fullscreen_4x = 1u;
+        persist_shell_settings();
+        sync_selected_game_config();
+        res.settings_changed = true;
+    };
+
+    // Modal 0: Custom Emulator Debug Panel (opened via Options -> Emulator Debug or Settings -> Debug & System)
+    if (debug_panel_open_) {
+        if (p_circ) {
+            debug_panel_open_ = false;
+            play_sfx(UiSound::OverlayClose);
+        } else if (p_left || p_l1 || p_l2) {
+            debug_tab_ = (debug_tab_ == 0u) ? 2u : static_cast<uint8_t>(debug_tab_ - 1u);
+            debug_log_scroll_ = 0u;
+            play_sfx(UiSound::Move, -0.3f);
+        } else if (p_right || p_r1 || p_r2) {
+            debug_tab_ = static_cast<uint8_t>((debug_tab_ + 1u) % 3u);
+            debug_log_scroll_ = 0u;
+            play_sfx(UiSound::Move, 0.3f);
+        } else if (debug_tab_ == 2u && p_up) {
+            if (debug_log_scroll_ < 48u) ++debug_log_scroll_;
+            play_sfx(UiSound::Move);
+        } else if (debug_tab_ == 2u && p_down) {
+            if (debug_log_scroll_ > 0u) --debug_log_scroll_;
+            play_sfx(UiSound::Move);
+        } else if (p_cross) {
+            res.action = ShellActionKind::ExportDebugReport;
+            play_sfx(UiSound::Confirm);
+        } else if (p_tri) {
+            debug_hud_enabled_ = !debug_hud_enabled_;
+            show_toast("Debug Overlay", debug_hud_enabled_ ? "Live Perf Overlay Enabled" : "Live Perf Overlay Hidden", theme::kAccentPsBlue);
+            play_sfx(UiSound::Confirm);
+        } else if (p_sq) {
+            if (sfx) sfx->stop_music();
+            platform::clear_audio_queue();
+            show_toast("Audio Flushed", "Stopped hover music & cleared audio ring", theme::kAccentPsBlue);
+            play_sfx(UiSound::Back);
+        }
+        if (sfx) sfx->tick_60hz();
+        return res;
+    }
+
+    // Modal 1: On-Screen Keyboard (Nickname Editor OR Live Triangle Library Search!)
     if (osk_open_) {
+        auto apply_live_search = [&]() {
+            if (!osk_search_mode_) return;
+            std::snprintf(search_query_, sizeof(search_query_), "%s", osk_buf_);
+            rebuild_filtered_list();
+            if (sfx) sfx->stop_music();
+            hover_frames_ = 0u;
+            snd0_requested_for_sel_ = false;
+            res.need_pic1_refresh = (filtered_count_ > 0u);
+            res.game_index = selected_game_;
+        };
         if (p_circ) {
             osk_open_ = false;
+            osk_search_mode_ = false;
+            osk_hub_mode_ = false;
             play_sfx(UiSound::OverlayClose);
         } else if (p_left) {
             osk_col_ = (osk_col_ == 0u) ? 9u : static_cast<uint8_t>(osk_col_ - 1u);
@@ -649,6 +851,7 @@ ShellStepResult UiShell::update_60hz(const platform::PadState& pad, UiSoundscape
             const size_t len = std::strlen(osk_buf_);
             if (len > 0u) {
                 osk_buf_[len - 1u] = '\0';
+                apply_live_search();
                 play_sfx(UiSound::Back);
             } else {
                 play_sfx(UiSound::Bump);
@@ -657,25 +860,49 @@ ShellStepResult UiShell::update_60hz(const platform::PadState& pad, UiSoundscape
             osk_upper_ = !osk_upper_;
             play_sfx(UiSound::Move);
         } else if (p_cross || p_opt) {
-            const char ch = (osk_upper_ ? kOskRowsUpper : kOskRowsLower)[osk_row_][osk_col_];
+            char ch = (osk_upper_ ? kOskRowsUpper : kOskRowsLower)[osk_row_][osk_col_];
+            if (osk_hub_mode_) {
+                if (ch == '_') ch = '.';
+                else if (ch == '-') ch = ':';
+            }
             if (p_opt || ch == '+') {
-                if (osk_buf_[0] != '\0') {
+                if (osk_search_mode_) {
+                    apply_live_search();
+                    if (search_query_[0] != '\0') {
+                        char smsg[64];
+                        std::snprintf(smsg, sizeof(smsg), "\"%s\" (%zu match%s)",
+                                      search_query_, filtered_count_, filtered_count_ == 1u ? "" : "es");
+                        show_toast("Search Filter Applied", smsg, theme::kAccentPsBlue);
+                    }
+                    osk_search_mode_ = false;
+                } else if (osk_hub_mode_) {
+                    if (osk_buf_[0] != '\0') {
+                        res.action = ShellActionKind::HubSetEndpoint;
+                        std::snprintf(res.hub_endpoint, sizeof(res.hub_endpoint), "%s", osk_buf_);
+                    }
+                    osk_hub_mode_ = false;
+                } else if (osk_buf_[0] != '\0') {
                     std::snprintf(settings_.player_nickname, sizeof(settings_.player_nickname), "%s", osk_buf_);
                     persist_shell_settings();
                     res.settings_changed = true;
-                    show_toast("Profile Updated", settings_.player_nickname, theme::kAccentEmerald);
+                    show_toast("Profile Updated", settings_.player_nickname, theme::kAccentPsBlue);
                 }
                 osk_open_ = false;
                 play_sfx(UiSound::Confirm);
             } else if (ch == '<') {
                 const size_t len = std::strlen(osk_buf_);
-                if (len > 0u) osk_buf_[len - 1u] = '\0';
+                if (len > 0u) {
+                    osk_buf_[len - 1u] = '\0';
+                    apply_live_search();
+                }
                 play_sfx(UiSound::Back);
             } else {
                 const size_t len = std::strlen(osk_buf_);
-                if (len + 1u < sizeof(osk_buf_) && len < 18u) {
-                    osk_buf_[len] = ch;
+                const size_t max_chars = osk_hub_mode_ ? 24u : 18u;
+                if (len + 1u < sizeof(osk_buf_) && len < max_chars) {
+                    osk_buf_[len] = (ch == '_' && osk_search_mode_) ? ' ' : ch;
                     osk_buf_[len + 1u] = '\0';
+                    apply_live_search();
                     play_sfx(UiSound::Confirm);
                 } else {
                     play_sfx(UiSound::Bump);
@@ -707,31 +934,146 @@ ShellStepResult UiShell::update_60hz(const platform::PadState& pad, UiSoundscape
         return res;
     }
 
-    // Modal 3: Per-Game Settings Drawer (takes focus over Games Hub)
+    // Modal 3: PS5-Style Options Context Menu (all settings & actions in one clean menu!)
     if (game_drawer_open_) {
-        if (p_circ || p_opt) {
+        const uint8_t nrows = (options_page_ == 0u) ? kOptionsRootCount
+                            : (options_page_ == 1u) ? kOptionsGameCfgCount
+                                                    : kOptionsConsoleCfgCount;
+        if (p_opt) {
             game_drawer_open_ = false;
+            options_page_ = 0u;
             play_sfx(UiSound::OverlayClose);
+        } else if (p_circ) {
+            if (options_page_ != 0u) {
+                options_page_ = 0u;
+                game_drawer_row_ = 0u;
+                play_sfx(UiSound::Back);
+            } else {
+                game_drawer_open_ = false;
+                play_sfx(UiSound::OverlayClose);
+            }
         } else if (p_up) {
-            game_drawer_row_ = (game_drawer_row_ == 0u) ? 6u : static_cast<uint8_t>(game_drawer_row_ - 1u);
+            game_drawer_row_ = (game_drawer_row_ == 0u) ? static_cast<uint8_t>(nrows - 1u)
+                                                        : static_cast<uint8_t>(game_drawer_row_ - 1u);
             play_sfx(UiSound::Move);
         } else if (p_down) {
-            game_drawer_row_ = static_cast<uint8_t>((game_drawer_row_ + 1u) % 7u);
+            game_drawer_row_ = static_cast<uint8_t>((game_drawer_row_ + 1u) % nrows);
             play_sfx(UiSound::Move);
-        } else if (p_left || p_right || p_cross) {
-            adjust_game_cfg_row(game_drawer_row_, p_left ? -1 : 1);
-            play_sfx(UiSound::Confirm);
+        } else if (options_page_ == 0u) {
+            // Root PS5 Options actions
+            if ((p_left || p_right) && game_drawer_row_ == 5u) {
+                const uint8_t cur_f = static_cast<uint8_t>(filter_);
+                const uint8_t nf = p_left ? static_cast<uint8_t>((cur_f + 4u) % 5u)
+                                          : static_cast<uint8_t>((cur_f + 1u) % 5u);
+                filter_ = static_cast<LibraryFilter>(nf);
+                rebuild_filtered_list();
+                if (sfx) sfx->stop_music();
+                hover_frames_ = 0u;
+                snd0_requested_for_sel_ = false;
+                res.need_pic1_refresh = (filtered_count_ > 0u);
+                res.game_index = selected_game_;
+                play_sfx(UiSound::Move);
+            } else if (p_cross) {
+                if (game_drawer_row_ == 0u && selected_game_ < game_count_) {
+                    game_drawer_open_ = false;
+                    res.action = ShellActionKind::LaunchGame;
+                    res.game_index = selected_game_;
+                    play_sfx(UiSound::Confirm);
+                } else if (game_drawer_row_ == 1u) {
+                    options_page_ = 1u;
+                    game_drawer_row_ = 0u;
+                    play_sfx(UiSound::Confirm);
+                } else if (game_drawer_row_ == 2u) {
+                    options_page_ = 2u;
+                    game_drawer_row_ = 0u;
+                    play_sfx(UiSound::Confirm);
+                } else if (game_drawer_row_ == 3u && selected_game_ < game_count_) {
+                    games_[selected_game_].favorite = !games_[selected_game_].favorite;
+                    res.favorite_toggled = true;
+                    res.game_index = selected_game_;
+                    if (filter_ == LibraryFilter::Favorites) rebuild_filtered_list();
+                    play_sfx(UiSound::Favorite);
+                    show_toast(games_[selected_game_].favorite ? "Added to Favorites" : "Removed from Favorites",
+                               games_[selected_game_].title,
+                               theme::kAccentGold);
+                } else if (game_drawer_row_ == 4u && selected_game_ < game_count_) {
+                    game_drawer_open_ = false;
+                    hub_ = ConsoleHub::Games;
+                    tab_panel_open_ = false;
+                    game_hub_open_ = true;
+                    game_hub_card_ = 0u;
+                    game_hub_row_ = 0u;
+                    sync_tab_indicator(false);
+                    play_sfx(UiSound::OverlayOpen);
+                } else if (game_drawer_row_ == 5u) {
+                    const uint8_t nf = static_cast<uint8_t>((static_cast<uint8_t>(filter_) + 1u) % 5u);
+                    filter_ = static_cast<LibraryFilter>(nf);
+                    rebuild_filtered_list();
+                    if (sfx) sfx->stop_music();
+                    hover_frames_ = 0u;
+                    snd0_requested_for_sel_ = false;
+                    res.need_pic1_refresh = (filtered_count_ > 0u);
+                    res.game_index = selected_game_;
+                    play_sfx(UiSound::Confirm);
+                } else if (game_drawer_row_ == 6u) {
+                    game_drawer_open_ = false;
+                    hub_ = (hub_ == ConsoleHub::Library) ? ConsoleHub::Games : ConsoleHub::Library;
+                    tab_panel_open_ = false;
+                    grid_view_open_ = false;
+                    if (hub_ != ConsoleHub::Games && sfx) sfx->stop_music();
+                    sync_tab_indicator(false);
+                    update_adaptive_accent_target();
+                    play_sfx(UiSound::OverlayOpen);
+                } else if (game_drawer_row_ == 7u) {
+                    game_drawer_open_ = false;
+                    res.action = ShellActionKind::RescanLibrary;
+                    play_sfx(UiSound::Confirm);
+                } else if (game_drawer_row_ == 8u) {
+                    game_drawer_open_ = false;
+                    debug_panel_open_ = true;
+                    debug_tab_ = 0u;
+                    if (sfx) sfx->stop_music();
+                    play_sfx(UiSound::OverlayOpen);
+                }
+            }
+        } else if (options_page_ == 1u) {
+            if (p_left || p_right || p_cross) {
+                adjust_game_cfg_row(game_drawer_row_, p_left ? -1 : 1);
+                play_sfx(UiSound::Confirm);
+            }
+        } else {
+            if (p_left || p_right || p_cross) {
+                adjust_console_cfg_row(game_drawer_row_, p_left ? -1 : 1);
+                play_sfx(UiSound::Confirm);
+            }
         }
         if (sfx) sfx->tick_60hz();
         return res;
     }
 
-    // Global Hub Switcher (L1 / R1) with smooth horizontal spring slide
+    // Global Options button opens PS5 Options Menu from any tab!
+    if (p_opt && !game_hub_open_) {
+        game_drawer_open_ = true;
+        options_page_ = 0u;
+        game_drawer_row_ = 0u;
+        play_sfx(UiSound::OverlayOpen);
+        if (sfx) sfx->tick_60hz();
+        return res;
+    }
+
+    // Global Hub Switcher (L1 / R1) — cycles all 5 top tabs cleanly!
     if ((p_l1 || p_r1) && !game_hub_open_) {
+        constexpr uint8_t kHubCount = static_cast<uint8_t>(ConsoleHub::Count);
         const uint8_t cur = static_cast<uint8_t>(hub_);
-        const uint8_t next = p_l1 ? static_cast<uint8_t>((cur + 3u) % 4u) : static_cast<uint8_t>((cur + 1u) % 4u);
+        const uint8_t next = p_l1 ? static_cast<uint8_t>((cur + kHubCount - 1u) % kHubCount)
+                                  : static_cast<uint8_t>((cur + 1u) % kHubCount);
         hub_ = static_cast<ConsoleHub>(next);
-        hub_slide_offset_.snap(p_r1 ? 96.0f : -96.0f);
+        tab_panel_open_ = false;
+        grid_view_open_ = false;
+        if (sfx) sfx->stop_music();
+        hover_frames_ = 0u;
+        snd0_requested_for_sel_ = false;
+        hub_slide_offset_.snap(p_r1 ? 64.0f : -64.0f);
         hub_slide_offset_.target = 0.0f;
         sync_tab_indicator(false);
         update_adaptive_accent_target();
@@ -742,9 +1084,9 @@ ShellStepResult UiShell::update_60hz(const platform::PadState& pad, UiSoundscape
     }
 
     // Hub-specific navigation
-    if (hub_ == ConsoleHub::Games) {
-        // Hover music trigger (after 24 frames = 0.4s settling on a game)
-        if (selected_game_ < game_count_ && !snd0_requested_for_sel_) {
+    if (hub_ == ConsoleHub::Games || hub_ == ConsoleHub::Library) {
+        const bool is_library_grid = (hub_ == ConsoleHub::Library) || grid_view_open_;
+        if (hub_ == ConsoleHub::Games && selected_game_ < game_count_ && !snd0_requested_for_sel_ && settings_.hover_music_enabled) {
             ++hover_frames_;
             if (hover_frames_ >= 24u) {
                 snd0_requested_for_sel_ = true;
@@ -760,6 +1102,8 @@ ShellStepResult UiShell::update_60hz(const platform::PadState& pad, UiSoundscape
             carousel_scroll_.target = static_cast<float>(filtered_cursor_);
             focus_scale_.snap(0.92f);
             focus_scale_.target = 1.0f;
+            // Immediately silence previous game's SND0.AT3 theme before hovering the new game!
+            if (sfx) sfx->stop_music();
             hover_frames_ = 0u;
             snd0_requested_for_sel_ = false;
             sync_selected_game_config();
@@ -767,13 +1111,14 @@ ShellStepResult UiShell::update_60hz(const platform::PadState& pad, UiSoundscape
             res.game_index = selected_game_;
         };
 
-        // Layer 1: Dedicated Per-Game Hub (Down-scroll view)
+        // Layer 1: Dedicated Per-Game Detail Hub
         if (game_hub_open_) {
             if (p_circ) {
                 game_hub_open_ = false;
                 play_sfx(UiSound::OverlayClose);
             } else if (p_opt) {
                 game_drawer_open_ = true;
+                options_page_ = 1u;
                 game_drawer_row_ = 0u;
                 play_sfx(UiSound::OverlayOpen);
             } else if (p_left && game_hub_card_ != 1u) {
@@ -793,7 +1138,6 @@ ShellStepResult UiShell::update_60hz(const platform::PadState& pad, UiSoundscape
                     play_sfx(UiSound::Bump, 0.4f);
                 }
             } else if (game_hub_card_ == 0u) {
-                // Card 0: Overview & Quick Actions (0=Play, 1=Settings, 2=Favorite)
                 if (p_up) {
                     if (game_hub_row_ == 0u) {
                         game_hub_open_ = false;
@@ -816,6 +1160,7 @@ ShellStepResult UiShell::update_60hz(const platform::PadState& pad, UiSoundscape
                         play_sfx(UiSound::Confirm);
                     } else if (game_hub_row_ == 1u) {
                         game_drawer_open_ = true;
+                        options_page_ = 1u;
                         game_drawer_row_ = 0u;
                         play_sfx(UiSound::OverlayOpen);
                     } else {
@@ -825,11 +1170,10 @@ ShellStepResult UiShell::update_60hz(const platform::PadState& pad, UiSoundscape
                         play_sfx(UiSound::Favorite);
                         show_toast(games_[selected_game_].favorite ? "Added to Favorites" : "Removed from Favorites",
                                    games_[selected_game_].title,
-                                   theme::kAccentAmber);
+                                   theme::kAccentGold);
                     }
                 }
             } else if (game_hub_card_ == 1u) {
-                // Card 1: Enhancements & Shaders (7 live rows; L2/R2 or L/R adjust, Up at 0 returns or switches)
                 if (p_up) {
                     if (game_hub_row_ == 0u) {
                         game_hub_open_ = false;
@@ -839,7 +1183,7 @@ ShellStepResult UiShell::update_60hz(const platform::PadState& pad, UiSoundscape
                         play_sfx(UiSound::Move);
                     }
                 } else if (p_down) {
-                    if (game_hub_row_ < 6u) {
+                    if (game_hub_row_ < 4u) {
                         ++game_hub_row_;
                         play_sfx(UiSound::Move);
                     } else {
@@ -858,14 +1202,15 @@ ShellStepResult UiShell::update_60hz(const platform::PadState& pad, UiSoundscape
                     play_sfx(UiSound::Confirm);
                 }
             } else {
-                // Card 2: Saves & Captures
                 if (p_up) {
                     game_hub_open_ = false;
                     play_sfx(UiSound::OverlayClose);
                 } else if (p_cross) {
-                    // Jump straight to Saves & Media hub
                     game_hub_open_ = false;
                     hub_ = ConsoleHub::Saves;
+                    media_menu_idx_ = 1u;  // Captures Gallery
+                    tab_panel_open_ = true;
+                    if (sfx) sfx->stop_music();
                     sync_tab_indicator(false);
                     update_adaptive_accent_target();
                     play_sfx(UiSound::TabRight);
@@ -883,21 +1228,27 @@ ShellStepResult UiShell::update_60hz(const platform::PadState& pad, UiSoundscape
             rebuild_filtered_list();
             if (filtered_count_ > 0u) {
                 select_filtered_cursor(filtered_cursor_);
+            } else if (sfx) {
+                sfx->stop_music();
             }
             play_sfx(UiSound::Move, p_l2 ? -0.3f : 0.3f);
-            show_toast("Library Filter", filter_name(filter_), accent1_.to_rgba());
+            show_toast("Library Filter", filter_name(filter_), theme::kAccentPsBlue);
         } else if (p_r3) {
-            grid_view_open_ = !grid_view_open_;
-            games_row_ = 0u;
-            play_sfx(grid_view_open_ ? UiSound::OverlayOpen : UiSound::OverlayClose);
-        } else if (p_opt && selected_game_ < game_count_) {
-            game_drawer_open_ = true;
-            game_drawer_row_ = 0u;
+            hub_ = (hub_ == ConsoleHub::Library) ? ConsoleHub::Games : ConsoleHub::Library;
+            grid_view_open_ = false;
+            if (hub_ != ConsoleHub::Games && sfx) sfx->stop_music();
+            sync_tab_indicator(false);
+            update_adaptive_accent_target();
             play_sfx(UiSound::OverlayOpen);
         } else if (p_tri) {
-            res.action = ShellActionKind::RescanLibrary;
-            play_sfx(UiSound::Confirm);
-            show_toast("Library Rescanning", "Scanning USB & /data/homebrew/PPSA99201", accent2_.to_rgba());
+            // Interactive Triangle Search Overlay (live filters library as you type!)
+            std::snprintf(osk_buf_, sizeof(osk_buf_), "%s", search_query_);
+            osk_row_ = 1u;
+            osk_col_ = 0u;
+            osk_upper_ = true;
+            osk_search_mode_ = true;
+            osk_open_ = true;
+            play_sfx(UiSound::OverlayOpen);
         } else if (p_sq && selected_game_ < game_count_) {
             games_[selected_game_].favorite = !games_[selected_game_].favorite;
             res.favorite_toggled = true;
@@ -908,12 +1259,23 @@ ShellStepResult UiShell::update_60hz(const platform::PadState& pad, UiSoundscape
             play_sfx(UiSound::Favorite);
             show_toast(games_[selected_game_].favorite ? "Added to Favorites" : "Removed from Favorites",
                        games_[selected_game_].title,
-                       theme::kAccentAmber);
-        } else if (grid_view_open_) {
-            // 4-column Glass Grid View navigation
+                       theme::kAccentGold);
+        } else if (is_library_grid) {
             if (p_circ) {
-                grid_view_open_ = false;
-                play_sfx(UiSound::OverlayClose);
+                if (search_query_[0] != '\0') {
+                    search_query_[0] = '\0';
+                    rebuild_filtered_list();
+                    res.need_pic1_refresh = (filtered_count_ > 0u);
+                    res.game_index = selected_game_;
+                    show_toast("Search Cleared", "Showing all games", theme::kAccentPsBlue);
+                    play_sfx(UiSound::Back);
+                } else {
+                    hub_ = ConsoleHub::Games;
+                    grid_view_open_ = false;
+                    sync_tab_indicator(false);
+                    update_adaptive_accent_target();
+                    play_sfx(UiSound::OverlayClose);
+                }
             } else if (filtered_count_ > 0u) {
                 constexpr size_t kCols = 4u;
                 if (p_left) {
@@ -950,9 +1312,15 @@ ShellStepResult UiShell::update_60hz(const platform::PadState& pad, UiSoundscape
                     play_sfx(UiSound::Confirm);
                 }
             }
-        } else if (games_row_ == 0u) {
-            // Layer 0: Floating Bottom Dock Carousel
-            if (p_left && filtered_count_ > 1u) {
+        } else {
+            if (p_circ && search_query_[0] != '\0') {
+                search_query_[0] = '\0';
+                rebuild_filtered_list();
+                res.need_pic1_refresh = (filtered_count_ > 0u);
+                res.game_index = selected_game_;
+                show_toast("Search Cleared", "Showing all games", theme::kAccentPsBlue);
+                play_sfx(UiSound::Back);
+            } else if (p_left && filtered_count_ > 1u) {
                 select_filtered_cursor((filtered_cursor_ == 0u) ? (filtered_count_ - 1u) : (filtered_cursor_ - 1u));
                 play_sfx(UiSound::Move, card_pan_for_index(filtered_cursor_, filtered_count_));
             } else if (p_right && filtered_count_ > 1u) {
@@ -960,154 +1328,202 @@ ShellStepResult UiShell::update_60hz(const platform::PadState& pad, UiSoundscape
                 play_sfx(UiSound::Move, card_pan_for_index(filtered_cursor_, filtered_count_));
             } else if ((p_left || p_right) && filtered_count_ <= 1u) {
                 play_sfx(UiSound::Bump);
-            } else if (p_up && filtered_count_ > 0u) {
-                games_row_ = 1u;
-                hero_btn_ = 0u;
-                play_sfx(UiSound::Move);
-            } else if (p_down && filtered_count_ > 0u) {
-                // Smooth PS5-style Down scroll into Dedicated Per-Game Hub!
-                game_hub_open_ = true;
-                game_hub_card_ = 0u;
-                game_hub_row_ = 0u;
-                play_sfx(UiSound::OverlayOpen);
             } else if (p_cross && filtered_count_ > 0u) {
                 res.action = ShellActionKind::LaunchGame;
                 res.game_index = selected_game_;
                 play_sfx(UiSound::Confirm);
             }
-        } else {
-            // Layer 0: Hero Action Bar (0=Play, 1=Game Hub, 2=Settings, 3=Favorite, 4=Grid)
-            if (p_down || p_circ) {
-                games_row_ = 0u;
+        }
+    } else if (hub_ == ConsoleHub::Saves) {
+        if (!tab_panel_open_) {
+            // Media Category List (select an item with X to open its dedicated panel)
+            if (p_circ) {
+                hub_ = ConsoleHub::Games;
+                sync_tab_indicator(false);
+                update_adaptive_accent_target();
                 play_sfx(UiSound::Back);
-            } else if (p_left) {
-                hero_btn_ = (hero_btn_ == 0u) ? 4u : static_cast<uint8_t>(hero_btn_ - 1u);
-                play_sfx(UiSound::Move, (static_cast<float>(hero_btn_) / 4.0f - 0.5f) * 0.4f);
-            } else if (p_right) {
-                hero_btn_ = static_cast<uint8_t>((hero_btn_ + 1u) % 5u);
-                play_sfx(UiSound::Move, (static_cast<float>(hero_btn_) / 4.0f - 0.5f) * 0.4f);
-            } else if (p_cross && filtered_count_ > 0u) {
-                if (hero_btn_ == 0u) {
-                    res.action = ShellActionKind::LaunchGame;
-                    res.game_index = selected_game_;
+            } else if (p_up) {
+                media_menu_idx_ = (media_menu_idx_ == 0u) ? 3u : static_cast<uint8_t>(media_menu_idx_ - 1u);
+                play_sfx(UiSound::Move);
+            } else if (p_down) {
+                media_menu_idx_ = static_cast<uint8_t>((media_menu_idx_ + 1u) % 4u);
+                play_sfx(UiSound::Move);
+            } else if (p_cross) {
+                tab_panel_open_ = true;
+                play_sfx(UiSound::Confirm);
+            }
+        } else {
+            // Inside selected Media section panel (Circle returns to Media list)
+            if (p_circ) {
+                tab_panel_open_ = false;
+                play_sfx(UiSound::Back);
+            } else if (media_menu_idx_ == 0u) {
+                // Saved Data list
+                if (p_up && save_count_ > 1u) {
+                    selected_save_ = (selected_save_ == 0u) ? (save_count_ - 1u) : (selected_save_ - 1u);
+                    play_sfx(UiSound::Move);
+                } else if (p_down && save_count_ > 1u) {
+                    selected_save_ = (selected_save_ + 1u) % save_count_;
+                    play_sfx(UiSound::Move);
+                }
+            } else if (media_menu_idx_ == 1u) {
+                // Captures Gallery (3-column grid)
+                if (p_left && selected_shot_ > 0u) {
+                    --selected_shot_;
+                    play_sfx(UiSound::Move, -0.25f);
+                } else if (p_right && selected_shot_ + 1u < screenshot_count_) {
+                    ++selected_shot_;
+                    play_sfx(UiSound::Move, 0.25f);
+                } else if (p_up && selected_shot_ >= 3u) {
+                    selected_shot_ -= 3u;
+                    play_sfx(UiSound::Move);
+                } else if (p_down && selected_shot_ + 3u < screenshot_count_) {
+                    selected_shot_ += 3u;
+                    play_sfx(UiSound::Move);
+                } else if (p_cross && selected_shot_ < screenshot_count_) {
+                    lightbox_open_ = true;
+                    play_sfx(UiSound::OverlayOpen);
+                }
+            } else if (media_menu_idx_ == 2u) {
+                // USB Backup & Restore
+                if (p_up || p_down) {
+                    media_backup_row_ ^= 1u;
+                    play_sfx(UiSound::Move);
+                } else if (p_cross) {
+                    res.action = (media_backup_row_ == 0u) ? ShellActionKind::ExportBackup : ShellActionKind::ImportBackup;
                     play_sfx(UiSound::Confirm);
-                } else if (hero_btn_ == 1u) {
-                    game_hub_open_ = true;
-                    game_hub_card_ = 0u;
-                    game_hub_row_ = 0u;
-                    games_row_ = 0u;
-                    play_sfx(UiSound::OverlayOpen);
-                } else if (hero_btn_ == 2u) {
-                    game_drawer_open_ = true;
-                    game_drawer_row_ = 0u;
-                    play_sfx(UiSound::OverlayOpen);
-                } else if (hero_btn_ == 3u) {
-                    games_[selected_game_].favorite = !games_[selected_game_].favorite;
-                    res.favorite_toggled = true;
+                }
+            } else if (media_menu_idx_ == 3u) {
+                // Instant Save States (Slot 1..5 for currently selected game)
+                if (p_up) {
+                    selected_state_slot_ = (selected_state_slot_ == 0u) ? 4u : static_cast<uint8_t>(selected_state_slot_ - 1u);
+                    play_sfx(UiSound::Move);
+                } else if (p_down) {
+                    selected_state_slot_ = static_cast<uint8_t>((selected_state_slot_ + 1u) % kMaxSaveStates);
+                    play_sfx(UiSound::Move);
+                } else if (p_cross && selected_game_ < game_count_) {
+                    if (save_states_[selected_state_slot_].occupied) {
+                        res.action = ShellActionKind::LaunchSaveState;
+                        res.game_index = selected_game_;
+                        res.state_slot = selected_state_slot_;
+                        play_sfx(UiSound::Confirm);
+                    } else {
+                        show_toast("Slot Empty", "Press Touchpad in-game -> States to save here", theme::kAccentPsBlue);
+                        play_sfx(UiSound::Bump);
+                    }
+                } else if (p_tri && selected_game_ < game_count_ && save_states_[selected_state_slot_].occupied) {
+                    res.action = ShellActionKind::DeleteSaveState;
                     res.game_index = selected_game_;
-                    play_sfx(UiSound::Favorite);
-                    show_toast(games_[selected_game_].favorite ? "Added to Favorites" : "Removed from Favorites",
-                               games_[selected_game_].title,
-                               theme::kAccentAmber);
-                } else {
-                    grid_view_open_ = true;
-                    games_row_ = 0u;
-                    play_sfx(UiSound::OverlayOpen);
+                    res.state_slot = selected_state_slot_;
+                    play_sfx(UiSound::Back);
                 }
             }
         }
-    } else if (hub_ == ConsoleHub::Saves) {
-        if (p_l2 || p_r2) {
-            saves_right_tab_ ^= 1u;
-            saves_focus_col_ = 1u;
-            play_sfx(UiSound::Move);
-        } else if (p_left && saves_focus_col_ == 1u) {
-            if (saves_right_tab_ == 1u && selected_shot_ > 0u) {
-                --selected_shot_;
-                play_sfx(UiSound::Move, -0.25f);
-            } else {
-                saves_focus_col_ = 0u;
-                play_sfx(UiSound::Move, -0.35f);
-            }
-        } else if (p_right && saves_focus_col_ == 0u) {
-            saves_focus_col_ = 1u;
-            play_sfx(UiSound::Move, 0.35f);
-        } else if (p_right && saves_focus_col_ == 1u && saves_right_tab_ == 1u &&
-                   selected_shot_ + 1u < screenshot_count_) {
-            ++selected_shot_;
-            play_sfx(UiSound::Move, 0.25f);
-        } else if (p_up) {
-            if (saves_focus_col_ == 0u && save_count_ > 1u) {
-                selected_save_ = (selected_save_ == 0u) ? (save_count_ - 1u) : (selected_save_ - 1u);
-                play_sfx(UiSound::Move);
-            } else if (saves_focus_col_ == 1u && saves_right_tab_ == 0u) {
-                selected_save_ = (selected_save_ ^ 1u);
-                play_sfx(UiSound::Move);
-            } else if (saves_focus_col_ == 1u && saves_right_tab_ == 1u && selected_shot_ >= 3u) {
-                selected_shot_ -= 3u;
-                play_sfx(UiSound::Move);
-            }
-        } else if (p_down) {
-            if (saves_focus_col_ == 0u && save_count_ > 1u) {
-                selected_save_ = (selected_save_ + 1u) % save_count_;
-                play_sfx(UiSound::Move);
-            } else if (saves_focus_col_ == 1u && saves_right_tab_ == 0u) {
-                selected_save_ = (selected_save_ ^ 1u);
-                play_sfx(UiSound::Move);
-            } else if (saves_focus_col_ == 1u && saves_right_tab_ == 1u && selected_shot_ + 3u < screenshot_count_) {
-                selected_shot_ += 3u;
-                play_sfx(UiSound::Move);
-            }
-        } else if (p_sq) {
-            res.action = ShellActionKind::ExportBackup;
-            play_sfx(UiSound::Confirm);
-        } else if (p_tri) {
-            res.action = ShellActionKind::ImportBackup;
-            play_sfx(UiSound::Confirm);
-        } else if (p_cross && saves_focus_col_ == 1u) {
-            if (saves_right_tab_ == 0u) {
-                res.action = ((selected_save_ & 1u) == 0u) ? ShellActionKind::ExportBackup : ShellActionKind::ImportBackup;
-                play_sfx(UiSound::Confirm);
-            } else if (selected_shot_ < screenshot_count_) {
-                lightbox_open_ = true;
-                play_sfx(UiSound::OverlayOpen);
-            }
-        }
     } else if (hub_ == ConsoleHub::Multiplayer) {
-        if (p_up || p_down) {
-            mp_focus_ ^= 1u;
-            play_sfx(UiSound::Move);
-        } else if ((p_left || p_right) && mp_focus_ == 0u) {
-            mp_mode_ ^= 1u;
-            play_sfx(UiSound::Move, mp_mode_ == 0u ? -0.25f : 0.25f);
-        } else if (p_sq || (p_cross && mp_focus_ == 1u)) {
-            std::snprintf(osk_buf_, sizeof(osk_buf_), "%s", settings_.player_nickname);
-            osk_row_ = 1u;
-            osk_col_ = 0u;
-            osk_upper_ = true;
-            osk_open_ = true;
-            play_sfx(UiSound::OverlayOpen);
-        } else if (p_cross) {
-            play_sfx(UiSound::Toast);
-            show_toast("Ad-Hoc Engine Status",
-                       mp_mode_ == 0u ? "Local LAN UDP Discovery unlocks in NET-2"
-                                      : "PRO Ad-Hoc Relay (PPSSPP interop) unlocks in NET-2",
-                       theme::kAccentViolet);
+        if (!tab_panel_open_) {
+            // Network Menu List (select an item with X to open its dedicated panel)
+            if (p_circ) {
+                hub_ = ConsoleHub::Games;
+                sync_tab_indicator(false);
+                update_adaptive_accent_target();
+                play_sfx(UiSound::Back);
+            } else if (p_up) {
+                net_menu_idx_ = (net_menu_idx_ == 0u) ? 2u : static_cast<uint8_t>(net_menu_idx_ - 1u);
+                play_sfx(UiSound::Move);
+            } else if (p_down) {
+                net_menu_idx_ = static_cast<uint8_t>((net_menu_idx_ + 1u) % 3u);
+                play_sfx(UiSound::Move);
+            } else if (p_cross) {
+                tab_panel_open_ = true;
+                net_room_cursor_ = 0u;
+                if (net_menu_idx_ == 1u) {
+                    res.action = ShellActionKind::HubSetModeLan;
+                } else if (net_menu_idx_ == 2u) {
+                    res.action = ShellActionKind::HubSetModeOnline;
+                }
+                play_sfx(UiSound::Confirm);
+            }
+        } else {
+            // Inside selected Network section panel (Circle returns to Network list)
+            const uint8_t total_rows = static_cast<uint8_t>(1u + hub_state_.room_count);
+            if (net_room_cursor_ >= total_rows) net_room_cursor_ = 0u;
+
+            if (p_circ) {
+                tab_panel_open_ = false;
+                play_sfx(UiSound::Back);
+            } else if (net_menu_idx_ == 0u && (p_cross || p_sq)) {
+                std::snprintf(osk_buf_, sizeof(osk_buf_), "%s", settings_.player_nickname);
+                osk_row_ = 1u;
+                osk_col_ = 0u;
+                osk_upper_ = true;
+                osk_search_mode_ = false;
+                osk_hub_mode_ = false;
+                osk_open_ = true;
+                play_sfx(UiSound::OverlayOpen);
+            } else if (net_menu_idx_ != 0u) {
+                if (p_up && total_rows > 1u) {
+                    net_room_cursor_ = (net_room_cursor_ == 0u) ? static_cast<uint8_t>(total_rows - 1u)
+                                                                : static_cast<uint8_t>(net_room_cursor_ - 1u);
+                    play_sfx(UiSound::Move);
+                } else if (p_down && total_rows > 1u) {
+                    net_room_cursor_ = static_cast<uint8_t>((net_room_cursor_ + 1u) % total_rows);
+                    play_sfx(UiSound::Move);
+                } else if (p_tri) {
+                    res.action = ShellActionKind::HubRefreshRooms;
+                    play_sfx(UiSound::Move);
+                } else if (p_sq && net_menu_idx_ == 2u) {
+                    if (hub_state_.hub_port != 0u && hub_state_.hub_port != 27312u) {
+                        std::snprintf(osk_buf_, sizeof(osk_buf_), "%s:%u",
+                                      hub_state_.hub_host, static_cast<unsigned>(hub_state_.hub_port));
+                    } else {
+                        std::snprintf(osk_buf_, sizeof(osk_buf_), "%s",
+                                      hub_state_.hub_host[0] ? hub_state_.hub_host : "192.168.12.157");
+                    }
+                    osk_row_ = 0u;
+                    osk_col_ = 0u;
+                    osk_upper_ = true;
+                    osk_search_mode_ = false;
+                    osk_hub_mode_ = true;
+                    osk_open_ = true;
+                    play_sfx(UiSound::OverlayOpen);
+                } else if (p_cross) {
+                    if (hub_state_.active_room_id != 0u && net_room_cursor_ == 0u) {
+                        res.action = ShellActionKind::HubLeaveRoom;
+                        play_sfx(UiSound::Back);
+                    } else if (net_room_cursor_ == 0u) {
+                        res.action = ShellActionKind::HubHostRoom;
+                        res.game_index = selected_game_;
+                        play_sfx(UiSound::Confirm);
+                    } else if (static_cast<size_t>(net_room_cursor_ - 1u) < hub_state_.room_count) {
+                        res.action = ShellActionKind::HubJoinRoom;
+                        res.hub_room_id = hub_state_.rooms[net_room_cursor_ - 1u].room_id;
+                        res.game_index = selected_game_;
+                        play_sfx(UiSound::Confirm);
+                    }
+                }
+            }
         }
     } else if (hub_ == ConsoleHub::System) {
         auto item_count_for_cat = [](uint8_t cat) noexcept -> uint8_t {
             switch (cat) {
-                case 0u: return 4u;  // Appearance & Theme
-                case 1u: return 4u;  // Display & Shaders
-                case 2u: return 3u;  // Audio & Soundscape
-                case 3u: return 3u;  // DualSense Pro & Tester
+                case 0u: return 4u;  // Appearance
+                case 1u: return 2u;  // Display & Video (Shader, Perf HUD; Resolution locked to HD 4X Fullscreen)
+                case 2u: return 3u;  // Audio
+                case 3u: return 4u;  // Controller (Right Stick, Rumble, Menu Haptics, Start Input Test)
                 case 4u: return 3u;  // Storage & Backup
-                default: return 0u;  // System & Diagnostics (read-only telemetry)
+                case 5u: return 2u;  // Debug & System (Open Debug Console / Export Report)
+                default: return 0u;
             }
         };
 
-        if (!sys_focus_right_) {
-            if (p_up) {
+        if (!tab_panel_open_) {
+            // Settings Category List ONLY — press X to open the selected category's panel!
+            if (p_circ) {
+                hub_ = ConsoleHub::Games;
+                sync_tab_indicator(false);
+                update_adaptive_accent_target();
+                play_sfx(UiSound::Back);
+            } else if (p_up) {
                 sys_category_ = (sys_category_ == 0u) ? 5u : static_cast<uint8_t>(sys_category_ - 1u);
                 sys_item_ = 0u;
                 play_sfx(UiSound::Move);
@@ -1115,15 +1531,16 @@ ShellStepResult UiShell::update_60hz(const platform::PadState& pad, UiSoundscape
                 sys_category_ = static_cast<uint8_t>((sys_category_ + 1u) % 6u);
                 sys_item_ = 0u;
                 play_sfx(UiSound::Move);
-            } else if ((p_right || p_cross) && item_count_for_cat(sys_category_) > 0u) {
-                sys_focus_right_ = true;
+            } else if (p_cross && item_count_for_cat(sys_category_) > 0u) {
+                tab_panel_open_ = true;
                 sys_item_ = 0u;
                 play_sfx(UiSound::Confirm);
             }
         } else {
+            // Inside the selected Settings category's dedicated panel (Circle goes back to category list)
             const uint8_t n_items = item_count_for_cat(sys_category_);
             if (p_circ) {
-                sys_focus_right_ = false;
+                tab_panel_open_ = false;
                 play_sfx(UiSound::Back);
             } else if (p_up && n_items > 0u) {
                 sys_item_ = (sys_item_ == 0u) ? static_cast<uint8_t>(n_items - 1u) : static_cast<uint8_t>(sys_item_ - 1u);
@@ -1146,22 +1563,33 @@ ShellStepResult UiShell::update_60hz(const platform::PadState& pad, UiSoundscape
                         settings_.fast_boot = !settings_.fast_boot;
                     }
                 } else if (sys_category_ == 1u) {
-                    if (sys_item_ == 0u) settings_.default_render_mode = static_cast<uint8_t>((settings_.default_render_mode + dir + 4) % 4);
-                    else if (sys_item_ == 1u) settings_.default_display_shader = static_cast<uint8_t>((settings_.default_display_shader + dir + 4) % 4);
-                    else if (sys_item_ == 2u) settings_.default_fullscreen_4x ^= 1u;
+                    if (sys_item_ == 0u) settings_.default_display_shader = static_cast<uint8_t>((settings_.default_display_shader + dir + 4) % 4);
                     else settings_.default_perf_hud_mode = static_cast<uint8_t>((settings_.default_perf_hud_mode + dir + 3) % 3);
                 } else if (sys_category_ == 2u) {
                     if (sys_item_ == 0u) settings_.default_audio_filter = static_cast<uint8_t>((settings_.default_audio_filter + dir + 3) % 3);
                     else if (sys_item_ == 1u) settings_.sfx_enabled = !settings_.sfx_enabled;
-                    else settings_.hover_music_enabled = !settings_.hover_music_enabled;
+                    else {
+                        settings_.hover_music_enabled = !settings_.hover_music_enabled;
+                        if (!settings_.hover_music_enabled && sfx) sfx->stop_music();
+                    }
                 } else if (sys_category_ == 3u) {
-                    if (sys_item_ == 0u) settings_.default_right_stick_mode = static_cast<uint8_t>((settings_.default_right_stick_mode + dir + 4) % 4);
-                    else if (sys_item_ == 1u) {
+                    if (sys_item_ == 0u) {
+                        settings_.default_right_stick_mode = static_cast<uint8_t>((settings_.default_right_stick_mode + dir + 4) % 4);
+                    } else if (sys_item_ == 1u) {
                         settings_.default_rumble_strength = step_rumble(settings_.default_rumble_strength, dir);
                         if (settings_.default_rumble_strength > 0u) {
                             platform::set_pad_vibration(static_cast<uint8_t>((settings_.default_rumble_strength * 140u) / 100u), 0u);
                         }
-                    } else settings_.ui_haptics_enabled = !settings_.ui_haptics_enabled;
+                    } else if (sys_item_ == 2u) {
+                        settings_.ui_haptics_enabled = !settings_.ui_haptics_enabled;
+                    } else {
+                        changed = false;
+                        if (p_cross) {
+                            controller_test_active_ = true;
+                            controller_test_exit_hold_ = 0u;
+                            play_sfx(UiSound::OverlayOpen);
+                        }
+                    }
                 } else if (sys_category_ == 4u) {
                     changed = false;
                     if (p_cross) {
@@ -1169,13 +1597,27 @@ ShellStepResult UiShell::update_60hz(const platform::PadState& pad, UiSoundscape
                         else if (sys_item_ == 1u) res.action = ShellActionKind::ImportBackup;
                         else res.action = ShellActionKind::RescanLibrary;
                     }
+                } else if (sys_category_ == 5u) {
+                    changed = false;
+                    if (p_cross) {
+                        if (sys_item_ == 0u) {
+                            debug_panel_open_ = true;
+                            debug_tab_ = 0u;
+                        } else {
+                            res.action = ShellActionKind::ExportDebugReport;
+                        }
+                    }
                 }
                 if (changed) {
+                    settings_.default_render_mode = 3u;
+                    settings_.default_fullscreen_4x = 1u;
                     persist_shell_settings();
                     sync_selected_game_config();
                     res.settings_changed = true;
+                    play_sfx(UiSound::Confirm);
+                } else if (p_cross && !controller_test_active_) {
+                    play_sfx(UiSound::Confirm);
                 }
-                play_sfx(UiSound::Confirm);
             }
         }
     }
@@ -1187,865 +1629,1216 @@ ShellStepResult UiShell::update_60hz(const platform::PadState& pad, UiSoundscape
 }
 
 void UiShell::draw_top_bar(UiCanvas& canvas, const UiFontAtlas& font) const noexcept {
-    const uint32_t acc1 = accent1_.to_rgba();
-    const uint32_t acc2 = accent2_.to_rgba();
+    // 1. Top-Left: Circular User Avatar (custom PNG or clean bust) + Blue Online Status Dot + Username
+    constexpr float kAvCx = 128.0f;
+    constexpr float kAvCy = 78.0f;
+    constexpr float kAvR = 30.0f;
+    if (avatar_rgba_ && avatar_w_ > 0u && avatar_h_ > 0u) {
+        canvas.blit_image_cover_rounded(98, 48, 60, 60, avatar_rgba_, avatar_w_, avatar_h_, 30, 255u);
+    } else {
+        canvas.fill_circle(kAvCx, kAvCy, kAvR, rgba(44, 52, 68, 236));
+        const int32_t uw = font.icon_width(UiIcon::User, FontSize::Heading);
+        font.draw_icon(canvas,
+                       static_cast<int32_t>(kAvCx) - uw / 2,
+                       static_cast<int32_t>(kAvCy) - font.line_height(FontSize::Heading) / 2,
+                       UiIcon::User,
+                       FontSize::Heading,
+                       rgba(232, 238, 248, 235));
+    }
+    canvas.stroke_rounded_rect(static_cast<int32_t>(kAvCx - kAvR),
+                               static_cast<int32_t>(kAvCy - kAvR),
+                               60,
+                               60,
+                               30,
+                               1,
+                               rgba(255, 255, 255, 92));
+    canvas.fill_circle(kAvCx + 22.0f, kAvCy - 20.0f, 8.5f, rgba(9, 11, 16, 255));
+    canvas.fill_circle(kAvCx + 22.0f, kAvCy - 20.0f, 6.2f,
+                       diag_.net_connected ? theme::kAccentPsBlue : theme::kTextMuted);
 
-    // 1. Sculpted Frosted-Glass Brand Crest Pill (top-left)
-    canvas.draw_drop_shadow(72, 34, 178, 48, 24, 10, 96u);
-    canvas.fill_frosted_glass(72, 34, 178, 48, 24, rgba(12, 14, 22, 186), 62u);
-    canvas.stroke_rounded_rect(72, 34, 178, 48, 24, 1, with_alpha(acc1, 128u));
-    canvas.fill_circle(96.0f, 55.0f, 5.5f, acc1);
-    canvas.fill_circle(105.0f, 62.0f, 3.8f, acc2);
-    font.draw_text(canvas, 122, 47, "P5PSP", FontSize::BodyBold, theme::kTextPrimary);
+    const char* nick = settings_.player_nickname[0] ? settings_.player_nickname : "Player";
+    font.draw_text_ellipsis(canvas, 176, 66, 240, nick, FontSize::Body, theme::kTextPrimary, true);
 
-    // 2. Centered Floating Frosted-Glass Hub Switcher with Spring-Gliding Active Pill!
-    canvas.draw_drop_shadow(kSwitcherX, 32, kSwitcherW, 52, 26, 14, 118u);
-    canvas.fill_frosted_glass(kSwitcherX, 32, kSwitcherW, 52, 26, rgba(10, 12, 20, 192), 68u);
-    canvas.stroke_rounded_rect(kSwitcherX, 32, kSwitcherW, 52, 26, 1, rgba(255, 255, 255, 42));
+    // 2. Top-Center: Borderless 5-Tab PlayStation 5 Navigation flanked by L1 / R1
+    auto draw_bumper = [&](int32_t bx, const char* txt) {
+        canvas.fill_rounded_rect(bx, 66, 40, 24, 12, rgba(255, 255, 255, 28));
+        const int32_t tw = font.measure_text(txt, FontSize::Caption);
+        font.draw_text(canvas, bx + (40 - tw) / 2, 69, txt, FontSize::Caption, rgba(220, 226, 238, 196));
+    };
+    draw_bumper(488, "L1");
+    draw_bumper(1368, "R1");
 
-    // Spring-gliding luminous pill behind the active hub
-    const int32_t pill_x = static_cast<int32_t>(tab_indicator_x_.value + 0.5f);
-    const int32_t pill_w = static_cast<int32_t>(tab_indicator_w_.value + 0.5f);
-    const uint32_t active_pill_col = (hub_ == ConsoleHub::System) ? theme::kAccentCyan
-                                   : (hub_ == ConsoleHub::Saves) ? theme::kAccentEmerald
-                                   : (hub_ == ConsoleHub::Multiplayer) ? theme::kAccentViolet
-                                   : acc1;
-    canvas.fill_pill(pill_x, 38, pill_w, 40, active_pill_col);
-    const float sweep_phase = time_sec_ * 0.25f - static_cast<float>(static_cast<int>(time_sec_ * 0.25f));
-    canvas.draw_specular_sweep(pill_x, 38, pill_w, 40, 20, sweep_phase, 64u);
-
-    for (uint8_t h = 0u; h < 4u; ++h) {
+    for (uint8_t h = 0u; h < 5u; ++h) {
         const bool active = (static_cast<uint8_t>(hub_) == h);
-        const int32_t tw = font.measure_text(kHubNames[h], active ? FontSize::BodyBold : FontSize::Body);
-        const int32_t tx = kHubTabs[h].x + (kHubTabs[h].w - tw) / 2;
-        font.draw_text(canvas,
-                       tx,
-                       47,
-                       kHubNames[h],
-                       active ? FontSize::BodyBold : FontSize::Body,
-                       active ? theme::kBgAbyss : theme::kTextSecondary);
+        const FontSize fs = active ? FontSize::BodyBold : FontSize::Body;
+        const int32_t tw = font.measure_text(kHubNames[h], fs);
+        const int32_t tx = kHubSlots[h].center_x - tw / 2;
+        font.draw_text_shadow(canvas,
+                              tx,
+                              66,
+                              kHubNames[h],
+                              fs,
+                              active ? theme::kTextPrimary : rgba(212, 218, 230, 172),
+                              135u);
     }
 
-    // 3. Right Frosted Hardware & Session Telemetry Cluster
-    canvas.fill_frosted_glass(1498, 38, 124, 40, 20, rgba(12, 14, 22, 184), 48u);
-    canvas.stroke_rounded_rect(1498, 38, 124, 40, 20, 1, with_alpha(acc2, 92u));
-    canvas.fill_circle(1518.0f, 58.0f, 4.5f, acc2);
-    font.draw_text(canvas, 1532, 50, "RDNA2", FontSize::Caption, theme::kTextPrimary);
+    // Spring-gliding PS5 Royal Blue active underline pill
+    const int32_t bar_x = static_cast<int32_t>(tab_indicator_x_.value + 0.5f);
+    const int32_t bar_w = static_cast<int32_t>(tab_indicator_w_.value + 0.5f);
+    canvas.fill_pill(bar_x, 102, bar_w, 5, theme::kAccentPsBlue);
 
-    canvas.fill_frosted_glass(1632, 38, 118, 40, 20, rgba(12, 14, 22, 184), 48u);
-    canvas.stroke_rounded_rect(1632, 38, 118, 40, 20, 1, theme::kGlassBorder);
-    canvas.fill_circle(1652.0f, 58.0f, 4.5f, diag_.audio_ready ? theme::kAccentEmerald : theme::kAccentAmber);
-    font.draw_text(canvas, 1666, 50, diag_.audio_ready ? "48KHZ" : "MUTE", FontSize::Caption, theme::kTextPrimary);
+    // 3. Top-Right: Live Dynamic Wi-Fi / LAN Signal Indicator + Live 12-Hour Local Clock
+    uint32_t hh = 12u, mm = 0u;
+    (void)platform::get_local_time_hm(hh, mm);
+    const char* ampm = (hh >= 12u) ? "PM" : "AM";
+    const uint32_t hh12 = (hh % 12u == 0u) ? 12u : (hh % 12u);
+    char clock_buf[24];
+    std::snprintf(clock_buf, sizeof(clock_buf), "%u:%02u %s", static_cast<unsigned>(hh12), static_cast<unsigned>(mm), ampm);
+    const int32_t cw = font.measure_text(clock_buf, FontSize::Body);
+    const int32_t clock_x = 1824 - cw;
+    font.draw_text_shadow(canvas, clock_x, 66, clock_buf, FontSize::Body, theme::kTextPrimary, 140u);
 
-    canvas.fill_frosted_glass(1760, 38, 88, 40, 20, rgba(12, 14, 22, 184), 48u);
-    canvas.stroke_rounded_rect(1760, 38, 88, 40, 20, 1, theme::kGlassBorder);
-    canvas.fill_circle(1781.0f, 58.0f, 4.5f, diag_.pad_connected ? acc1 : theme::kTextMuted);
-    font.draw_text(canvas, 1796, 50, "P1", FontSize::Caption, diag_.pad_connected ? theme::kTextPrimary : theme::kTextMuted);
+    const int32_t net_x = clock_x - 42;
+    if (!diag_.net_connected) {
+        // Offline dimmed Wi-Fi + subtle slash
+        font.draw_icon(canvas, net_x, 63, UiIcon::Wifi, FontSize::Heading, rgba(160, 168, 184, 110));
+        canvas.draw_line(static_cast<float>(net_x + 3), 85.0f, static_cast<float>(net_x + 23), 66.0f, 2.0f, theme::kAccentRose);
+    } else if (!diag_.net_is_wifi) {
+        // Wired Ethernet active (crisp globe / full link)
+        font.draw_icon(canvas, net_x, 63, UiIcon::Globe, FontSize::Heading, theme::kTextPrimary);
+    } else {
+        // Live Wi-Fi signal strength bars (1..3 based on net_signal_percent)
+        const uint8_t sig = diag_.net_signal_percent;
+        const uint32_t c_full = theme::kTextPrimary;
+        const uint32_t c_dim = rgba(160, 168, 184, 90);
+        const int32_t bx0 = net_x + 2;
+        canvas.fill_rounded_rect(bx0 + 0,  79, 4,  8, 2, c_full);
+        canvas.fill_rounded_rect(bx0 + 6,  74, 4, 13, 2, sig >= 35u ? c_full : c_dim);
+        canvas.fill_rounded_rect(bx0 + 12, 69, 4, 18, 2, sig >= 65u ? c_full : c_dim);
+        canvas.fill_rounded_rect(bx0 + 18, 64, 4, 23, 2, sig >= 85u ? c_full : c_dim);
+    }
 }
 
 void UiShell::draw_games_hub(UiCanvas& canvas, const UiFontAtlas& font, const UiSoundscape* sfx) const noexcept {
-    const uint32_t acc1 = accent1_.to_rgba();
-    const uint32_t acc2 = accent2_.to_rgba();
-
-    // If Grid View is open, render the 4-column frosted library view!
     if (grid_blend_.value > 0.5f) {
         draw_games_grid_view(canvas, font);
-        if (drawer_slide_.value > 0.01f) {
-            draw_game_settings_drawer(canvas, font);
-        }
         return;
     }
-
-    // If Down-Scrolled Per-Game Hub is fully open, render Layer 1!
     if (game_hub_scroll_.value > 0.5f) {
         draw_game_detail_hub(canvas, font, sfx);
-        if (drawer_slide_.value > 0.01f) {
-            draw_game_settings_drawer(canvas, font);
-        }
         return;
     }
 
     const int32_t slide_x = static_cast<int32_t>(hub_slide_offset_.value);
-    const int32_t scroll_up = static_cast<int32_t>(game_hub_scroll_.value * 140.0f);
+    const int32_t scroll_up = static_cast<int32_t>(game_hub_scroll_.value * 120.0f);
 
-    // Rich two-stage bottom-dock obsidian scrim (upper showcase stays vivid, hero & dock get crisp readability)
-    canvas.fill_gradient_v(0, 420, 1920, 280, rgba(7, 8, 13, 0), rgba(7, 8, 13, 196));
-    canvas.fill_gradient_v(0, 700, 1920, 380, rgba(7, 8, 13, 196), rgba(7, 8, 13, 248));
+    // NOTE: Top/bottom/left atmospheric vignette is rendered directly inside the 0.3 ms RDNA2 GPU
+    // backdrop shader (and CPU fallback), eliminating >1M single-threaded alpha-blend writes per frame!
 
-    // Official PSP PIC0.PNG Floating Game Logo / Info Overlay in upper-right showcase safe zone!
-    if (pic0_curr_ && pic0_curr_w_ > 16u && pic0_curr_h_ > 16u) {
-        const uint8_t pic0_a = static_cast<uint8_t>(clamp_01(pic_fade_) * 238.0f);
-        const int32_t max_w = 420;
-        const int32_t max_h = 220;
-        int32_t dw = static_cast<int32_t>(pic0_curr_w_) * 4 / 3;
-        int32_t dh = static_cast<int32_t>(pic0_curr_h_) * 4 / 3;
-        if (dw > max_w) {
-            dh = (dh * max_w) / dw;
-            dw = max_w;
-        }
-        if (dh > max_h) {
-            dw = (dw * max_h) / dh;
-            dh = max_h;
-        }
-        const int32_t px0 = 1842 - dw + slide_x;
-        const int32_t py0 = 132 - scroll_up;
-        canvas.blit_image_rounded(px0, py0, dw, dh, pic0_curr_, pic0_curr_w_, pic0_curr_h_, 12, pic0_a);
-    }
-
-    // 1. Cinematic Hero Stage (anchored directly above the Floating Frosted Bottom Dock)
+    // 1. Minimalist Left Hero Info: Game Title + Time played ONLY (clean, zero clutter!)
     if (filtered_count_ > 0u && selected_game_ < game_count_) {
         const auto& g = games_[selected_game_];
-        const int32_t hx0 = 80 + slide_x;
-        const int32_t hy0 = 516 - scroll_up;
+        const int32_t hx0 = 96 + slide_x;
+        const int32_t hy0 = 266 - scroll_up;
 
-        // Smoked Frosted Eyebrow Pill
-        const char* eyebrow = (g.last_played_seq > 0u && filter_ == LibraryFilter::Recent)
-                                  ? "CONTINUE PLAYING"
-                                  : (g.favorite ? "FAVORITE TITLE" : (g.is_builtin ? "BUILT-IN HOMEBREW" : "PSP UMD LIBRARY"));
-        const int32_t ew = font.measure_text(eyebrow, FontSize::Caption) + 42;
-        canvas.fill_frosted_glass(hx0, hy0, ew, 30, 15, rgba(10, 12, 19, 190), 54u);
-        canvas.stroke_rounded_rect(hx0, hy0, ew, 30, 15, 1, with_alpha(acc1, 145u));
-        canvas.fill_circle(static_cast<float>(hx0 + 16), static_cast<float>(hy0 + 15), 4.2f, acc1);
-        font.draw_text(canvas, hx0 + 28, hy0 + 7, eyebrow, FontSize::Caption, theme::kAccentGold);
+        font.draw_text_ellipsis(canvas, hx0, hy0, 960, g.title, FontSize::Display, theme::kTextPrimary, true);
 
-        // Bold Display Hero Game Title
-        font.draw_text_ellipsis(canvas, hx0, hy0 + 38, 1020, g.title, FontSize::Hero, theme::kTextPrimary, true);
-
-        // Technical Metadata Frosted Chips (Region/DiscID, Render Mode, Playtime, Size, Save, Music)
-        int32_t px = hx0;
-        const int32_t py = hy0 + 96;
-        auto draw_pill = [&](const char* label, uint32_t col, UiIcon opt_icon = UiIcon::Count) {
-            if (!label || label[0] == '\0') return;
-            const bool has_ic = (opt_icon != UiIcon::Count);
-            const int32_t ic_w = has_ic ? (font.icon_width(opt_icon, FontSize::Caption) + 6) : 0;
-            const int32_t tw = font.measure_text(label, FontSize::Caption);
-            const int32_t bw = ic_w + tw + 24;
-            canvas.fill_frosted_glass(px, py, bw, 32, 16, rgba(12, 14, 22, 194), 40u);
-            canvas.stroke_rounded_rect(px, py, bw, 32, 16, 1, with_alpha(col, 130u));
-            int32_t tx = px + 12;
-            if (has_ic) {
-                font.draw_icon(canvas, tx, py + 8, opt_icon, FontSize::Caption, col);
-                tx += ic_w;
-            }
-            font.draw_text(canvas, tx, py + 8, label, FontSize::Caption, col);
-            px += bw + 9;
-        };
-
-        if (g.region_tag[0]) draw_pill(g.region_tag, acc1);
-        draw_pill(g.disc_id[0] ? g.disc_id : "LOCAL", theme::kTextSecondary);
-        draw_pill(render_mode_short(active_game_cfg_.render_mode), acc2);
-        if (active_game_cfg_.display_shader > 0u) {
-            draw_pill(display_shader_short(active_game_cfg_.display_shader), theme::kAccentViolet);
-        }
+        const int32_t lbl_y = hy0 + 96;
+        const int32_t val_y = hy0 + 136;
+        font.draw_text_shadow(canvas, hx0, lbl_y, "Time played", FontSize::Body, rgba(210, 218, 232, 204), 130u);
         char pt_buf[24]{};
         format_playtime(g.playtime_seconds, pt_buf, sizeof(pt_buf));
-        draw_pill(pt_buf, theme::kTextPrimary, UiIcon::Clock);
-        char sz_buf[24]{};
-        format_bytes(g.file_size_bytes, sz_buf, sizeof(sz_buf));
-        if (sz_buf[0]) draw_pill(sz_buf, theme::kTextSecondary);
-        if (g.has_save) draw_pill("SAVE", theme::kAccentEmerald);
-        if (sfx && sfx->is_music_playing()) draw_pill("THEME", theme::kAccentGold, UiIcon::Music);
-
-        // Sculpted Right-Aligned Hero Action Bar (PLAY GAME with bloom & specular sweep + compact glass pills)
-        struct BtnSpec {
-            UiIcon icon;
-            const char* label;
-            int32_t w;
-        };
-        const BtnSpec btns[5] = {
-            {UiIcon::Play,        "PLAY GAME", 220},
-            {UiIcon::ChevronDown, "HUB",       104},
-            {UiIcon::Gear,        "SETTINGS",  152},
-            {UiIcon::Star,        g.favorite ? "SAVED" : "FAV", 108},
-            {UiIcon::Grid,        "GRID",      106},
-        };
-        const int32_t bar_total_w = btns[0].w + btns[1].w + btns[2].w + btns[3].w + btns[4].w + 4 * 10;
-        int32_t bx = 1844 - bar_total_w + slide_x;
-        const int32_t by = hy0 + 82;
-        const float sweep_phase = (time_sec_ * 0.38f) - static_cast<float>(static_cast<int>(time_sec_ * 0.38f));
-
-        for (uint8_t b = 0u; b < 5u; ++b) {
-            const bool primary = (b == 0u);
-            const bool focused = (games_row_ == 1u && hero_btn_ == b);
-            const uint32_t fg = (focused || primary) ? theme::kBgAbyss : theme::kTextPrimary;
-            if (focused || primary) {
-                const float glow_i = focused ? 1.0f : (0.45f + 0.20f * core::fmath::vfpu_sin_f(time_sec_ * 1.4f));
-                canvas.draw_focus_glow(bx, by, btns[b].w, 54, 27, primary ? acc1 : theme::kAccentGold, glow_i);
-                canvas.fill_pill(bx, by, btns[b].w, 54, focused ? theme::kAccentGold : acc1);
-                canvas.draw_specular_sweep(bx, by, btns[b].w, 54, 27, sweep_phase, focused ? 96u : 68u);
-                if (focused) {
-                    canvas.stroke_rounded_rect(bx - 3, by - 3, btns[b].w + 6, 60, 30, 2, theme::kTextPrimary);
-                }
-            } else {
-                canvas.fill_frosted_glass(bx, by, btns[b].w, 54, 27, rgba(16, 19, 30, 186), 54u);
-                canvas.stroke_rounded_rect(bx, by, btns[b].w, 54, 27, 1, theme::kGlassBorder);
-            }
-            const FontSize bfont = (primary || focused) ? FontSize::BodyBold : FontSize::Body;
-            const int32_t ic_w = font.icon_width(btns[b].icon, FontSize::Body);
-            const int32_t lw = font.measure_text(btns[b].label, bfont);
-            const int32_t content_x = bx + (btns[b].w - (ic_w + 8 + lw)) / 2;
-            font.draw_icon(canvas, content_x, by + 16, btns[b].icon, FontSize::Body, fg);
-            font.draw_text(canvas, content_x + ic_w + 8, by + 16, btns[b].label, bfont, fg);
-            bx += btns[b].w + 10;
-        }
+        font.draw_text_shadow(canvas, hx0, val_y, pt_buf, FontSize::Heading, theme::kTextPrimary, 155u);
     }
 
-    // 2. Floating Frosted-Glass Bottom Game Dock
-    constexpr int32_t kDockX = 72;
-    const int32_t kDockY = 690 - scroll_up;
-    constexpr int32_t kDockW = 1776;
-    constexpr int32_t kDockH = 286;
-    canvas.draw_drop_shadow(kDockX, kDockY, kDockW, kDockH, 28, 22, 148u);
-    canvas.fill_frosted_glass(kDockX, kDockY, kDockW, kDockH, 28, rgba(10, 12, 20, 186), 68u);
-    canvas.stroke_rounded_rect(kDockX,
-                               kDockY,
-                               kDockW,
-                               kDockH,
-                               28,
-                               1,
-                               games_row_ == 0u ? with_alpha(acc1, 130u) : theme::kGlassBorder);
-
-    // Dock Top Header Strip: Filter Tabs (left) + View/Count (right)
-    int32_t fx = kDockX + 26;
-    const int32_t fy = kDockY + 14;
-    for (uint8_t f = 0u; f < static_cast<uint8_t>(LibraryFilter::Count); ++f) {
-        const auto ff = static_cast<LibraryFilter>(f);
-        const bool active = (ff == filter_);
-        const char* lbl = filter_name(ff);
-        const int32_t tw = font.measure_text(lbl, FontSize::Caption);
-        const int32_t pw = tw + 24;
-        if (active) {
-            canvas.fill_pill(fx, fy, pw, 26, with_alpha(acc1, 220u));
-            font.draw_text(canvas, fx + 12, fy + 5, lbl, FontSize::Caption, theme::kBgAbyss);
+    if (filter_ != LibraryFilter::All || search_query_[0] != '\0') {
+        char flbl[96];
+        if (search_query_[0] != '\0') {
+            std::snprintf(flbl, sizeof(flbl), "Search: \"%s\" (%zu match%s)  -  Press O to clear",
+                          search_query_, filtered_count_, filtered_count_ == 1u ? "" : "es");
         } else {
-            canvas.fill_pill(fx, fy, pw, 26, rgba(255, 255, 255, 16));
-            font.draw_text(canvas, fx + 12, fy + 5, lbl, FontSize::Caption, theme::kTextSecondary);
+            std::snprintf(flbl, sizeof(flbl), "Filter: %s", filter_name(filter_));
         }
-        fx += pw + 8;
+        font.draw_text_shadow(canvas, 96 + slide_x, 518 - scroll_up, flbl, FontSize::Caption, theme::kAccentBlueSoft, 130u);
     }
 
-    // Right side of Dock Header: Down-for-Hub cue + Counter
-    char cnt_buf[40];
-    std::snprintf(cnt_buf,
-                  sizeof(cnt_buf),
-                  "%02zu / %02zu",
-                  filtered_count_ > 0u ? (filtered_cursor_ + 1u) : 0u,
-                  filtered_count_);
-    const int32_t cw_cnt = font.measure_text(cnt_buf, FontSize::Caption);
-    font.draw_text(canvas, kDockX + kDockW - cw_cnt - 28, fy + 5, cnt_buf, FontSize::Caption, theme::kTextSecondary);
-    if (filtered_count_ > 0u) {
-        const char* hub_cue = "DOWN  Game Hub";
-        const int32_t hcw = font.measure_text(hub_cue, FontSize::Caption) + 26;
-        const int32_t hcx = kDockX + kDockW - cw_cnt - 48 - hcw;
-        font.draw_icon(canvas, hcx, fy + 5, UiIcon::ChevronDown, FontSize::Caption, acc1);
-        font.draw_text(canvas, hcx + 20, fy + 5, hub_cue, FontSize::Caption, theme::kTextMuted);
-    }
+    // 2. Borderless Asymmetric Bottom-Aligned Square Game Cover Row
+    constexpr int32_t kAnchorX = 96;
+    const int32_t kBottomY = 936 - scroll_up;
+    constexpr float kFocusSize = 376.0f;
+    constexpr float kSmallSize = 276.0f;
+    constexpr float kFocusGap = 44.0f;
+    constexpr float kSmallGap = 34.0f;
 
-    // Floating Game Cards inside the Frosted Dock
-    constexpr int32_t kBaseW = 246;
-    constexpr int32_t kBaseH = 140;
-    constexpr int32_t kGap = 24;
-    constexpr int32_t kStride = kBaseW + kGap;
-    const int32_t base_y = kDockY + 92;
-
-    float scroll_px = carousel_scroll_.value * static_cast<float>(kStride);
-    constexpr float kMaxVis = 5.4f;
-    if (static_cast<float>(filtered_count_) > kMaxVis) {
-        const float max_s = (static_cast<float>(filtered_count_) - kMaxVis) * static_cast<float>(kStride);
-        scroll_px = std::clamp(scroll_px - 2.0f * static_cast<float>(kStride), 0.0f, max_s);
-    } else {
-        scroll_px = 0.0f;
-    }
-
-    canvas.set_scissor(kDockX + 16, kDockY + 46, kDockW - 32, kDockH - 52);
     if (filtered_count_ == 0u) {
-        font.draw_text(canvas, kDockX + 44, kDockY + 130, "No titles match this filter — press L2 / R2 to switch back to ALL.", FontSize::Body, theme::kTextSecondary);
-    }
+        font.draw_text_shadow(canvas,
+                              kAnchorX + slide_x,
+                              756 - scroll_up,
+                              "No games match this filter. Press Options to change filter.",
+                              FontSize::Heading,
+                              theme::kTextSecondary,
+                              150u);
+    } else {
+        const float scroll_idx = carousel_scroll_.value;
+        float tile_sizes[kMaxGames]{};
+        float tile_x[kMaxGames]{};
 
-    const float card_sweep = (time_sec_ * 0.30f) - static_cast<float>(static_cast<int>(time_sec_ * 0.30f));
-    for (size_t fi = 0u; fi < filtered_count_; ++fi) {
-        const size_t gi = filtered_indices_[fi];
-        const bool is_sel = (fi == filtered_cursor_);
-        const float raw_x = static_cast<float>(kDockX + 42 + slide_x) + static_cast<float>(fi) * static_cast<float>(kStride) - scroll_px;
-        if (raw_x + static_cast<float>(kBaseW + 40) < static_cast<float>(kDockX) ||
-            raw_x - 40.0f > static_cast<float>(kDockX + kDockW)) {
-            continue;
+        for (size_t fi = 0u; fi < filtered_count_; ++fi) {
+            const float d = core::fmath::fabs_f(static_cast<float>(fi) - scroll_idx);
+            const float focus_w = ease_out_cubic(clamp_01(1.0f - d));
+            tile_sizes[fi] = kSmallSize + (kFocusSize - kSmallSize) * focus_w;
         }
 
-        // True PS5-style Z-lift + scale pop on the focused card
-        const float s = is_sel ? (1.0f + 0.13f * clamp_01(focus_scale_.value)) : 1.0f;
-        const int32_t cw = static_cast<int32_t>(static_cast<float>(kBaseW) * s);
-        const int32_t ch = static_cast<int32_t>(static_cast<float>(kBaseH) * s);
-        const int32_t cx = static_cast<int32_t>(raw_x) - (cw - kBaseW) / 2;
-        const int32_t lift_y = is_sel ? 12 : 0;
-        const int32_t cy = base_y - (ch - kBaseH) / 2 - lift_y;
-
-        if (is_sel) {
-            const float pulse = 0.72f + 0.24f * core::fmath::vfpu_sin_f(time_sec_ * 1.8f);
-            canvas.draw_focus_glow(cx, cy, cw, ch, 18, acc1, (games_row_ == 0u) ? pulse : 0.38f);
+        float cum_x[kMaxGames]{};
+        cum_x[0] = 0.0f;
+        for (size_t fi = 1u; fi < filtered_count_; ++fi) {
+            const float prev_d = core::fmath::fabs_f(static_cast<float>(fi - 1u) - scroll_idx);
+            const float prev_focus = clamp_01(1.0f - prev_d);
+            const float gap = kSmallGap + (kFocusGap - kSmallGap) * prev_focus;
+            cum_x[fi] = cum_x[fi - 1u] + tile_sizes[fi - 1u] + gap;
         }
-        canvas.draw_drop_shadow(cx, cy, cw, ch, 16, is_sel ? 18 : 8, is_sel ? 140u : 80u);
 
-        if (games_[gi].has_icon && games_[gi].icon_rgba) {
-            canvas.blit_image_rounded(cx, cy, cw, ch, games_[gi].icon_rgba, games_[gi].icon_w, games_[gi].icon_h, 16, is_sel ? 255u : 210u);
-        } else {
-            canvas.fill_frosted_glass(cx, cy, cw, ch, 16, is_sel ? rgba(28, 30, 44, 210) : rgba(16, 18, 28, 195), 48u);
-            font.draw_text_ellipsis(canvas,
-                                    cx + 18,
-                                    cy + ch / 2 - 12,
-                                    cw - 36,
-                                    games_[gi].title,
-                                    is_sel ? FontSize::BodyBold : FontSize::Body,
-                                    is_sel ? theme::kTextPrimary : theme::kTextSecondary,
-                                    true);
+        const size_t i0 = std::min<size_t>(static_cast<size_t>(std::max(0.0f, scroll_idx)), filtered_count_ - 1u);
+        const size_t i1 = std::min<size_t>(i0 + 1u, filtered_count_ - 1u);
+        const float frac = clamp_01(scroll_idx - static_cast<float>(i0));
+        const float cam_x = cum_x[i0] + (cum_x[i1] - cum_x[i0]) * frac;
+
+        for (size_t fi = 0u; fi < filtered_count_; ++fi) {
+            tile_x[fi] = static_cast<float>(kAnchorX + slide_x) + (cum_x[fi] - cam_x);
         }
-        if (is_sel) {
-            if (games_row_ == 0u) {
-                canvas.draw_specular_sweep(cx, cy, cw, ch, 16, card_sweep, 76u);
+
+        auto draw_tile = [&](size_t fi) {
+            const size_t gi = filtered_indices_[fi];
+            const bool is_sel = (fi == filtered_cursor_);
+            const int32_t sz = static_cast<int32_t>(tile_sizes[fi] + 0.5f);
+            const int32_t cx = static_cast<int32_t>(tile_x[fi] + 0.5f);
+            const int32_t cy = kBottomY - sz;
+            if (cx + sz < -20 || cx > 1940) return;
+
+            const int32_t rad = is_sel ? 26 : 22;
+            canvas.draw_drop_shadow(cx, cy, sz, sz, rad, is_sel ? 16 : 10, is_sel ? 135u : 88u);
+
+            if (games_[gi].has_icon && games_[gi].icon_rgba) {
+                canvas.blit_image_cover_rounded(cx,
+                                                cy,
+                                                sz,
+                                                sz,
+                                                games_[gi].icon_rgba,
+                                                games_[gi].icon_w,
+                                                games_[gi].icon_h,
+                                                rad,
+                                                255u);
+            } else {
+                draw_fallback_cover_tile(canvas, font, cx, cy, sz, rad, games_[gi], is_sel);
             }
-            const uint32_t ring = (games_row_ == 0u) ? acc1 : with_alpha(acc1, 130u);
-            canvas.stroke_rounded_rect(cx - 2, cy - 2, cw + 4, ch + 4, 18, 3, ring);
-            // Glossy reflection bar & luminous indicator pip centered under the elevated card
-            canvas.fill_pill(cx + (cw - 64) / 2, cy + ch + 11, 64, 4, ring);
-        } else {
-            canvas.stroke_rounded_rect(cx, cy, cw, ch, 16, 1, theme::kGlassBorder);
+
+            if (is_sel) {
+                canvas.stroke_rounded_rect(cx + 1, cy + 1, sz - 2, sz - 2, rad - 1, 1, rgba(0, 0, 0, 128));
+                canvas.stroke_rounded_rect(cx - 2, cy - 2, sz + 4, sz + 4, rad + 2, 2, theme::kFocusRing);
+            } else {
+                canvas.stroke_rounded_rect(cx, cy, sz, sz, rad, 1, rgba(255, 255, 255, 28));
+            }
+
+            if (games_[gi].favorite) {
+                canvas.fill_circle(static_cast<float>(cx + sz - 22), static_cast<float>(cy + 22), 13.0f, rgba(8, 10, 16, 200));
+                font.draw_icon(canvas, cx + sz - 30, cy + 14, UiIcon::Star, FontSize::Caption, theme::kAccentGold);
+            }
+        };
+
+        for (size_t fi = 0u; fi < filtered_count_; ++fi) {
+            if (fi != filtered_cursor_) draw_tile(fi);
         }
-        if (games_[gi].favorite) {
-            canvas.fill_circle(static_cast<float>(cx + cw - 20), static_cast<float>(cy + 20), 12.0f, rgba(7, 8, 13, 218));
-            font.draw_icon(canvas, cx + cw - 28, cy + 12, UiIcon::Star, FontSize::Caption, theme::kAccentAmber);
+        if (filtered_cursor_ < filtered_count_) {
+            draw_tile(filtered_cursor_);
         }
     }
-    canvas.reset_scissor();
 
-    // 3. First-Party PlayStation Controller Badge Legend
-    int32_t bx = 76;
-    constexpr int32_t by = 1008;
-    bx += font.draw_face_badge(canvas, bx, by, UiIcon::Cross, "Launch");
-    bx += font.draw_face_badge(canvas, bx, by, UiIcon::Square, "Favorite");
-    bx += font.draw_face_badge(canvas, bx, by, UiIcon::Triangle, "Rescan");
-    bx += font.draw_keycap_badge(canvas, bx, by, "L2/R2", "Filter");
-    bx += font.draw_keycap_badge(canvas, bx, by, "R3", "Grid");
-    bx += font.draw_keycap_badge(canvas, bx, by, "OPT", "Settings");
-
-    const int32_t rw = font.measure_keycap_badge("L1/R1", "Switch Hub") - 22;
-    (void)font.draw_keycap_badge(canvas, 1848 - rw, by, "L1/R1", "Switch Hub");
-
-    if (drawer_slide_.value > 0.01f) {
-        draw_game_settings_drawer(canvas, font);
+    // 3. Minimalist PS5 Bottom Bar (matches reference: X Play  /\ Search  Options)
+    int32_t bx = 96;
+    constexpr int32_t by = 1002;
+    bx += font.draw_face_badge(canvas, bx, by, UiIcon::Cross, "Play", theme::kTextPrimary);
+    bx += font.draw_face_badge(canvas, bx, by, UiIcon::Triangle, "Search", theme::kTextSecondary);
+    bx += font.draw_options_badge(canvas, bx, by, "Options", theme::kTextSecondary);
+    if (search_query_[0] != '\0') {
+        (void)font.draw_face_badge(canvas, bx, by, UiIcon::Circle, "Clear Search", theme::kAccentBlueSoft);
     }
+
+    draw_bottom_hw_status(canvas, font, diag_.pad_connected, diag_.pad_battery_bars, diag_.pad_charging);
 }
 
 void UiShell::draw_game_detail_hub(UiCanvas& canvas, const UiFontAtlas& font, const UiSoundscape* sfx) const noexcept {
-    const uint32_t acc1 = accent1_.to_rgba();
-    const uint32_t acc2 = accent2_.to_rgba();
-
-    // Full-screen rich frosted backdrop veil so the 3 Activity Cards pop crisply
-    canvas.fill_frosted_glass(0, 0, 1920, 1080, 0, rgba(8, 10, 16, 178), 0u);
+    (void)sfx;
+    canvas.fill_frosted_glass(0, 0, 1920, 1080, 0, rgba(9, 11, 16, 192), 0u);
     if (selected_game_ >= game_count_) return;
     const auto& g = games_[selected_game_];
 
-    // Sticky Top Game Header Banner
-    canvas.draw_drop_shadow(72, 110, 1776, 118, 22, 14, 120u);
-    canvas.fill_frosted_glass(72, 110, 1776, 118, 22, rgba(14, 16, 26, 200), 60u);
-    canvas.stroke_rounded_rect(72, 110, 1776, 118, 22, 1, with_alpha(acc1, 130u));
+    canvas.draw_drop_shadow(96, 134, 1728, 116, 22, 14, 110u);
+    canvas.fill_frosted_glass(96, 134, 1728, 116, 22, rgba(18, 21, 30, 214), 48u);
+    canvas.stroke_rounded_rect(96, 134, 1728, 116, 22, 1, theme::kGlassBorder);
 
     if (g.has_icon && g.icon_rgba) {
-        canvas.blit_image_rounded(96, 127, 152, 84, g.icon_rgba, g.icon_w, g.icon_h, 12);
+        canvas.blit_image_cover_rounded(118, 148, 88, 88, g.icon_rgba, g.icon_w, g.icon_h, 14);
     } else {
-        canvas.fill_rounded_rect(96, 127, 152, 84, 12, theme::kGlassElevated);
+        canvas.fill_rounded_rect(118, 148, 88, 88, 14, theme::kGlassElevated);
     }
-    font.draw_text_ellipsis(canvas, 272, 128, 1120, g.title, FontSize::Heading, theme::kTextPrimary, true);
+    font.draw_text_ellipsis(canvas, 228, 152, 1180, g.title, FontSize::Heading, theme::kTextPrimary, true);
     char sub[128];
     char pt[24]{}, sz[24]{};
     format_playtime(g.playtime_seconds, pt, sizeof(pt));
     format_bytes(g.file_size_bytes, sz, sizeof(sz));
     std::snprintf(sub,
                   sizeof(sub),
-                  "%s   |   %s   |   Playtime: %s   |   Sessions: %u%s%s",
+                  "%s   |   %s   |   Time played: %s   |   Sessions: %u%s%s",
                   g.region_tag[0] ? g.region_tag : "PSP",
-                  g.disc_id[0] ? g.disc_id : "LOCAL",
+                  g.disc_id[0] ? g.disc_id : "Local",
                   pt,
                   static_cast<unsigned>(g.launch_count),
                   sz[0] ? "   |   " : "",
                   sz);
-    font.draw_text(canvas, 272, 174, sub, FontSize::Body, theme::kTextSecondary);
-    if (sfx && sfx->is_music_playing()) {
-        font.draw_icon(canvas, 1700, 156, UiIcon::Music, FontSize::Body, theme::kAccentGold);
-        font.draw_text(canvas, 1730, 156, "THEME", FontSize::Caption, theme::kAccentGold);
-    }
+    font.draw_text(canvas, 228, 196, sub, FontSize::Body, theme::kTextSecondary);
 
-    // 3 Side-by-Side Frosted-Glass Activity Cards
-    constexpr int32_t kCardY = 256;
-    constexpr int32_t kCardH = 716;
+    constexpr int32_t kCardY = 278;
+    constexpr int32_t kCardH = 684;
     constexpr int32_t kGap = 24;
-    constexpr int32_t kW0 = 516;
-    constexpr int32_t kW1 = 684;
-    constexpr int32_t kW2 = 528;
-    constexpr int32_t kX0 = 72;
+    constexpr int32_t kW0 = 504;
+    constexpr int32_t kW1 = 668;
+    constexpr int32_t kW2 = 508;
+    constexpr int32_t kX0 = 96;
     constexpr int32_t kX1 = kX0 + kW0 + kGap;
     constexpr int32_t kX2 = kX1 + kW1 + kGap;
 
     auto draw_card_shell = [&](int32_t x, int32_t w, uint8_t card_idx, UiIcon ic, const char* title) {
         const bool active = (game_hub_card_ == card_idx);
-        if (active) {
-            canvas.draw_focus_glow(x, kCardY, w, kCardH, 24, acc1, 0.55f);
-        }
-        canvas.draw_drop_shadow(x, kCardY, w, kCardH, 24, 16, 128u);
-        canvas.fill_frosted_glass(x, kCardY, w, kCardH, 24, active ? rgba(16, 19, 30, 196) : rgba(12, 14, 22, 184), 62u);
-        canvas.stroke_rounded_rect(x, kCardY, w, kCardH, 24, active ? 2 : 1, active ? acc1 : theme::kGlassBorder);
-        font.draw_icon(canvas, x + 28, kCardY + 26, ic, FontSize::Heading, active ? acc1 : acc2);
+        canvas.draw_drop_shadow(x, kCardY, w, kCardH, 22, 12, 112u);
+        canvas.fill_frosted_glass(x, kCardY, w, kCardH, 22, active ? rgba(22, 26, 36, 218) : rgba(16, 19, 27, 200), 46u);
+        canvas.stroke_rounded_rect(x, kCardY, w, kCardH, 22, active ? 2 : 1, active ? theme::kFocusRing : theme::kGlassBorder);
+        font.draw_icon(canvas, x + 28, kCardY + 26, ic, FontSize::Heading, active ? theme::kTextPrimary : theme::kTextSecondary);
         font.draw_text(canvas, x + 68, kCardY + 24, title, FontSize::Heading, theme::kTextPrimary);
         canvas.fill_rect(x + 28, kCardY + 68, w - 56, 1, theme::kGlassBorder);
     };
 
-    // Card 0: Overview & Launch Actions
-    draw_card_shell(kX0, kW0, 0u, UiIcon::Play, "ACTIVITY & SPECS");
+    draw_card_shell(kX0, kW0, 0u, UiIcon::Play, "Overview");
     const char* c0_btns[3] = {
-        "PLAY GAME NOW",
-        "OPEN SETTINGS DRAWER",
-        g.favorite ? "REMOVE FROM FAVORITES" : "ADD TO FAVORITES",
+        "Play Game",
+        "Game Settings",
+        g.favorite ? "Remove Favorite" : "Add to Favorites",
     };
     const UiIcon c0_icons[3] = {UiIcon::Play, UiIcon::Gear, UiIcon::Star};
     for (uint8_t r = 0u; r < 3u; ++r) {
-        const int32_t ry = kCardY + 92 + static_cast<int32_t>(r) * 72;
+        const int32_t ry = kCardY + 90 + static_cast<int32_t>(r) * 68;
         const bool sel = (game_hub_card_ == 0u && game_hub_row_ == r);
-        if (sel) {
-            canvas.fill_rounded_rect(kX0 + 24, ry, kW0 - 48, 56, 16, (r == 0u) ? acc1 : theme::kGlassFocus);
-            canvas.stroke_rounded_rect(kX0 + 24, ry, kW0 - 48, 56, 16, 2, (r == 0u) ? theme::kTextPrimary : acc1);
-        } else {
-            canvas.fill_rounded_rect(kX0 + 24, ry, kW0 - 48, 56, 16, rgba(16, 18, 28, 176));
-            canvas.stroke_rounded_rect(kX0 + 24, ry, kW0 - 48, 56, 16, 1, theme::kGlassBorder);
-        }
-        const uint32_t fg = (sel && r == 0u) ? theme::kBgAbyss : theme::kTextPrimary;
-        font.draw_icon(canvas, kX0 + 44, ry + 17, c0_icons[r], FontSize::Body, fg);
-        font.draw_text(canvas, kX0 + 78, ry + 17, c0_btns[r], (sel || r == 0u) ? FontSize::BodyBold : FontSize::Body, fg);
+        const uint32_t fill = sel ? theme::kTextPrimary : rgba(255, 255, 255, 16);
+        canvas.fill_rounded_rect(kX0 + 24, ry, kW0 - 48, 54, 14, fill);
+        if (!sel) canvas.stroke_rounded_rect(kX0 + 24, ry, kW0 - 48, 54, 14, 1, theme::kGlassBorder);
+        const uint32_t fg = sel ? theme::kBgAbyss : theme::kTextPrimary;
+        font.draw_icon(canvas, kX0 + 44, ry + 16, c0_icons[r], FontSize::Body, fg);
+        font.draw_text(canvas, kX0 + 78, ry + 16, c0_btns[r], sel ? FontSize::BodyBold : FontSize::Body, fg);
     }
 
     auto spec_row = [&](int32_t y, const char* k, const char* v, uint32_t vc = theme::kTextPrimary) {
         font.draw_text(canvas, kX0 + 30, y, k, FontSize::Caption, theme::kTextMuted);
         const int32_t vw = font.measure_text(v, FontSize::Body);
         font.draw_text(canvas, kX0 + kW0 - 30 - vw, y - 3, v, FontSize::Body, vc);
-        canvas.fill_rect(kX0 + 30, y + 32, kW0 - 60, 1, rgba(255, 255, 255, 16));
+        canvas.fill_rect(kX0 + 30, y + 32, kW0 - 60, 1, rgba(255, 255, 255, 14));
     };
-    spec_row(kCardY + 340, "DISC ID", g.disc_id[0] ? g.disc_id : "HOMEBREW", acc2);
-    spec_row(kCardY + 394, "DISC VERSION", g.disc_version[0] ? g.disc_version : "1.00");
-    spec_row(kCardY + 448, "REQUIRED PSP FW", g.psp_system_ver[0] ? g.psp_system_ver : "1.50+");
-    spec_row(kCardY + 502, "IMAGE SIZE", sz[0] ? sz : "Built-in");
-    spec_row(kCardY + 556, "TOTAL PLAYTIME", pt, theme::kAccentGold);
-    spec_row(kCardY + 610, "PER-GAME CONFIG", g.has_cfg ? "Custom Saved" : "Using Defaults", g.has_cfg ? theme::kAccentEmerald : theme::kTextSecondary);
+    spec_row(kCardY + 326, "Disc ID", g.disc_id[0] ? g.disc_id : "Homebrew");
+    spec_row(kCardY + 380, "Version", g.disc_version[0] ? g.disc_version : "1.00");
+    spec_row(kCardY + 434, "PSP Firmware", g.psp_system_ver[0] ? g.psp_system_ver : "1.50+");
+    spec_row(kCardY + 488, "Size", sz[0] ? sz : "Built-in");
+    spec_row(kCardY + 542, "Time played", pt);
+    spec_row(kCardY + 596, "Profile", g.has_cfg ? "Custom" : "Default", g.has_cfg ? theme::kAccentBlueSoft : theme::kTextSecondary);
 
-    // Card 1: Live Per-Game Enhancements & Shaders
-    draw_card_shell(kX1, kW1, 1u, UiIcon::Sliders, "ENHANCEMENTS & SHADERS");
-    const char* e_labels[7] = {
-        "Internal Resolution",
-        "Presentation Shader",
-        "Display Zoom",
-        "Performance HUD",
-        "Right Stick Camera",
-        "DualSense Haptics",
-        "Audio Spatializer",
+    draw_card_shell(kX1, kW1, 1u, UiIcon::Sliders, "Enhancements");
+    const char* e_labels[5] = {
+        "Display Shader", "Performance HUD",
+        "Right Stick Camera", "DualSense Rumble", "Audio Filter",
     };
-    char e_vals[7][48]{};
-    std::snprintf(e_vals[0], sizeof(e_vals[0]), "%s", render_mode_short(active_game_cfg_.render_mode));
-    std::snprintf(e_vals[1], sizeof(e_vals[1]), "%s", display_shader_long(active_game_cfg_.display_shader));
-    std::snprintf(e_vals[2], sizeof(e_vals[2]), "%s", active_game_cfg_.fullscreen_zoom ? "4X Fullscreen" : "3X + HUD");
-    std::snprintf(e_vals[3], sizeof(e_vals[3]), "%s", perf_hud_label(active_game_cfg_.perf_hud_mode));
-    std::snprintf(e_vals[4], sizeof(e_vals[4]), "%s", rstick_label(active_game_cfg_.right_stick_mode));
-    std::snprintf(e_vals[5], sizeof(e_vals[5]), "%u%%", static_cast<unsigned>(active_game_cfg_.rumble_strength));
-    std::snprintf(e_vals[6], sizeof(e_vals[6]), "%s", audio_filter_name(active_game_cfg_.audio_filter));
+    char e_vals[5][48]{};
+    std::snprintf(e_vals[0], sizeof(e_vals[0]), "%s", display_shader_long(active_game_cfg_.display_shader));
+    std::snprintf(e_vals[1], sizeof(e_vals[1]), "%s", perf_hud_label(active_game_cfg_.perf_hud_mode));
+    std::snprintf(e_vals[2], sizeof(e_vals[2]), "%s", rstick_label(active_game_cfg_.right_stick_mode));
+    std::snprintf(e_vals[3], sizeof(e_vals[3]), "%u%%", static_cast<unsigned>(active_game_cfg_.rumble_strength));
+    std::snprintf(e_vals[4], sizeof(e_vals[4]), "%s", audio_filter_name(active_game_cfg_.audio_filter));
 
-    for (uint8_t r = 0u; r < 7u; ++r) {
-        const int32_t ry = kCardY + 90 + static_cast<int32_t>(r) * 82;
+    for (uint8_t r = 0u; r < 5u; ++r) {
+        const int32_t ry = kCardY + 92 + static_cast<int32_t>(r) * 92;
         const bool sel = (game_hub_card_ == 1u && game_hub_row_ == r);
-        canvas.fill_rounded_rect(kX1 + 24, ry, kW1 - 48, 68, 14, sel ? theme::kGlassFocus : rgba(14, 16, 24, 170));
-        if (sel) {
-            canvas.stroke_rounded_rect(kX1 + 24, ry, kW1 - 48, 68, 14, 2, acc1);
-        }
-        font.draw_text(canvas, kX1 + 42, ry + 11, e_labels[r], FontSize::Caption, theme::kTextSecondary);
+        canvas.fill_rounded_rect(kX1 + 24, ry, kW1 - 48, 74, 14, sel ? theme::kGlassFocus : rgba(255, 255, 255, 10));
+        if (sel) canvas.stroke_rounded_rect(kX1 + 24, ry, kW1 - 48, 74, 14, 2, theme::kFocusRing);
+        font.draw_text(canvas, kX1 + 42, ry + 12, e_labels[r], FontSize::Caption, theme::kTextSecondary);
         char vbuf[64];
         std::snprintf(vbuf, sizeof(vbuf), sel ? "<  %s  >" : "%s", e_vals[r]);
-        font.draw_text(canvas, kX1 + 42, ry + 34, vbuf, sel ? FontSize::BodyBold : FontSize::Body, sel ? theme::kAccentGold : acc2);
+        font.draw_text(canvas, kX1 + 42, ry + 38, vbuf, sel ? FontSize::BodyBold : FontSize::Body,
+                       sel ? theme::kTextPrimary : theme::kAccentBlueSoft);
     }
+    canvas.fill_rounded_rect(kX1 + 24, kCardY + 572, kW1 - 48, 72, 14, rgba(255, 255, 255, 8));
+    canvas.stroke_rounded_rect(kX1 + 24, kCardY + 572, kW1 - 48, 72, 14, 1, theme::kGlassBorder);
+    font.draw_text(canvas, kX1 + 42, kCardY + 586, "Output Resolution", FontSize::Caption, theme::kTextMuted);
+    font.draw_text(canvas, kX1 + 42, kCardY + 610, "HD 4X Fullscreen (Always Max)", FontSize::BodyBold, theme::kAccentEmerald);
 
-    // Card 2: Matching PSP Saves & Captured Screenshots
-    draw_card_shell(kX2, kW2, 2u, UiIcon::Save, "SAVES & CAPTURES");
+    draw_card_shell(kX2, kW2, 2u, UiIcon::Save, "Saves & Captures");
     size_t matched_saves = 0u;
     for (size_t s = 0u; s < save_count_ && matched_saves < 4u; ++s) {
         const bool match = (g.disc_id[0] != '\0' && std::strncmp(saves_[s].folder, g.disc_id, std::strlen(g.disc_id)) == 0);
         if (!match) continue;
-        const int32_t ry = kCardY + 92 + static_cast<int32_t>(matched_saves) * 102;
-        canvas.fill_rounded_rect(kX2 + 24, ry, kW2 - 48, 88, 14, rgba(14, 16, 24, 180));
-        canvas.stroke_rounded_rect(kX2 + 24, ry, kW2 - 48, 88, 14, 1, theme::kGlassBorder);
+        const int32_t ry = kCardY + 90 + static_cast<int32_t>(matched_saves) * 98;
+        canvas.fill_rounded_rect(kX2 + 24, ry, kW2 - 48, 84, 14, rgba(255, 255, 255, 12));
+        canvas.stroke_rounded_rect(kX2 + 24, ry, kW2 - 48, 84, 14, 1, theme::kGlassBorder);
         if (saves_[s].icon_rgba && saves_[s].icon_w > 0u) {
-            canvas.blit_image_rounded(kX2 + 38, ry + 14, 108, 60, saves_[s].icon_rgba, saves_[s].icon_w, saves_[s].icon_h, 8);
+            canvas.blit_image_rounded(kX2 + 36, ry + 12, 104, 60, saves_[s].icon_rgba, saves_[s].icon_w, saves_[s].icon_h, 8);
         } else {
-            canvas.fill_rounded_rect(kX2 + 38, ry + 14, 108, 60, 8, theme::kGlassElevated);
-            font.draw_text(canvas, kX2 + 64, ry + 34, "SAVE", FontSize::Caption, theme::kAccentEmerald);
+            canvas.fill_rounded_rect(kX2 + 36, ry + 12, 104, 60, 8, theme::kGlassElevated);
+            font.draw_text(canvas, kX2 + 64, ry + 32, "Save", FontSize::Caption, theme::kTextSecondary);
         }
         const char* stitle = saves_[s].savedata_title[0] ? saves_[s].savedata_title : saves_[s].folder;
-        const char* sdet = saves_[s].savedata_detail[0] ? saves_[s].savedata_detail : "PSP Memory Card Save";
-        font.draw_text_ellipsis(canvas, kX2 + 160, ry + 16, kW2 - 196, stitle, FontSize::BodyBold, theme::kTextPrimary, false);
-        font.draw_text_ellipsis(canvas, kX2 + 160, ry + 48, kW2 - 196, sdet, FontSize::Caption, theme::kTextSecondary, false);
+        const char* sdet = saves_[s].savedata_detail[0] ? saves_[s].savedata_detail : "PSP Save Data";
+        font.draw_text_ellipsis(canvas, kX2 + 154, ry + 16, kW2 - 190, stitle, FontSize::BodyBold, theme::kTextPrimary, false);
+        font.draw_text_ellipsis(canvas, kX2 + 154, ry + 48, kW2 - 190, sdet, FontSize::Caption, theme::kTextSecondary, false);
         ++matched_saves;
     }
     if (matched_saves == 0u) {
-        font.draw_text(canvas, kX2 + 32, kCardY + 116, "No saves for this title yet.", FontSize::Body, theme::kTextSecondary);
-        font.draw_text(canvas, kX2 + 32, kCardY + 152, "In-game saves persist automatically.", FontSize::Caption, theme::kTextMuted);
+        font.draw_text(canvas, kX2 + 32, kCardY + 114, "No saves for this game yet.", FontSize::Body, theme::kTextSecondary);
+        font.draw_text(canvas, kX2 + 32, kCardY + 150, "In-game saves persist automatically.", FontSize::Caption, theme::kTextMuted);
     }
 
     size_t matched_shots = 0u;
     for (size_t i = 0u; i < screenshot_count_; ++i) {
         if (g.disc_id[0] != '\0' && std::strcmp(screenshots_[i].disc_id, g.disc_id) == 0) ++matched_shots;
     }
-    canvas.fill_rounded_rect(kX2 + 24, kCardY + 530, kW2 - 48, 152, 16, rgba(16, 18, 28, 184));
-    canvas.stroke_rounded_rect(kX2 + 24, kCardY + 530, kW2 - 48, 152, 16, 1, with_alpha(acc2, 100u));
-    font.draw_icon(canvas, kX2 + 44, kCardY + 552, UiIcon::Camera, FontSize::Body, acc2);
+    canvas.fill_rounded_rect(kX2 + 24, kCardY + 516, kW2 - 48, 140, 16, rgba(255, 255, 255, 12));
+    canvas.stroke_rounded_rect(kX2 + 24, kCardY + 516, kW2 - 48, 140, 16, 1, theme::kGlassBorder);
+    font.draw_icon(canvas, kX2 + 44, kCardY + 538, UiIcon::Camera, FontSize::Body, theme::kTextPrimary);
     char cap_line[64];
-    std::snprintf(cap_line, sizeof(cap_line), "CAPTURED SCREENSHOTS: %zu", matched_shots);
-    font.draw_text(canvas, kX2 + 78, kCardY + 552, cap_line, FontSize::BodyBold, theme::kTextPrimary);
-    font.draw_text(canvas, kX2 + 44, kCardY + 592, "Press Touchpad in-game to capture.", FontSize::Caption, theme::kTextSecondary);
-    font.draw_text(canvas, kX2 + 44, kCardY + 624, "Press X here to open Saves & Media.", FontSize::Caption, acc1);
+    std::snprintf(cap_line, sizeof(cap_line), "Screenshots: %zu", matched_shots);
+    font.draw_text(canvas, kX2 + 78, kCardY + 538, cap_line, FontSize::BodyBold, theme::kTextPrimary);
+    font.draw_text(canvas, kX2 + 44, kCardY + 576, "Press Touchpad in-game to capture.", FontSize::Caption, theme::kTextSecondary);
+    font.draw_text(canvas, kX2 + 44, kCardY + 608, "Press X to open Media gallery.", FontSize::Caption, theme::kAccentBlueSoft);
 
-    // Bottom Controller Badges
-    int32_t bx = 76;
-    bx += font.draw_face_badge(canvas, bx, 1008, UiIcon::Cross, "Select / Adjust");
-    bx += font.draw_face_badge(canvas, bx, 1008, UiIcon::Circle, "Back to Home");
-    bx += font.draw_keycap_badge(canvas, bx, 1008, "L2/R2", "Switch Card");
-    (void)font.draw_keycap_badge(canvas, bx, 1008, "OPT", "Full Drawer");
+    int32_t bx = 96;
+    bx += font.draw_face_badge(canvas, bx, 1002, UiIcon::Cross, "Select", theme::kTextPrimary);
+    bx += font.draw_face_badge(canvas, bx, 1002, UiIcon::Circle, "Back", theme::kTextSecondary);
+    (void)font.draw_options_badge(canvas, bx, 1002, "Options", theme::kTextSecondary);
+    draw_bottom_hw_status(canvas, font, diag_.pad_connected, diag_.pad_battery_bars, diag_.pad_charging);
 }
 
 void UiShell::draw_games_grid_view(UiCanvas& canvas, const UiFontAtlas& font) const noexcept {
-    const uint32_t acc1 = accent1_.to_rgba();
-    const uint32_t acc2 = accent2_.to_rgba();
-    canvas.fill_frosted_glass(0, 0, 1920, 1080, 0, rgba(8, 10, 16, 172), 0u);
+    canvas.fill_frosted_glass(0, 0, 1920, 1080, 0, rgba(9, 11, 16, 206), 0u);
 
-    // Grid Header Bar with Filter Tabs
-    canvas.fill_frosted_glass(72, 112, 1776, 56, 20, rgba(12, 14, 22, 194), 56u);
-    canvas.stroke_rounded_rect(72, 112, 1776, 56, 20, 1, theme::kGlassBorder);
-    font.draw_icon(canvas, 96, 128, UiIcon::Grid, FontSize::Body, acc1);
-    font.draw_text(canvas, 130, 128, "GAME LIBRARY", FontSize::BodyBold, theme::kTextPrimary);
-
-    int32_t fx = 340;
+    int32_t fx = 96;
+    constexpr int32_t fy = 148;
     for (uint8_t f = 0u; f < static_cast<uint8_t>(LibraryFilter::Count); ++f) {
         const auto ff = static_cast<LibraryFilter>(f);
         const bool active = (ff == filter_);
         const char* lbl = filter_name(ff);
-        const int32_t pw = font.measure_text(lbl, FontSize::Caption) + 24;
-        canvas.fill_pill(fx, 127, pw, 26, active ? acc1 : rgba(255, 255, 255, 18));
-        font.draw_text(canvas, fx + 12, 132, lbl, FontSize::Caption, active ? theme::kBgAbyss : theme::kTextSecondary);
-        fx += pw + 10;
+        const FontSize fs = active ? FontSize::BodyBold : FontSize::Body;
+        const int32_t tw = font.measure_text(lbl, fs);
+        font.draw_text(canvas, fx, fy, lbl, fs, active ? theme::kTextPrimary : theme::kTextMuted);
+        if (active) canvas.fill_pill(fx + (tw - 32) / 2, fy + 32, 32, 4, theme::kAccentPsBlue);
+        fx += tw + 36;
     }
 
-    char cnt[40];
-    std::snprintf(cnt, sizeof(cnt), "%zu TITLES", filtered_count_);
-    font.draw_text(canvas, 1820 - font.measure_text(cnt, FontSize::Caption), 132, cnt, FontSize::Caption, theme::kTextSecondary);
+    char cnt[64];
+    if (search_query_[0] != '\0') {
+        std::snprintf(cnt, sizeof(cnt), "Search: \"%s\"  (%zu games)", search_query_, filtered_count_);
+    } else {
+        std::snprintf(cnt, sizeof(cnt), "%zu games", filtered_count_);
+    }
+    font.draw_text(canvas, 1824 - font.measure_text(cnt, FontSize::Body), fy, cnt, FontSize::Body,
+                   search_query_[0] != '\0' ? theme::kAccentBlueSoft : theme::kTextSecondary);
 
-    // 4-Column Frosted Glass Box-Art Grid
-    constexpr int32_t kCW = 420;
-    constexpr int32_t kCH = 296;
-    constexpr int32_t kGapX = 32;
-    constexpr int32_t kGapY = 28;
-    constexpr int32_t kStartX = 72;
-    constexpr int32_t kStartY = 196;
+    constexpr int32_t kTile = 340;
+    constexpr int32_t kGapX = 122;
+    constexpr int32_t kGapY = 64;
+    constexpr int32_t kStartX = 96;
+    constexpr int32_t kStartY = 216;
     const size_t top_row = (filtered_cursor_ / 4u >= 2u) ? (filtered_cursor_ / 4u - 1u) : 0u;
-    const float sweep = (time_sec_ * 0.30f) - static_cast<float>(static_cast<int>(time_sec_ * 0.30f));
 
     for (size_t fi = top_row * 4u; fi < filtered_count_ && fi < (top_row + 2u) * 4u + 4u; ++fi) {
         const size_t rel = fi - top_row * 4u;
         const int32_t row = static_cast<int32_t>(rel / 4u);
         const int32_t col = static_cast<int32_t>(rel % 4u);
         if (row >= 2) break;
-        const int32_t x = kStartX + col * (kCW + kGapX);
-        const int32_t y = kStartY + row * (kCH + kGapY);
+        const int32_t x = kStartX + col * (kTile + kGapX);
+        const int32_t y = kStartY + row * (kTile + kGapY);
         const bool sel = (fi == filtered_cursor_);
         const auto& g = games_[filtered_indices_[fi]];
 
-        if (sel) {
-            canvas.draw_focus_glow(x, y, kCW, kCH, 20, acc1, 0.85f);
-        }
-        canvas.draw_drop_shadow(x, y, kCW, kCH, 20, sel ? 18 : 10, 124u);
-        canvas.fill_frosted_glass(x, y, kCW, kCH, 20, sel ? rgba(22, 24, 36, 205) : rgba(12, 14, 22, 188), 54u);
-
+        canvas.draw_drop_shadow(x, y, kTile, kTile, 24, sel ? 14 : 8, sel ? 130u : 80u);
         if (g.has_icon && g.icon_rgba) {
-            canvas.blit_image_rounded(x + 14, y + 14, kCW - 28, 206, g.icon_rgba, g.icon_w, g.icon_h, 14);
+            canvas.blit_image_cover_rounded(x, y, kTile, kTile, g.icon_rgba, g.icon_w, g.icon_h, 24, 255u);
         } else {
-            canvas.fill_rounded_rect(x + 14, y + 14, kCW - 28, 206, 14, theme::kGlassElevated);
-            font.draw_text_ellipsis(canvas, x + 32, y + 106, kCW - 64, g.title, FontSize::BodyBold, theme::kTextSecondary, false);
+            draw_fallback_cover_tile(canvas, font, x, y, kTile, 24, g, sel);
         }
-
-        font.draw_text_ellipsis(canvas, x + 18, y + 232, kCW - 36, g.title, sel ? FontSize::BodyBold : FontSize::Body, theme::kTextPrimary, false);
-        char meta_line[64];
-        char pt[20]{};
-        format_playtime(g.playtime_seconds, pt, sizeof(pt));
-        std::snprintf(meta_line, sizeof(meta_line), "%s  |  %s  |  %s",
-                      g.region_tag[0] ? g.region_tag : "PSP",
-                      g.disc_id[0] ? g.disc_id : "LOCAL",
-                      pt);
-        font.draw_text(canvas, x + 18, y + 264, meta_line, FontSize::Caption, sel ? acc2 : theme::kTextMuted);
 
         if (sel) {
-            canvas.draw_specular_sweep(x, y, kCW, kCH, 20, sweep, 64u);
-            canvas.stroke_rounded_rect(x - 2, y - 2, kCW + 4, kCH + 4, 22, 3, acc1);
+            canvas.stroke_rounded_rect(x - 2, y - 2, kTile + 4, kTile + 4, 26, 2, theme::kFocusRing);
         } else {
-            canvas.stroke_rounded_rect(x, y, kCW, kCH, 20, 1, theme::kGlassBorder);
+            canvas.stroke_rounded_rect(x, y, kTile, kTile, 24, 1, theme::kGlassBorder);
         }
-        if (g.favorite) {
-            canvas.fill_circle(static_cast<float>(x + kCW - 28), static_cast<float>(y + 28), 13.0f, rgba(7, 8, 13, 220));
-            font.draw_icon(canvas, x + kCW - 36, y + 20, UiIcon::Star, FontSize::Caption, theme::kAccentAmber);
-        }
+        font.draw_text_ellipsis(canvas, x + 4, y + kTile + 14, kTile - 8, g.title,
+                                sel ? FontSize::BodyBold : FontSize::Body,
+                                sel ? theme::kTextPrimary : theme::kTextSecondary, true);
     }
 
-    int32_t bx = 76;
-    bx += font.draw_face_badge(canvas, bx, 1008, UiIcon::Cross, "Launch");
-    bx += font.draw_face_badge(canvas, bx, 1008, UiIcon::Circle, "Dock View");
-    bx += font.draw_face_badge(canvas, bx, 1008, UiIcon::Square, "Favorite");
-    bx += font.draw_keycap_badge(canvas, bx, 1008, "L2/R2", "Filter");
-    (void)font.draw_keycap_badge(canvas, bx, 1008, "OPT", "Settings");
+    int32_t bx = 96;
+    bx += font.draw_face_badge(canvas, bx, 1002, UiIcon::Cross, "Play", theme::kTextPrimary);
+    bx += font.draw_face_badge(canvas, bx, 1002, UiIcon::Triangle, "Search", theme::kTextSecondary);
+    bx += font.draw_keycap_badge(canvas, bx, 1002, "L2/R2", "Filter", theme::kTextSecondary);
+    bx += font.draw_options_badge(canvas, bx, 1002, "Options", theme::kTextSecondary);
+    if (search_query_[0] != '\0') {
+        (void)font.draw_face_badge(canvas, bx, 1002, UiIcon::Circle, "Clear Search", theme::kAccentBlueSoft);
+    }
+    draw_bottom_hw_status(canvas, font, diag_.pad_connected, diag_.pad_battery_bars, diag_.pad_charging);
 }
 
 void UiShell::draw_game_settings_drawer(UiCanvas& canvas, const UiFontAtlas& font) const noexcept {
-    const uint32_t acc1 = accent1_.to_rgba();
-    const uint32_t acc2 = accent2_.to_rgba();
+    // Authentic PS5-style floating right-side Options context menu (compact, sleek, ALL settings inside!)
     const float t = clamp_01(drawer_slide_.value);
-    const uint8_t scrim_a = static_cast<uint8_t>(t * 155.0f);
-    canvas.fill_rect(0, 0, 1920, 1080, rgba(4, 5, 10, scrim_a));
+    const uint8_t scrim_a = static_cast<uint8_t>(t * 140.0f);
+    canvas.fill_rect(0, 0, 1920, 1080, rgba(5, 7, 11, scrim_a));
 
-    constexpr int32_t kDW = 680;
-    const int32_t dx = 1920 - static_cast<int32_t>(static_cast<float>(kDW) * t);
-    canvas.draw_drop_shadow(dx, 0, kDW, 1080, 0, 28, 175u);
-    canvas.fill_frosted_glass(dx, 0, kDW, 1080, 0, rgba(11, 13, 21, 206), 0u);
-    canvas.fill_rect(dx, 0, 2, 1080, with_alpha(acc1, 210u));
+    constexpr int32_t kMW = 520;
+    const int32_t row_h = (options_page_ == 0u) ? 62 : 70;
+    const uint8_t nrows = (options_page_ == 0u) ? kOptionsRootCount
+                        : (options_page_ == 1u) ? kOptionsGameCfgCount
+                                                : kOptionsConsoleCfgCount;
+    const int32_t kMH = std::min<int32_t>(840, 140 + static_cast<int32_t>(nrows) * row_h + 68);
+    const int32_t mx = 1920 - static_cast<int32_t>(static_cast<float>(kMW + 64) * t);
+    const int32_t my = (1080 - kMH) / 2;
 
-    font.draw_icon(canvas, dx + 42, 54, UiIcon::Gear, FontSize::Heading, acc1);
-    font.draw_text_shadow(canvas, dx + 82, 52, "GAME SETTINGS", FontSize::Heading, theme::kTextPrimary);
-    if (selected_game_ < game_count_) {
-        font.draw_text_ellipsis(
-            canvas, dx + 42, 94, kDW - 84, games_[selected_game_].title, FontSize::Caption, theme::kTextSecondary, false);
+    canvas.draw_drop_shadow(mx, my, kMW, kMH, 24, 18, 165u);
+    canvas.fill_frosted_glass(mx, my, kMW, kMH, 24, rgba(17, 20, 29, 236), 52u);
+    canvas.stroke_rounded_rect(mx, my, kMW, kMH, 24, 1, rgba(255, 255, 255, 42));
+
+    const char* hdr = (options_page_ == 0u) ? "Options"
+                    : (options_page_ == 1u) ? "Game Settings"
+                                            : "Console Settings";
+    font.draw_text(canvas, mx + 32, my + 28, hdr, FontSize::Heading, theme::kTextPrimary);
+    if (options_page_ != 2u && selected_game_ < game_count_) {
+        font.draw_text_ellipsis(canvas, mx + 32, my + 66, kMW - 64, games_[selected_game_].title,
+                                FontSize::Caption, theme::kTextSecondary, false);
+    } else if (options_page_ == 2u) {
+        font.draw_text(canvas, mx + 32, my + 66, "Global Emulator Defaults", FontSize::Caption, theme::kTextSecondary);
     }
-    canvas.fill_rect(dx + 42, 126, kDW - 84, 1, theme::kGlassBorder);
+    canvas.fill_rect(mx + 32, my + 100, kMW - 64, 1, theme::kGlassBorder);
 
-    char vals[7][52]{};
-    std::snprintf(vals[0], sizeof(vals[0]), "%s", render_mode_long(active_game_cfg_.render_mode));
-    std::snprintf(vals[1], sizeof(vals[1]), "%s", display_shader_long(active_game_cfg_.display_shader));
-    std::snprintf(vals[2], sizeof(vals[2]), "%s", active_game_cfg_.fullscreen_zoom ? "4X Fullscreen (1080p)" : "3X Centered + HUD");
-    std::snprintf(vals[3], sizeof(vals[3]), "%s", perf_hud_label(active_game_cfg_.perf_hud_mode));
-    std::snprintf(vals[4], sizeof(vals[4]), "%s", rstick_label(active_game_cfg_.right_stick_mode));
-    std::snprintf(vals[5], sizeof(vals[5]), "%u%%", static_cast<unsigned>(active_game_cfg_.rumble_strength));
-    std::snprintf(vals[6], sizeof(vals[6]), "%s", audio_filter_name(active_game_cfg_.audio_filter));
+    if (options_page_ == 0u) {
+        char fav_lbl[32];
+        const bool is_fav = (selected_game_ < game_count_ && games_[selected_game_].favorite);
+        std::snprintf(fav_lbl, sizeof(fav_lbl), "%s", is_fav ? "Remove from Favorites" : "Add to Favorites");
+        char filt_val[32];
+        std::snprintf(filt_val, sizeof(filt_val), "%s", filter_name(filter_));
 
-    const char* labels[7] = {
-        "Internal Resolution",
-        "Presentation Shader (RDNA2)",
-        "Display Zoom",
-        "In-Game Performance HUD",
-        "Right Stick Camera",
-        "DualSense SFX Rumble",
-        "Audio Resampler & Spatial",
+        const char* items[kOptionsRootCount] = {
+            "Play Game",
+            "Game Settings",
+            "Console Settings",
+            fav_lbl,
+            "Game Details & Saves",
+            "Library Filter",
+            grid_view_open_ ? "Carousel View" : "Library Grid View",
+            "Rescan Games",
+            "Emulator Debug",
+        };
+        const bool has_chevron[kOptionsRootCount] = {false, true, true, false, true, false, false, false, true};
+
+        for (uint8_t r = 0u; r < kOptionsRootCount; ++r) {
+            const int32_t ry = my + 114 + static_cast<int32_t>(r) * row_h;
+            const bool sel = (r == game_drawer_row_);
+            canvas.fill_rounded_rect(mx + 22, ry, kMW - 44, row_h - 8, 14, sel ? theme::kTextPrimary : rgba(255, 255, 255, 0));
+            const uint32_t fg = sel ? theme::kBgAbyss : theme::kTextPrimary;
+            font.draw_text(canvas, mx + 40, ry + 15, items[r], sel ? FontSize::BodyBold : FontSize::Body, fg);
+            if (r == 5u) {
+                char fv[40];
+                std::snprintf(fv, sizeof(fv), sel ? "< %s >" : "%s", filt_val);
+                const int32_t vw = font.measure_text(fv, FontSize::Body);
+                font.draw_text(canvas, mx + kMW - 40 - vw, ry + 15, fv, FontSize::Body,
+                               sel ? theme::kBgAbyss : theme::kAccentBlueSoft);
+            } else if (has_chevron[r]) {
+                font.draw_icon(canvas, mx + kMW - 54, ry + 15, UiIcon::ChevronRight, FontSize::Body,
+                               sel ? theme::kBgAbyss : theme::kTextMuted);
+            }
+        }
+    } else if (options_page_ == 1u) {
+        const char* labels[kOptionsGameCfgCount] = {
+            "Display Shader", "Performance HUD",
+            "Right Stick Camera", "DualSense Rumble", "Audio Filter",
+        };
+        char vals[kOptionsGameCfgCount][48]{};
+        std::snprintf(vals[0], sizeof(vals[0]), "%s", display_shader_long(active_game_cfg_.display_shader));
+        std::snprintf(vals[1], sizeof(vals[1]), "%s", perf_hud_label(active_game_cfg_.perf_hud_mode));
+        std::snprintf(vals[2], sizeof(vals[2]), "%s", rstick_label(active_game_cfg_.right_stick_mode));
+        std::snprintf(vals[3], sizeof(vals[3]), "%u%%", static_cast<unsigned>(active_game_cfg_.rumble_strength));
+        std::snprintf(vals[4], sizeof(vals[4]), "%s", audio_filter_name(active_game_cfg_.audio_filter));
+
+        for (uint8_t r = 0u; r < kOptionsGameCfgCount; ++r) {
+            const int32_t ry = my + 114 + static_cast<int32_t>(r) * row_h;
+            const bool sel = (r == game_drawer_row_);
+            canvas.fill_rounded_rect(mx + 22, ry, kMW - 44, row_h - 8, 14, sel ? theme::kGlassFocus : rgba(255, 255, 255, 8));
+            if (sel) canvas.stroke_rounded_rect(mx + 22, ry, kMW - 44, row_h - 8, 14, 2, theme::kFocusRing);
+            font.draw_text(canvas, mx + 38, ry + 8, labels[r], FontSize::Caption, theme::kTextSecondary);
+            char vbuf[60];
+            std::snprintf(vbuf, sizeof(vbuf), sel ? "<  %s  >" : "%s", vals[r]);
+            font.draw_text(canvas, mx + 38, ry + 32, vbuf, sel ? FontSize::BodyBold : FontSize::Body,
+                           sel ? theme::kTextPrimary : theme::kAccentBlueSoft);
+        }
+    } else {
+        const char* labels[kOptionsConsoleCfgCount] = {
+            "Default Shader", "Default Perf HUD",
+            "Audio Filter", "UI Sound Effects", "Game Hover Music", "Rumble Strength",
+            "Menu Haptics", "Fast Boot",
+        };
+        char vals[kOptionsConsoleCfgCount][40]{};
+        std::snprintf(vals[0], sizeof(vals[0]), "%s", display_shader_long(settings_.default_display_shader));
+        std::snprintf(vals[1], sizeof(vals[1]), "%s", perf_hud_label(settings_.default_perf_hud_mode));
+        std::snprintf(vals[2], sizeof(vals[2]), "%s", audio_filter_name(settings_.default_audio_filter));
+        std::snprintf(vals[3], sizeof(vals[3]), "%s", settings_.sfx_enabled ? "On" : "Off");
+        std::snprintf(vals[4], sizeof(vals[4]), "%s", settings_.hover_music_enabled ? "On" : "Off");
+        std::snprintf(vals[5], sizeof(vals[5]), "%u%%", static_cast<unsigned>(settings_.default_rumble_strength));
+        std::snprintf(vals[6], sizeof(vals[6]), "%s", settings_.ui_haptics_enabled ? "On" : "Off");
+        std::snprintf(vals[7], sizeof(vals[7]), "%s", settings_.fast_boot ? "Fast" : "Standard");
+
+        const int32_t c_row_h = 66;
+        for (uint8_t r = 0u; r < kOptionsConsoleCfgCount; ++r) {
+            const int32_t ry = my + 114 + static_cast<int32_t>(r) * c_row_h;
+            const bool sel = (r == game_drawer_row_);
+            canvas.fill_rounded_rect(mx + 22, ry, kMW - 44, c_row_h - 8, 12, sel ? theme::kGlassFocus : rgba(255, 255, 255, 8));
+            if (sel) canvas.stroke_rounded_rect(mx + 22, ry, kMW - 44, c_row_h - 8, 12, 2, theme::kFocusRing);
+            font.draw_text(canvas, mx + 38, ry + 17, labels[r], sel ? FontSize::BodyBold : FontSize::Body, theme::kTextPrimary);
+            char vbuf[52];
+            std::snprintf(vbuf, sizeof(vbuf), sel ? "< %s >" : "%s", vals[r]);
+            const int32_t vw = font.measure_text(vbuf, FontSize::Body);
+            font.draw_text(canvas, mx + kMW - 38 - vw, ry + 17, vbuf, FontSize::Body,
+                           sel ? theme::kTextPrimary : theme::kAccentBlueSoft);
+        }
+    }
+
+    int32_t bx = mx + 32;
+    const int32_t by = my + kMH - 46;
+    bx += font.draw_face_badge(canvas, bx, by, UiIcon::Cross, options_page_ == 0u ? "Select" : "Change", theme::kTextPrimary);
+    (void)font.draw_face_badge(canvas, bx, by, UiIcon::Circle, options_page_ == 0u ? "Close" : "Back", theme::kTextSecondary);
+}
+
+void UiShell::draw_debug_panel(UiCanvas& canvas, const UiFontAtlas& font, const UiSoundscape* sfx) const noexcept {
+    canvas.fill_rect(0, 0, 1920, 1080, rgba(5, 7, 11, 210));
+    constexpr int32_t kX = 96;
+    constexpr int32_t kY = 128;
+    constexpr int32_t kW = 1728;
+    constexpr int32_t kH = 842;
+
+    canvas.draw_drop_shadow(kX, kY, kW, kH, 24, 16, 150u);
+    canvas.fill_frosted_glass(kX, kY, kW, kH, 24, rgba(14, 17, 25, 240), 48u);
+    canvas.stroke_rounded_rect(kX, kY, kW, kH, 24, 1, rgba(255, 255, 255, 46));
+
+    font.draw_text(canvas, kX + 36, kY + 28, "P5PSP Emulator Debug", FontSize::Heading, theme::kTextPrimary);
+
+    // 3 Debug Sub-tabs
+    const char* dtabs[3] = {"Performance & Hardware", "Emulation Session", "Live Log Console"};
+    int32_t tx = kX + 460;
+    for (uint8_t i = 0u; i < 3u; ++i) {
+        const bool active = (debug_tab_ == i);
+        const FontSize fs = active ? FontSize::BodyBold : FontSize::Body;
+        const int32_t tw = font.measure_text(dtabs[i], fs);
+        font.draw_text(canvas, tx, kY + 32, dtabs[i], fs, active ? theme::kTextPrimary : theme::kTextMuted);
+        if (active) canvas.fill_pill(tx + (tw - 48) / 2, kY + 64, 48, 4, theme::kAccentPsBlue);
+        tx += tw + 44;
+    }
+    canvas.fill_rect(kX + 36, kY + 78, kW - 72, 1, theme::kGlassBorder);
+
+    auto draw_kv = [&](int32_t x, int32_t y, int32_t w, const char* k, const char* v, uint32_t vc = theme::kTextPrimary) {
+        font.draw_text(canvas, x, y, k, FontSize::Body, theme::kTextSecondary);
+        const int32_t vw = font.measure_text(v, FontSize::BodyBold);
+        font.draw_text(canvas, x + w - vw, y, v, FontSize::BodyBold, vc);
+        canvas.fill_rect(x, y + 36, w, 1, rgba(255, 255, 255, 14));
     };
 
-    for (uint8_t r = 0u; r < 7u; ++r) {
-        const int32_t ry = 148 + static_cast<int32_t>(r) * 108;
-        const bool sel = (r == game_drawer_row_);
-        canvas.fill_rounded_rect(dx + 36, ry, kDW - 72, 90, 14, sel ? theme::kGlassFocus : rgba(16, 18, 28, 185));
-        if (sel) {
-            canvas.stroke_rounded_rect(dx + 36, ry, kDW - 72, 90, 14, 2, acc1);
+    if (debug_tab_ == 0u) {
+        // Left Column: UI & GPU Profiler
+        const int32_t lx = kX + 40;
+        const int32_t col_w = 796;
+        font.draw_text(canvas, lx, kY + 102, "UI & Renderer Telemetry", FontSize::BodyBold, theme::kAccentBlueSoft);
+
+        char b1[48], b2[48], b3[48], b4[48], b5[48], b6[48], b7[48];
+        std::snprintf(b1, sizeof(b1), "%.1f FPS  (#%llu)", diag_.ui_fps, static_cast<unsigned long long>(diag_.ui_frame_count));
+        std::snprintf(b2, sizeof(b2), "%u us (%.2f ms)", diag_.ui_gpu_bg_us, static_cast<float>(diag_.ui_gpu_bg_us) * 0.001f);
+        std::snprintf(b3, sizeof(b3), "%u us (%.2f ms)", diag_.ui_cpu_us, static_cast<float>(diag_.ui_cpu_us) * 0.001f);
+        std::snprintf(b4, sizeof(b4), "%u us (%.2f ms)", diag_.ui_blit_us, static_cast<float>(diag_.ui_blit_us) * 0.001f);
+        std::snprintf(b5, sizeof(b5), "%s  |  Blur=%s", diag_.rdna2_active ? "RDNA2 Active" : "CPU Fallback",
+                      diag_.frosted_blur_active ? "On" : "Skipped");
+        std::snprintf(b6, sizeof(b6), "%s  |  Queue=%u fr", diag_.audio_ready ? "48kHz Active" : "Offline", diag_.audio_queued_frames);
+        std::snprintf(b7, sizeof(b7), "%s  (Setting=%s)",
+                      (sfx && sfx->is_music_playing()) ? "PLAYING" : "STOPPED",
+                      settings_.hover_music_enabled ? "On" : "Off");
+
+        draw_kv(lx, kY + 148, col_w, "Launcher Frame Rate", b1, diag_.ui_fps >= 55.0f ? theme::kAccentEmerald : theme::kAccentGold);
+        draw_kv(lx, kY + 202, col_w, "RDNA2 Backdrop Pass (gpu_bg)", b2);
+        draw_kv(lx, kY + 256, col_w, "CPU UI Compositor (cpu_ui)", b3, diag_.ui_cpu_us < 8000u ? theme::kAccentEmerald : theme::kAccentRose);
+        draw_kv(lx, kY + 310, col_w, "Tiled VideoOut Blit (blit)", b4);
+        draw_kv(lx, kY + 364, col_w, "GPU Compute Pipeline", b5, diag_.rdna2_active ? theme::kAccentEmerald : theme::kAccentGold);
+        draw_kv(lx, kY + 418, col_w, "Hardware Audio Ring", b6);
+        draw_kv(lx, kY + 472, col_w, "SND0 Hover Theme Music", b7, (sfx && sfx->is_music_playing()) ? theme::kAccentGold : theme::kTextSecondary);
+
+        // Right Column: Core Hardware Self-Test & Input
+        const int32_t rx = kX + 892;
+        font.draw_text(canvas, rx, kY + 102, "Core Diagnostics & Input", FontSize::BodyBold, theme::kAccentBlueSoft);
+
+        char r1[96], r2[48], r3[64], r4[64], r5[64];
+        std::snprintf(r1, sizeof(r1), "DMEM=%s MIR=%s CPU=%s VFPU=%s LDR=%s GE=%s",
+                      diag_.memory_ready ? "OK" : "NO", diag_.mirror_ok ? "OK" : "NO",
+                      diag_.cpu_ok ? "OK" : "NO", diag_.fpu_vfpu_ok ? "OK" : "NO",
+                      diag_.loader_ok ? "OK" : "NO", diag_.hle_ge_ok ? "OK" : "NO");
+        std::snprintf(r2, sizeof(r2), "%u lanes  |  Bus Faults=%llu", diag_.worker_lanes, static_cast<unsigned long long>(diag_.bus_faults));
+        std::snprintf(r3, sizeof(r3), "%s  |  BTN=0x%06X", diag_.pad_connected ? "Connected" : "Waiting", diag_.pad_buttons);
+        std::snprintf(r4, sizeof(r4), "L(%u,%u)  R(%u,%u)  L2=%u R2=%u",
+                      diag_.pad_lx, diag_.pad_ly, diag_.pad_rx, diag_.pad_ry, diag_.pad_l2, diag_.pad_r2);
+        std::snprintf(r5, sizeof(r5), "%zu games  |  %zu saves  |  %zu captures", game_count_, save_count_, screenshot_count_);
+
+        draw_kv(rx, kY + 148, col_w, "Self-Test Matrix", diag_.self_test_passed() ? "PASS" : "FAIL",
+                diag_.self_test_passed() ? theme::kAccentEmerald : theme::kAccentRose);
+        font.draw_text(canvas, rx, kY + 196, r1, FontSize::Caption, theme::kTextSecondary);
+        draw_kv(rx, kY + 240, col_w, "Zen 2 Worker Pool", r2);
+        draw_kv(rx, kY + 294, col_w, "DualSense Controller", r3);
+        draw_kv(rx, kY + 348, col_w, "Analog Axes & Triggers", r4);
+        draw_kv(rx, kY + 402, col_w, "Indexed Storage", r5);
+
+        font.draw_text(canvas, rx, kY + 468, "GPU Probe Summary", FontSize::Caption, theme::kTextMuted);
+        font.draw_text_ellipsis(canvas, rx, kY + 494, col_w,
+                                diag_.gpu_probe_summary[0] ? diag_.gpu_probe_summary : "RDNA2 gfx1013 Ready",
+                                FontSize::Body, theme::kTextPrimary, false);
+
+        // Export path hint banner
+        canvas.fill_rounded_rect(lx, kY + 564, kW - 80, 152, 16, rgba(255, 255, 255, 8));
+        canvas.stroke_rounded_rect(lx, kY + 564, kW - 80, 152, 16, 1, theme::kGlassBorder);
+        font.draw_text(canvas, lx + 28, kY + 586, "Shareable Debug Report", FontSize::BodyBold, theme::kTextPrimary);
+        font.draw_text(canvas, lx + 28, kY + 624, "Press X to dump full telemetry + last 64 emulator log lines to:", FontSize::Body, theme::kTextSecondary);
+        font.draw_text(canvas, lx + 28, kY + 662, "/download0/debug/p5psp_debug_report.txt   &   /data/homebrew/PPSA99201/debug_report.txt",
+                       FontSize::Caption, theme::kAccentBlueSoft);
+    } else if (debug_tab_ == 1u) {
+        const int32_t lx = kX + 40;
+        const int32_t col_w = 796;
+        const int32_t rx = kX + 892;
+        font.draw_text(canvas, lx, kY + 102, "Last / Active PSP Emulation Session", FontSize::BodyBold, theme::kAccentBlueSoft);
+
+        if (diag_.last_session_frames == 0u) {
+            font.draw_text(canvas, lx, kY + 160, "No PSP game session recorded yet since launch.", FontSize::Heading, theme::kTextSecondary);
+            font.draw_text(canvas, lx, kY + 210, "Launch any game and return here to inspect exact EMU / GE GPU / CPU cycle telemetry.",
+                           FontSize::Body, theme::kTextMuted);
         } else {
-            canvas.stroke_rounded_rect(dx + 36, ry, kDW - 72, 90, 14, 1, theme::kGlassBorder);
+            char s1[64], s2[64], s3[64], s4[64], s5[64], s6[64], s7[64], s8[64];
+            std::snprintf(s1, sizeof(s1), "%.1f FPS  (%llu frames)", diag_.last_emu_fps, static_cast<unsigned long long>(diag_.last_session_frames));
+            std::snprintf(s2, sizeof(s2), "%u us (%.2f ms)", diag_.last_emu_us, static_cast<float>(diag_.last_emu_us) * 0.001f);
+            std::snprintf(s3, sizeof(s3), "%u us (%.2f ms)", diag_.last_blit_us, static_cast<float>(diag_.last_blit_us) * 0.001f);
+            std::snprintf(s4, sizeof(s4), "%llu calls  (last %u us)", static_cast<unsigned long long>(diag_.last_ge_gpu_dispatches), diag_.last_ge_gpu_us);
+            std::snprintf(s5, sizeof(s5), "%u cycles/frame", diag_.last_cycles_per_frame);
+            std::snprintf(s6, sizeof(s6), "%u blocks", diag_.last_compiled_blocks);
+            std::snprintf(s7, sizeof(s7), "%u NIDs", diag_.last_unresolved_nids);
+            std::snprintf(s8, sizeof(s8), "%s  |  %s", render_mode_short(diag_.last_render_mode), display_shader_long(diag_.last_display_shader));
+
+            draw_kv(lx, kY + 148, col_w, "Title", diag_.last_game_title[0] ? diag_.last_game_title : "Unknown");
+            draw_kv(lx, kY + 202, col_w, "Disc ID", diag_.last_game_disc_id[0] ? diag_.last_game_disc_id : "LOCAL");
+            draw_kv(lx, kY + 256, col_w, "Session Frame Rate", s1, diag_.last_emu_fps >= 28.0f ? theme::kAccentEmerald : theme::kAccentGold);
+            draw_kv(lx, kY + 310, col_w, "Avg Emulation Frame (emu)", s2);
+            draw_kv(lx, kY + 364, col_w, "Avg Present / Blit (blit)", s3);
+
+            draw_kv(rx, kY + 148, col_w, "RDNA2 GE GPU Dispatches", s4);
+            draw_kv(rx, kY + 202, col_w, "Allegrex CPU Cycles", s5);
+            draw_kv(rx, kY + 256, col_w, "Compiled Threaded Blocks", s6);
+            draw_kv(rx, kY + 310, col_w, "Unresolved HLE NIDs", s7, diag_.last_unresolved_nids == 0u ? theme::kAccentEmerald : theme::kAccentGold);
+            draw_kv(rx, kY + 364, col_w, "Render Mode & Shader", s8);
         }
-        font.draw_text(canvas, dx + 58, ry + 15, labels[r], FontSize::Caption, theme::kTextSecondary);
-        char vbuf[68];
-        std::snprintf(vbuf, sizeof(vbuf), sel ? "<  %s  >" : "%s", vals[r]);
-        font.draw_text(canvas, dx + 58, ry + 45, vbuf, sel ? FontSize::BodyBold : FontSize::Body, sel ? theme::kAccentGold : theme::kTextPrimary);
+    } else {
+        // Tab 2: Live Rolling [P5PSP] Log Console!
+        char log_lines[platform::kDebugLogMaxEntries][platform::kDebugLogLineCap]{};
+        uint64_t total_logs = 0u;
+        const size_t n_logs = platform::get_recent_logs(log_lines, platform::kDebugLogMaxEntries, &total_logs);
+        char lhdr[96];
+        std::snprintf(lhdr, sizeof(lhdr), "Live Emulator Log Ring (%zu buffered / %llu total)  -  Up/Down to scroll",
+                      n_logs, static_cast<unsigned long long>(total_logs));
+        font.draw_text(canvas, kX + 40, kY + 98, lhdr, FontSize::BodyBold, theme::kAccentBlueSoft);
+
+        canvas.fill_rounded_rect(kX + 36, kY + 138, kW - 72, 608, 16, rgba(8, 10, 15, 224));
+        canvas.stroke_rounded_rect(kX + 36, kY + 138, kW - 72, 608, 16, 1, theme::kGlassBorder);
+
+        constexpr size_t kVisRows = 20u;
+        const size_t end_idx = (n_logs > debug_log_scroll_) ? (n_logs - debug_log_scroll_) : 0u;
+        const size_t start_idx = (end_idx > kVisRows) ? (end_idx - kVisRows) : 0u;
+        for (size_t i = start_idx; i < end_idx; ++i) {
+            const int32_t ry = kY + 154 + static_cast<int32_t>(i - start_idx) * 29;
+            font.draw_text_ellipsis(canvas, kX + 54, ry, kW - 108, log_lines[i], FontSize::Caption, theme::kTextSecondary, false);
+        }
+        if (n_logs == 0u) {
+            font.draw_text(canvas, kX + 54, kY + 168, "No log entries captured yet.", FontSize::Body, theme::kTextMuted);
+        }
     }
 
-    font.draw_text(canvas, dx + 42, 956, "Changes auto-save atomically to /download0/config/", FontSize::Caption, theme::kTextMuted);
-    int32_t bx = dx + 42;
-    bx += font.draw_face_badge(canvas, bx, 1002, UiIcon::Cross, "Adjust");
-    (void)font.draw_face_badge(canvas, bx, 1002, UiIcon::Circle, "Close", acc2);
+    int32_t bx = kX + 36;
+    const int32_t by = kY + kH - 54;
+    bx += font.draw_face_badge(canvas, bx, by, UiIcon::Cross, "Export Debug Report", theme::kTextPrimary);
+    bx += font.draw_face_badge(canvas, bx, by, UiIcon::Triangle, debug_hud_enabled_ ? "Hide Live HUD" : "Show Live HUD", theme::kTextSecondary);
+    bx += font.draw_face_badge(canvas, bx, by, UiIcon::Square, "Stop Audio", theme::kTextSecondary);
+    bx += font.draw_keycap_badge(canvas, bx, by, "L2/R2", "Tab", theme::kTextSecondary);
+    (void)font.draw_face_badge(canvas, bx, by, UiIcon::Circle, "Close", theme::kTextSecondary);
+}
+
+void UiShell::draw_live_debug_hud(UiCanvas& canvas, const UiFontAtlas& font, const UiSoundscape* sfx) const noexcept {
+    if (!debug_hud_enabled_) return;
+    char bar[160];
+    std::snprintf(bar,
+                  sizeof(bar),
+                  "DBG  %.0f FPS  |  GPU %uus  CPU %uus  BLIT %uus  |  %s  |  SND0:%s",
+                  diag_.ui_fps,
+                  diag_.ui_gpu_bg_us,
+                  diag_.ui_cpu_us,
+                  diag_.ui_blit_us,
+                  diag_.rdna2_active ? "RDNA2" : "CPU",
+                  (sfx && sfx->is_music_playing()) ? "ON" : "OFF");
+    const int32_t bw = font.measure_text(bar, FontSize::Caption) + 32;
+    canvas.fill_rounded_rect(96, 120, bw, 32, 12, rgba(9, 11, 16, 218));
+    canvas.stroke_rounded_rect(96, 120, bw, 32, 12, 1, with_alpha(theme::kAccentPsBlue, 180u));
+    font.draw_text(canvas, 112, 128, bar, FontSize::Caption, theme::kTextPrimary);
 }
 
 void UiShell::draw_saves_hub(UiCanvas& canvas, const UiFontAtlas& font) const noexcept {
     const int32_t sx = static_cast<int32_t>(hub_slide_offset_.value);
 
-    // Left Frosted Panel: PSP Memory Card (/download0/memstick/PSP/SAVEDATA)
-    canvas.draw_drop_shadow(72 + sx, 128, 920, 842, 22, 16, 118u);
-    canvas.fill_frosted_glass(72 + sx, 128, 920, 842, 22, rgba(12, 15, 22, 188), 60u);
-    canvas.stroke_rounded_rect(72 + sx, 128, 920, 842, 22, saves_focus_col_ == 0u ? 2 : 1,
-                               saves_focus_col_ == 0u ? theme::kAccentEmerald : theme::kGlassBorder);
+    if (!tab_panel_open_) {
+        // Clean single-column Media list — select an item with X to open its dedicated panel!
+        constexpr int32_t kLW = 880;
+        constexpr int32_t kLH = 588;
+        const int32_t lx = (1920 - kLW) / 2 + sx;
+        constexpr int32_t ly = 224;
 
-    font.draw_icon(canvas, 104 + sx, 158, UiIcon::Save, FontSize::Heading, theme::kAccentEmerald);
-    font.draw_text_shadow(canvas, 144 + sx, 156, "PSP MEMORY CARD", FontSize::Heading, theme::kTextPrimary);
-    canvas.fill_rect(104 + sx, 200, 856, 1, theme::kGlassBorder);
+        canvas.draw_drop_shadow(lx, ly, kLW, kLH, 24, 14, 118u);
+        canvas.fill_frosted_glass(lx, ly, kLW, kLH, 24, rgba(16, 19, 27, 214), 46u);
+        canvas.stroke_rounded_rect(lx, ly, kLW, kLH, 24, 1, theme::kGlassBorder);
 
-    if (save_count_ == 0u) {
-        font.draw_text(canvas, 116 + sx, 260, "No PSP save folders yet.", FontSize::Body, theme::kTextSecondary);
-        font.draw_text(canvas, 116 + sx, 298, "Save in any PSP game — it persists automatically across reboots.", FontSize::Caption, theme::kTextMuted);
-    } else {
-        const size_t vis = std::min<size_t>(save_count_, 7u);
-        const size_t top = (selected_save_ >= vis) ? (selected_save_ - vis + 1u) : 0u;
-        for (size_t row = 0u; row < vis; ++row) {
-            const size_t idx = top + row;
-            const int32_t ry = 222 + static_cast<int32_t>(row) * 102;
-            const bool sel = (saves_focus_col_ == 0u && idx == selected_save_);
-            canvas.fill_rounded_rect(100 + sx, ry, 864, 88, 14, sel ? rgba(20, 38, 34, 224) : rgba(12, 14, 21, 178));
+        font.draw_text(canvas, lx + 42, ly + 32, "Media", FontSize::Heading, theme::kTextPrimary);
+        canvas.fill_rect(lx + 42, ly + 82, kLW - 84, 1, theme::kGlassBorder);
+
+        char sub0[64], sub1[64];
+        std::snprintf(sub0, sizeof(sub0), "%zu PSP save folder%s stored on memory stick",
+                      save_count_, save_count_ == 1u ? "" : "s");
+        std::snprintf(sub1, sizeof(sub1), "%zu captured in-game screenshot%s",
+                      screenshot_count_, screenshot_count_ == 1u ? "" : "s");
+        const char* titles[4] = {"Saved Data", "Captures Gallery", "USB Backup & Restore", "Save States"};
+        const char* subs[4] = {
+            sub0,
+            sub1,
+            "Export or import saves and per-game configs",
+            "Quick-resume emulator save state slots",
+        };
+        const UiIcon icons[4] = {UiIcon::Save, UiIcon::Camera, UiIcon::Folder, UiIcon::Sparkles};
+
+        for (uint8_t i = 0u; i < 4u; ++i) {
+            const int32_t ry = ly + 108 + static_cast<int32_t>(i) * 110;
+            const bool sel = (i == media_menu_idx_);
+            canvas.fill_rounded_rect(lx + 34, ry, kLW - 68, 92, 16, sel ? theme::kGlassFocus : rgba(255, 255, 255, 8));
             if (sel) {
-                canvas.stroke_rounded_rect(100 + sx, ry, 864, 88, 14, 2, theme::kAccentEmerald);
+                canvas.stroke_rounded_rect(lx + 34, ry, kLW - 68, 92, 16, 2, theme::kFocusRing);
+                canvas.fill_pill(lx + 34, ry + 20, 4, 52, theme::kAccentPsBlue);
             }
-            if (saves_[idx].icon_rgba && saves_[idx].icon_w > 0u) {
-                canvas.blit_image_rounded(116 + sx, ry + 14, 108, 60, saves_[idx].icon_rgba, saves_[idx].icon_w, saves_[idx].icon_h, 8);
-            } else {
-                canvas.fill_rounded_rect(116 + sx, ry + 14, 108, 60, 8, theme::kGlassElevated);
-                font.draw_text(canvas, 144 + sx, ry + 34, "SAVE", FontSize::Caption, theme::kAccentEmerald);
-            }
-            const char* primary = saves_[idx].savedata_title[0] ? saves_[idx].savedata_title : saves_[idx].folder;
-            const char* detail = saves_[idx].savedata_detail[0] ? saves_[idx].savedata_detail
-                                                                : (saves_[idx].disc_id[0] ? saves_[idx].disc_id : "PSP SAVEDATA");
-            font.draw_text_ellipsis(canvas, 240 + sx, ry + 14, 690, primary, sel ? FontSize::BodyBold : FontSize::Body, theme::kTextPrimary, false);
-            font.draw_text_ellipsis(canvas, 240 + sx, ry + 48, 690, detail, FontSize::Caption, theme::kTextSecondary, false);
+            font.draw_icon(canvas, lx + 64, ry + 32, icons[i], FontSize::Heading, sel ? theme::kTextPrimary : theme::kTextMuted);
+            font.draw_text(canvas, lx + 114, ry + 18, titles[i], sel ? FontSize::BodyBold : FontSize::Body, theme::kTextPrimary);
+            font.draw_text(canvas, lx + 114, ry + 52, subs[i], FontSize::Caption, theme::kTextSecondary);
+            font.draw_icon(canvas, lx + kLW - 76, ry + 34, UiIcon::ChevronRight, FontSize::Body,
+                           sel ? theme::kTextPrimary : theme::kTextMuted);
         }
+
+        int32_t bx = 96;
+        bx += font.draw_face_badge(canvas, bx, 1002, UiIcon::Cross, "Open", theme::kTextPrimary);
+        bx += font.draw_face_badge(canvas, bx, 1002, UiIcon::Circle, "My games", theme::kTextSecondary);
+        (void)font.draw_options_badge(canvas, bx, 1002, "Options", theme::kTextSecondary);
+        draw_bottom_hw_status(canvas, font, diag_.pad_connected, diag_.pad_battery_bars, diag_.pad_charging);
+        return;
     }
 
-    // Right Frosted Panel: Tabbed Backup & States / Screenshots Gallery
-    canvas.draw_drop_shadow(1024 + sx, 128, 824, 842, 22, 16, 118u);
-    canvas.fill_frosted_glass(1024 + sx, 128, 824, 842, 22, rgba(12, 15, 22, 188), 60u);
-    canvas.stroke_rounded_rect(1024 + sx, 128, 824, 842, 22, saves_focus_col_ == 1u ? 2 : 1,
-                               saves_focus_col_ == 1u ? theme::kAccentAmber : theme::kGlassBorder);
+    // Dedicated opened panel for the chosen Media item
+    constexpr int32_t kPW = 1360;
+    constexpr int32_t kPH = 790;
+    const int32_t px = (1920 - kPW) / 2 + sx;
+    constexpr int32_t py = 156;
 
-    // Right panel sub-tabs (Backup vs Screenshots)
-    canvas.fill_pill(1056 + sx, 152, 244, 40, saves_right_tab_ == 0u ? theme::kAccentAmber : rgba(255, 255, 255, 18));
-    font.draw_text(canvas, 1086 + sx, 162, "USB BACKUP & SLOTS", FontSize::Caption,
-                   saves_right_tab_ == 0u ? theme::kBgAbyss : theme::kTextSecondary);
+    canvas.draw_drop_shadow(px, py, kPW, kPH, 24, 14, 120u);
+    canvas.fill_frosted_glass(px, py, kPW, kPH, 24, rgba(16, 19, 27, 224), 46u);
+    canvas.stroke_rounded_rect(px, py, kPW, kPH, 24, 1, rgba(255, 255, 255, 42));
 
-    char gtab[40];
-    std::snprintf(gtab, sizeof(gtab), "SCREENSHOTS (%zu)", screenshot_count_);
-    canvas.fill_pill(1316 + sx, 152, 232, 40, saves_right_tab_ == 1u ? theme::kAccentCyan : rgba(255, 255, 255, 18));
-    font.draw_text(canvas, 1344 + sx, 162, gtab, FontSize::Caption,
-                   saves_right_tab_ == 1u ? theme::kBgAbyss : theme::kTextSecondary);
-    canvas.fill_rect(1056 + sx, 204, 760, 1, theme::kGlassBorder);
+    const char* titles[4] = {"Saved Data", "Captures Gallery", "USB Backup & Restore", "Save States"};
+    font.draw_text(canvas, px + 44, py + 32, titles[media_menu_idx_ < 4u ? media_menu_idx_ : 0u],
+                   FontSize::Heading, theme::kTextPrimary);
+    canvas.fill_rect(px + 44, py + 82, kPW - 88, 1, theme::kGlassBorder);
 
-    if (saves_right_tab_ == 0u) {
-        const char* acts[2] = {"Export Saves & Configs to USB / Memstick", "Import Saves & Configs from Backup"};
-        for (size_t a = 0u; a < 2u; ++a) {
-            const int32_t ay = 228 + static_cast<int32_t>(a) * 84;
-            const bool sel = (saves_focus_col_ == 1u && ((selected_save_ & 1u) == a));
-            canvas.fill_rounded_rect(1056 + sx, ay, 760, 68, 14, sel ? theme::kAccentAmber : rgba(18, 20, 30, 184));
-            if (!sel) canvas.stroke_rounded_rect(1056 + sx, ay, 760, 68, 14, 1, theme::kGlassBorder);
-            font.draw_text(canvas, 1084 + sx, ay + 23, acts[a], sel ? FontSize::BodyBold : FontSize::Body,
-                           sel ? theme::kBgAbyss : theme::kTextPrimary);
+    if (media_menu_idx_ == 0u) {
+        if (save_count_ == 0u) {
+            font.draw_text(canvas, px + 48, py + 128, "No PSP save folders yet.", FontSize::BodyBold, theme::kTextPrimary);
+            font.draw_text(canvas, px + 48, py + 168, "In-game saves persist automatically across reboots.", FontSize::Body, theme::kTextSecondary);
+        } else {
+            const size_t vis = std::min<size_t>(save_count_, 6u);
+            const size_t top = (selected_save_ >= vis) ? (selected_save_ - vis + 1u) : 0u;
+            for (size_t row = 0u; row < vis; ++row) {
+                const size_t idx = top + row;
+                const int32_t ry = py + 106 + static_cast<int32_t>(row) * 106;
+                const bool sel = (idx == selected_save_);
+                canvas.fill_rounded_rect(px + 40, ry, kPW - 80, 90, 14, sel ? theme::kGlassFocus : rgba(255, 255, 255, 8));
+                if (sel) canvas.stroke_rounded_rect(px + 40, ry, kPW - 80, 90, 14, 2, theme::kFocusRing);
+                if (saves_[idx].icon_rgba && saves_[idx].icon_w > 0u) {
+                    canvas.blit_image_rounded(px + 58, ry + 15, 108, 60, saves_[idx].icon_rgba, saves_[idx].icon_w, saves_[idx].icon_h, 8);
+                } else {
+                    canvas.fill_rounded_rect(px + 58, ry + 15, 108, 60, 8, theme::kGlassElevated);
+                    font.draw_text(canvas, px + 88, ry + 36, "Save", FontSize::Caption, theme::kTextSecondary);
+                }
+                const char* primary = saves_[idx].savedata_title[0] ? saves_[idx].savedata_title : saves_[idx].folder;
+                const char* detail = saves_[idx].savedata_detail[0] ? saves_[idx].savedata_detail
+                                                                    : (saves_[idx].disc_id[0] ? saves_[idx].disc_id : "PSP Save Data");
+                font.draw_text_ellipsis(canvas, px + 188, ry + 18, kPW - 260, primary, sel ? FontSize::BodyBold : FontSize::Body, theme::kTextPrimary, false);
+                font.draw_text_ellipsis(canvas, px + 188, ry + 52, kPW - 260, detail, FontSize::Caption, theme::kTextSecondary, false);
+            }
         }
-        font.draw_text(canvas, 1056 + sx, 434, "INSTANT SAVE STATES (MILESTONE 4 HOOK)", FontSize::BodyBold, theme::kAccentGold);
-        for (int s = 0; s < 5; ++s) {
-            const int32_t sy = 478 + s * 84;
-            canvas.fill_rounded_rect(1056 + sx, sy, 760, 68, 12, rgba(10, 11, 17, 180));
-            canvas.stroke_rounded_rect(1056 + sx, sy, 760, 68, 12, 1, theme::kGlassBorder);
-            char slot_lbl[64];
-            std::snprintf(slot_lbl, sizeof(slot_lbl), "Slot %d  -  Ready for M4 Core Serialization", s + 1);
-            font.draw_text(canvas, 1080 + sx, sy + 24, slot_lbl, FontSize::Caption, theme::kTextMuted);
-        }
-    } else {
-        // 3-Column Screenshots Gallery
+    } else if (media_menu_idx_ == 1u) {
         if (screenshot_count_ == 0u) {
-            font.draw_icon(canvas, 1068 + sx, 250, UiIcon::Camera, FontSize::Heading, theme::kAccentCyan);
-            font.draw_text(canvas, 1114 + sx, 250, "No screenshots captured yet.", FontSize::BodyBold, theme::kTextPrimary);
-            font.draw_text(canvas, 1068 + sx, 294, "Press Touchpad in any game and select Capture.", FontSize::Caption, theme::kTextSecondary);
+            font.draw_text(canvas, px + 48, py + 128, "No captures yet.", FontSize::BodyBold, theme::kTextPrimary);
+            font.draw_text(canvas, px + 48, py + 168, "Press Touchpad in-game to open Control Center and capture a screenshot.", FontSize::Body, theme::kTextSecondary);
         } else {
             for (size_t i = 0u; i < std::min<size_t>(screenshot_count_, 9u); ++i) {
                 const int32_t col = static_cast<int32_t>(i % 3u);
                 const int32_t row = static_cast<int32_t>(i / 3u);
-                const int32_t tx = 1056 + sx + col * 258;
-                const int32_t ty = 228 + row * 196;
-                const bool sel = (saves_focus_col_ == 1u && i == selected_shot_);
-                canvas.fill_rounded_rect(tx, ty, 242, 178, 14, rgba(14, 16, 24, 190));
+                const int32_t tx = px + 56 + col * 424;
+                const int32_t ty = py + 112 + row * 214;
+                const bool sel = (i == selected_shot_);
+                canvas.fill_rounded_rect(tx, ty, 396, 196, 16, rgba(255, 255, 255, 10));
                 if (screenshots_[i].thumb_rgba && screenshots_[i].thumb_w > 0u) {
-                    canvas.blit_image_rounded(tx + 8, ty + 8, 226, 127, screenshots_[i].thumb_rgba,
+                    canvas.blit_image_rounded(tx + 10, ty + 10, 376, 144, screenshots_[i].thumb_rgba,
                                               screenshots_[i].thumb_w, screenshots_[i].thumb_h, 10);
                 }
-                font.draw_text_ellipsis(canvas, tx + 10, ty + 146, 222, screenshots_[i].label, FontSize::Caption,
+                font.draw_text_ellipsis(canvas, tx + 14, ty + 162, 368, screenshots_[i].label, FontSize::Caption,
                                         sel ? theme::kTextPrimary : theme::kTextSecondary, false);
-                canvas.stroke_rounded_rect(tx, ty, 242, 178, 14, sel ? 2 : 1, sel ? theme::kAccentCyan : theme::kGlassBorder);
+                canvas.stroke_rounded_rect(tx, ty, 396, 196, 16, sel ? 2 : 1, sel ? theme::kFocusRing : theme::kGlassBorder);
+            }
+        }
+    } else if (media_menu_idx_ == 2u) {
+        const char* acts[2] = {"Export Saves & Configs to USB", "Import Saves & Configs from Backup"};
+        for (uint8_t a = 0u; a < 2u; ++a) {
+            const int32_t ay = py + 120 + static_cast<int32_t>(a) * 96;
+            const bool sel = (media_backup_row_ == a);
+            canvas.fill_rounded_rect(px + 44, ay, kPW - 88, 76, 14, sel ? theme::kTextPrimary : rgba(255, 255, 255, 10));
+            if (!sel) canvas.stroke_rounded_rect(px + 44, ay, kPW - 88, 76, 14, 1, theme::kGlassBorder);
+            font.draw_text(canvas, px + 72, ay + 25, acts[a], sel ? FontSize::BodyBold : FontSize::Body,
+                           sel ? theme::kBgAbyss : theme::kTextPrimary);
+        }
+        font.draw_text(canvas, px + 48, py + 344, "Backs up all PSP SAVEDATA folders and per-game configuration files.",
+                       FontSize::Body, theme::kTextSecondary);
+    } else {
+        // Real 5-Slot Instant Save States (for currently selected game)
+        const char* active_title = (selected_game_ < game_count_) ? games_[selected_game_].title : "Selected Game";
+        char hdr_sub[96];
+        std::snprintf(hdr_sub, sizeof(hdr_sub), "Active Game: %s  -  Press Touchpad -> States in-game to save", active_title);
+        font.draw_text_ellipsis(canvas, px + 44, py + 94, kPW - 88, hdr_sub, FontSize::Caption, theme::kTextSecondary, false);
+
+        for (uint8_t s = 0u; s < kMaxSaveStates; ++s) {
+            const int32_t sy = py + 132 + static_cast<int32_t>(s) * 124;
+            const bool sel = (selected_state_slot_ == s);
+            const auto& st = save_states_[s];
+            canvas.fill_rounded_rect(px + 44, sy, kPW - 88, 108, 16, sel ? theme::kGlassFocus : rgba(255, 255, 255, 8));
+            if (sel) {
+                canvas.stroke_rounded_rect(px + 44, sy, kPW - 88, 108, 16, 2, theme::kFocusRing);
+            } else {
+                canvas.stroke_rounded_rect(px + 44, sy, kPW - 88, 108, 16, 1, theme::kGlassBorder);
+            }
+
+            if (st.occupied && st.thumb_rgba && st.thumb_w > 0u && st.thumb_h > 0u) {
+                canvas.blit_image_rounded(px + 60, sy + 12, 148, 84, st.thumb_rgba, st.thumb_w, st.thumb_h, 10);
+            } else {
+                canvas.fill_rounded_rect(px + 60, sy + 12, 148, 84, 10, rgba(255, 255, 255, 10));
+                font.draw_text(canvas, px + 106, sy + 44, st.occupied ? "Saved" : "Empty", FontSize::Caption, theme::kTextMuted);
+            }
+
+            char slot_title[96];
+            if (st.occupied) {
+                std::snprintf(slot_title, sizeof(slot_title), "Slot %u  -  %s",
+                              static_cast<unsigned>(s + 1u),
+                              st.game_title[0] ? st.game_title : active_title);
+                char sz_buf[24]{};
+                format_bytes(st.file_size_bytes, sz_buf, sizeof(sz_buf));
+                char detail[96];
+                std::snprintf(detail, sizeof(detail), "Frame #%llu   |   %s   |   Press X to Resume Instant State",
+                              static_cast<unsigned long long>(st.vblank_count),
+                              sz_buf[0] ? sz_buf : "Ready");
+                font.draw_text_ellipsis(canvas, px + 228, sy + 24, kPW - 296, slot_title,
+                                        sel ? FontSize::BodyBold : FontSize::Body, theme::kTextPrimary, false);
+                font.draw_text_ellipsis(canvas, px + 228, sy + 58, kPW - 296, detail,
+                                        FontSize::Caption, sel ? theme::kAccentBlueSoft : theme::kTextSecondary, false);
+            } else {
+                std::snprintf(slot_title, sizeof(slot_title), "Slot %u  -  Empty", static_cast<unsigned>(s + 1u));
+                font.draw_text(canvas, px + 228, sy + 30, slot_title,
+                               sel ? FontSize::BodyBold : FontSize::Body, sel ? theme::kTextPrimary : theme::kTextMuted);
+                font.draw_text(canvas, px + 228, sy + 62, "Save from in-game Control Center (Touchpad -> States)",
+                               FontSize::Caption, theme::kTextMuted);
             }
         }
     }
 
-    int32_t bx = 76;
-    bx += font.draw_face_badge(canvas, bx, 1008, UiIcon::Cross, saves_right_tab_ == 1u ? "Fullscreen View" : "Run Action");
-    bx += font.draw_face_badge(canvas, bx, 1008, UiIcon::Square, "Quick Export");
-    bx += font.draw_face_badge(canvas, bx, 1008, UiIcon::Triangle, "Quick Import");
-    (void)font.draw_keycap_badge(canvas, bx, 1008, "L2/R2", "Toggle Gallery");
+    int32_t bx = 96;
+    if (media_menu_idx_ == 1u || media_menu_idx_ == 2u) {
+        bx += font.draw_face_badge(canvas, bx, 1002, UiIcon::Cross, media_menu_idx_ == 1u ? "View" : "Select", theme::kTextPrimary);
+    } else if (media_menu_idx_ == 3u) {
+        bx += font.draw_face_badge(canvas, bx, 1002, UiIcon::Cross, "Load & Resume", theme::kTextPrimary);
+        bx += font.draw_face_badge(canvas, bx, 1002, UiIcon::Triangle, "Delete Slot", theme::kTextSecondary);
+    }
+    bx += font.draw_face_badge(canvas, bx, 1002, UiIcon::Circle, "Back", theme::kTextSecondary);
+    draw_bottom_hw_status(canvas, font, diag_.pad_connected, diag_.pad_battery_bars, diag_.pad_charging);
 }
 
 void UiShell::draw_multiplayer_hub(UiCanvas& canvas, const UiFontAtlas& font) const noexcept {
     const int32_t sx = static_cast<int32_t>(hub_slide_offset_.value);
 
-    // Left Frosted Panel: Player Profile (editable Nickname via OSK!)
-    canvas.draw_drop_shadow(72 + sx, 128, 560, 842, 22, 16, 118u);
-    canvas.fill_frosted_glass(72 + sx, 128, 560, 842, 22, rgba(12, 14, 22, 188), 60u);
-    canvas.stroke_rounded_rect(72 + sx, 128, 560, 842, 22, mp_focus_ == 1u ? 2 : 1,
-                               mp_focus_ == 1u ? theme::kAccentViolet : theme::kGlassBorder);
+    if (!tab_panel_open_) {
+        // Clean single-column Network list — select an item with X to open its dedicated panel!
+        constexpr int32_t kLW = 880;
+        constexpr int32_t kLH = 478;
+        const int32_t lx = (1920 - kLW) / 2 + sx;
+        constexpr int32_t ly = 264;
 
-    canvas.fill_circle(146.0f + static_cast<float>(sx), 204.0f, 38.0f, theme::kAccentViolet);
-    font.draw_text_shadow(canvas, 126 + sx, 189, "P1", FontSize::Heading, theme::kTextPrimary);
-    font.draw_text_ellipsis(canvas, 204 + sx, 178, 396, settings_.player_nickname, FontSize::Heading, theme::kTextPrimary, true);
-    font.draw_text(canvas, 204 + sx, 218, "Ad-Hoc Profile Ready", FontSize::Caption, theme::kAccentEmerald);
+        canvas.draw_drop_shadow(lx, ly, kLW, kLH, 24, 14, 118u);
+        canvas.fill_frosted_glass(lx, ly, kLW, kLH, 24, rgba(16, 19, 27, 214), 46u);
+        canvas.stroke_rounded_rect(lx, ly, kLW, kLH, 24, 1, theme::kGlassBorder);
 
-    // Edit Nickname Button (opens On-Screen Keyboard!)
-    const bool edit_sel = (mp_focus_ == 1u);
-    canvas.fill_rounded_rect(104 + sx, 266, 496, 54, 14, edit_sel ? theme::kAccentViolet : rgba(20, 22, 34, 186));
-    if (!edit_sel) canvas.stroke_rounded_rect(104 + sx, 266, 496, 54, 14, 1, with_alpha(theme::kAccentViolet, 120u));
-    const char* edit_lbl = "EDIT PLAYER NICKNAME";
-    const FontSize edit_fs = edit_sel ? FontSize::BodyBold : FontSize::Body;
-    const int32_t edit_tw = font.measure_text(edit_lbl, edit_fs);
-    font.draw_text(canvas, 104 + sx + (496 - edit_tw) / 2, 282, edit_lbl, edit_fs,
-                   edit_sel ? theme::kBgAbyss : theme::kTextPrimary);
+        font.draw_text(canvas, lx + 42, ly + 32, "Network", FontSize::Heading, theme::kTextPrimary);
+        canvas.fill_rect(lx + 42, ly + 82, kLW - 84, 1, theme::kGlassBorder);
 
-    canvas.fill_rect(104 + sx, 342, 496, 1, theme::kGlassBorder);
+        char prof_sub[96];
+        if (hub_state_.discord_link_code[0] != '\0') {
+            std::snprintf(prof_sub, sizeof(prof_sub), "Nickname: %s  |  Discord Link Code: %s",
+                          settings_.player_nickname[0] ? settings_.player_nickname : "Player",
+                          hub_state_.discord_link_code);
+        } else {
+            std::snprintf(prof_sub, sizeof(prof_sub), "Nickname: %s  |  Virtual PSP MAC & Discord Link",
+                          settings_.player_nickname[0] ? settings_.player_nickname : "Player");
+        }
+        char online_sub[96];
+        if (hub_state_.connected) {
+            std::snprintf(online_sub, sizeof(online_sub), "Connected to %s:%u  |  %u online, %zu room(s)",
+                          hub_state_.hub_host, static_cast<unsigned>(hub_state_.hub_port),
+                          hub_state_.online_players, hub_state_.room_count);
+        } else {
+            std::snprintf(online_sub, sizeof(online_sub), "Server %s:%u  |  Live rooms, website & Discord sync",
+                          hub_state_.hub_host[0] ? hub_state_.hub_host : "192.168.12.157",
+                          static_cast<unsigned>(hub_state_.hub_port ? hub_state_.hub_port : 27312u));
+        }
+        const char* titles[3] = {"Player Profile", "Local LAN Lobbies", "P5PSP Online Hub"};
+        const char* subs[3] = {
+            prof_sub,
+            "Zero-config home Wi-Fi / LAN UDP Ad-Hoc room discovery (Port 27313)",
+            online_sub,
+        };
+        const UiIcon icons[3] = {UiIcon::User, UiIcon::Wifi, UiIcon::Globe};
 
-    auto kv = [&](int32_t y, const char* k, const char* v, uint32_t vc) {
-        font.draw_text(canvas, 108 + sx, y, k, FontSize::Caption, theme::kTextSecondary);
-        font.draw_text(canvas, 108 + sx, y + 24, v, FontSize::Body, vc);
-    };
-    kv(368, "Virtual PSP MAC Address", "02:P5:50:13:60:01", theme::kTextPrimary);
-    kv(446, "Ad-Hoc Channel", "Auto (Channel 1)", theme::kTextPrimary);
-    kv(524, "PS5 Network Stack", "libSceNet + libSceNetCtl Verified", theme::kAccentEmerald);
-    kv(602, "Interop Protocol", "Local LAN + PRO Ad-Hoc (PPSSPP / PSP)", theme::kAccentCyan);
+        for (uint8_t i = 0u; i < 3u; ++i) {
+            const int32_t ry = ly + 108 + static_cast<int32_t>(i) * 110;
+            const bool sel = (i == net_menu_idx_);
+            canvas.fill_rounded_rect(lx + 34, ry, kLW - 68, 92, 16, sel ? theme::kGlassFocus : rgba(255, 255, 255, 8));
+            if (sel) {
+                canvas.stroke_rounded_rect(lx + 34, ry, kLW - 68, 92, 16, 2, theme::kFocusRing);
+                canvas.fill_pill(lx + 34, ry + 20, 4, 52, theme::kAccentPsBlue);
+            }
+            font.draw_icon(canvas, lx + 64, ry + 32, icons[i], FontSize::Heading, sel ? theme::kTextPrimary : theme::kTextMuted);
+            font.draw_text(canvas, lx + 114, ry + 18, titles[i], sel ? FontSize::BodyBold : FontSize::Body, theme::kTextPrimary);
+            font.draw_text(canvas, lx + 114, ry + 52, subs[i], FontSize::Caption, theme::kTextSecondary);
+            font.draw_icon(canvas, lx + kLW - 76, ry + 34, UiIcon::ChevronRight, FontSize::Body,
+                           sel ? theme::kTextPrimary : theme::kTextMuted);
+        }
 
-    canvas.fill_rounded_rect(104 + sx, 704, 496, 142, 16, rgba(16, 17, 25, 195));
-    canvas.stroke_rounded_rect(104 + sx, 704, 496, 142, 16, 1, with_alpha(theme::kAccentViolet, 120u));
-    font.draw_text(canvas, 128 + sx, 728, "LOCAL CO-OP (ROADMAP)", FontSize::Caption, theme::kAccentViolet);
-    font.draw_text(canvas, 128 + sx, 760, "2-Controller split-screen local", FontSize::Caption, theme::kTextSecondary);
-    font.draw_text(canvas, 128 + sx, 786, "multiplayer planned after NET-2.", FontSize::Caption, theme::kTextSecondary);
+        int32_t bx = 96;
+        bx += font.draw_face_badge(canvas, bx, 1002, UiIcon::Cross, "Open", theme::kTextPrimary);
+        bx += font.draw_face_badge(canvas, bx, 1002, UiIcon::Circle, "My games", theme::kTextSecondary);
+        (void)font.draw_options_badge(canvas, bx, 1002, "Options", theme::kTextSecondary);
+        draw_bottom_hw_status(canvas, font, diag_.pad_connected, diag_.pad_battery_bars, diag_.pad_charging);
+        return;
+    }
 
-    // Right Frosted Panel: Ad-Hoc Lobbies
-    canvas.draw_drop_shadow(664 + sx, 128, 1184, 842, 22, 16, 118u);
-    canvas.fill_frosted_glass(664 + sx, 128, 1184, 842, 22, rgba(12, 14, 22, 188), 60u);
-    canvas.stroke_rounded_rect(664 + sx, 128, 1184, 842, 22, mp_focus_ == 0u ? 2 : 1,
-                               mp_focus_ == 0u ? with_alpha(theme::kAccentViolet, 210u) : theme::kGlassBorder);
+    // Dedicated opened panel for the chosen Network item
+    constexpr int32_t kPW = 1240;
+    constexpr int32_t kPH = 760;
+    const int32_t px = (1920 - kPW) / 2 + sx;
+    constexpr int32_t py = 168;
 
-    font.draw_icon(canvas, 700 + sx, 158, UiIcon::Globe, FontSize::Heading, theme::kAccentViolet);
-    font.draw_text_shadow(canvas, 742 + sx, 156, "AD-HOC PRO LOBBIES", FontSize::Heading, theme::kTextPrimary);
+    canvas.draw_drop_shadow(px, py, kPW, kPH, 24, 14, 120u);
+    canvas.fill_frosted_glass(px, py, kPW, kPH, 24, rgba(16, 19, 27, 224), 46u);
+    canvas.stroke_rounded_rect(px, py, kPW, kPH, 24, 1, rgba(255, 255, 255, 42));
 
-    canvas.fill_pill(1348 + sx, 152, 210, 40, mp_mode_ == 0u ? theme::kAccentViolet : theme::kGlassElevated);
-    font.draw_text(canvas, 1388 + sx, 162, "LOCAL LAN", FontSize::BodyBold, mp_mode_ == 0u ? theme::kBgAbyss : theme::kTextSecondary);
-    canvas.fill_pill(1574 + sx, 152, 236, 40, mp_mode_ == 1u ? theme::kAccentViolet : theme::kGlassElevated);
-    font.draw_text(canvas, 1612 + sx, 162, "ONLINE PRO", FontSize::BodyBold, mp_mode_ == 1u ? theme::kBgAbyss : theme::kTextSecondary);
+    const char* titles[3] = {"Player Profile", "Local LAN Lobbies", "P5PSP Online Hub"};
+    font.draw_text(canvas, px + 44, py + 32, titles[net_menu_idx_ < 3u ? net_menu_idx_ : 0u],
+                   FontSize::Heading, theme::kTextPrimary);
+    canvas.fill_rect(px + 44, py + 82, kPW - 88, 1, theme::kGlassBorder);
 
-    canvas.fill_rect(700 + sx, 212, 1112, 1, theme::kGlassBorder);
-    const char* mode_desc = (mp_mode_ == 0u)
-                                ? "Zero-config home Wi-Fi / LAN room discovery between PS5s & PPSSPP"
-                                : "Connect to open PRO Ad-Hoc relay servers (e.g. socom.cc:27312)";
-    font.draw_text(canvas, 700 + sx, 240, mode_desc, FontSize::Body, theme::kTextSecondary);
+    if (net_menu_idx_ == 0u) {
+        if (avatar_rgba_ && avatar_w_ > 0u && avatar_h_ > 0u) {
+            canvas.blit_image_cover_rounded(px + 62, py + 120, 84, 84, avatar_rgba_, avatar_w_, avatar_h_, 42, 255u);
+        } else {
+            canvas.fill_circle(static_cast<float>(px + 104), static_cast<float>(py + 162), 42.0f, rgba(44, 52, 68, 236));
+            const int32_t uw = font.icon_width(UiIcon::User, FontSize::Hero);
+            font.draw_icon(canvas, px + 104 - uw / 2, py + 138, UiIcon::User, FontSize::Hero, theme::kTextPrimary);
+        }
+        canvas.stroke_rounded_rect(px + 62, py + 120, 84, 84, 42, 1, rgba(255, 255, 255, 88));
+        canvas.fill_circle(static_cast<float>(px + 134), static_cast<float>(py + 132), 8.5f,
+                           diag_.net_connected ? theme::kAccentPsBlue : theme::kTextMuted);
 
-    canvas.fill_rounded_rect(700 + sx, 304, 1112, 360, 18, rgba(10, 11, 17, 190));
-    canvas.stroke_rounded_rect(700 + sx, 304, 1112, 360, 18, 1, theme::kGlassBorder);
-    font.draw_text_shadow(canvas, 740 + sx, 354, "Ad-Hoc Lobby Engine Ready", FontSize::Heading, theme::kTextPrimary);
-    font.draw_text(canvas, 740 + sx, 404, "Games auto-match by DISC_ID when you enter an in-game Ad-Hoc lobby.", FontSize::Body, theme::kTextSecondary);
-    font.draw_text(canvas, 740 + sx, 452, "Active Player Profile persists across reboots via /download0/config/shell_settings.bin", FontSize::Caption, theme::kAccentEmerald);
-    font.draw_text(canvas, 740 + sx, 488, "Next network phases: NET-1 (libSceNet + sceNetAdhoc) -> NET-2 (LAN UDP & PRO Relay).", FontSize::Caption, theme::kAccentCyan);
+        font.draw_text_ellipsis(canvas, px + 168, py + 134, 620, settings_.player_nickname, FontSize::Heading, theme::kTextPrimary, true);
+        char status_sub[64];
+        if (diag_.net_connected) {
+            if (diag_.net_is_wifi) {
+                std::snprintf(status_sub, sizeof(status_sub), "Online  -  Wi-Fi (%u%%)", static_cast<unsigned>(diag_.net_signal_percent));
+            } else {
+                std::snprintf(status_sub, sizeof(status_sub), "Online  -  Wired LAN");
+            }
+        } else {
+            std::snprintf(status_sub, sizeof(status_sub), "Offline  -  No Active Network Link");
+        }
+        font.draw_text(canvas, px + 168, py + 178, status_sub, FontSize::Body,
+                       diag_.net_connected ? theme::kAccentBlueSoft : theme::kTextMuted);
 
-    int32_t bx = 76;
-    bx += font.draw_face_badge(canvas, bx, 1008, UiIcon::Cross, "Select");
-    bx += font.draw_face_badge(canvas, bx, 1008, UiIcon::Square, "Edit Nickname");
-    (void)font.draw_keycap_badge(canvas, bx, 1008, "L1/R1", "Switch Hub");
+        canvas.fill_rounded_rect(px + 48, py + 238, 360, 58, 14, theme::kTextPrimary);
+        const char* edit_lbl = "Edit Nickname";
+        const int32_t edit_tw = font.measure_text(edit_lbl, FontSize::BodyBold);
+        font.draw_text(canvas, px + 48 + (360 - edit_tw) / 2, py + 255, edit_lbl, FontSize::BodyBold, theme::kBgAbyss);
+
+        canvas.fill_rect(px + 48, py + 324, kPW - 96, 1, theme::kGlassBorder);
+
+        auto kv = [&](int32_t y, const char* k, const char* v, uint32_t vc) {
+            font.draw_text(canvas, px + 52, y, k, FontSize::Body, theme::kTextSecondary);
+            const int32_t vw = font.measure_text(v, FontSize::BodyBold);
+            font.draw_text(canvas, px + kPW - 52 - vw, y, v, FontSize::BodyBold, vc);
+            canvas.fill_rect(px + 52, y + 40, kPW - 104, 1, rgba(255, 255, 255, 14));
+        };
+        kv(py + 356, "Console IP Address", diag_.net_ip[0] ? diag_.net_ip : "Unavailable",
+           diag_.net_connected ? theme::kAccentEmerald : theme::kTextMuted);
+        kv(py + 428, "Virtual PSP MAC", hub_state_.local_mac[0] ? hub_state_.local_mac : "02:50:55:13:60:01",
+           theme::kTextPrimary);
+        char link_val[64];
+        if (hub_state_.discord_link_code[0] != '\0') {
+            std::snprintf(link_val, sizeof(link_val), "%s  (Run /link-ps5 in Discord)", hub_state_.discord_link_code);
+        } else {
+            std::snprintf(link_val, sizeof(link_val), "Connect to Online Hub to generate");
+        }
+        kv(py + 500, "Discord Link Code", link_val,
+           hub_state_.discord_link_code[0] ? theme::kAccentBlueSoft : theme::kTextSecondary);
+        kv(py + 572, "Custom Avatar", avatar_rgba_ ? "Loaded (/download0/avatar.png)" : "Place /download0/avatar.png",
+           avatar_rgba_ ? theme::kAccentEmerald : theme::kTextSecondary);
+    } else {
+        const bool is_lan = (net_menu_idx_ == 1u);
+
+        // Top status pill bar inside panel
+        char conn_lbl[96];
+        uint32_t conn_col = theme::kTextMuted;
+        if (is_lan) {
+            std::snprintf(conn_lbl, sizeof(conn_lbl), "LOCAL LAN READY  -  UDP Broadcast Port 27313");
+            conn_col = theme::kAccentEmerald;
+        } else if (hub_state_.connected) {
+            std::snprintf(conn_lbl, sizeof(conn_lbl), "HUB ONLINE  -  %s:%u  |  %u Online  |  TX %u / RX %u",
+                          hub_state_.hub_host, static_cast<unsigned>(hub_state_.hub_port),
+                          hub_state_.online_players, hub_state_.packets_sent, hub_state_.packets_recv);
+            conn_col = theme::kAccentEmerald;
+        } else if (hub_state_.connecting) {
+            std::snprintf(conn_lbl, sizeof(conn_lbl), "CONNECTING TO %s:%u...",
+                          hub_state_.hub_host, static_cast<unsigned>(hub_state_.hub_port));
+            conn_col = theme::kAccentAmber;
+        } else {
+            std::snprintf(conn_lbl, sizeof(conn_lbl), "HUB OFFLINE (%s:%u)  -  Press Square to edit IP",
+                          hub_state_.hub_host[0] ? hub_state_.hub_host : "192.168.12.157",
+                          static_cast<unsigned>(hub_state_.hub_port ? hub_state_.hub_port : 27312u));
+            conn_col = theme::kAccentRose;
+        }
+        font.draw_text(canvas, px + 48, py + 104, conn_lbl, FontSize::BodyBold, conn_col);
+
+        // Row 0: Host New Room OR Active Room Leave Banner
+        const bool row0_sel = (net_room_cursor_ == 0u);
+        const int32_t r0y = py + 150;
+        const bool in_room = (hub_state_.active_room_id != 0u);
+        canvas.fill_rounded_rect(px + 48, r0y, kPW - 96, 86, 16,
+                                 in_room ? with_alpha(theme::kAccentPsBlue, 76u)
+                                         : (row0_sel ? theme::kGlassFocus : rgba(255, 255, 255, 10)));
+        canvas.stroke_rounded_rect(px + 48, r0y, kPW - 96, 86, 16, row0_sel ? 2 : 1,
+                                   row0_sel ? theme::kFocusRing : theme::kGlassBorder);
+        if (row0_sel) {
+            canvas.fill_pill(px + 48, r0y + 18, 4, 50, theme::kAccentPsBlue);
+        }
+
+        if (in_room) {
+            char rm_title[96];
+            std::snprintf(rm_title, sizeof(rm_title), "Active Room #%u: %s [%s]",
+                          hub_state_.active_room_id,
+                          hub_state_.active_room_title[0] ? hub_state_.active_room_title : "Ad-Hoc Session",
+                          hub_state_.active_room_disc[0] ? hub_state_.active_room_disc : "PSP");
+            font.draw_text_ellipsis(canvas, px + 74, r0y + 16, kPW - 340, rm_title, FontSize::BodyBold, theme::kTextPrimary, true);
+            char rm_sub[96];
+            std::snprintf(rm_sub, sizeof(rm_sub), "%u player(s) connected  -  Launch your game to play Ad-Hoc  |  Press X to Leave",
+                          static_cast<unsigned>(hub_state_.active_room_peers ? hub_state_.active_room_peers : 1u));
+            font.draw_text(canvas, px + 74, r0y + 50, rm_sub, FontSize::Caption, theme::kAccentBlueSoft);
+        } else {
+            const char* cur_game = (selected_game_ < game_count_ && games_[selected_game_].title[0])
+                                       ? games_[selected_game_].title
+                                       : "Selected PSP Title";
+            char host_lbl[96];
+            std::snprintf(host_lbl, sizeof(host_lbl), "+ Host New Room for %s", cur_game);
+            font.draw_text_ellipsis(canvas, px + 74, r0y + 16, kPW - 180, host_lbl, FontSize::BodyBold, theme::kTextPrimary, true);
+            font.draw_text(canvas, px + 74, r0y + 50,
+                           is_lan ? "Broadcasts a Local LAN room to nearby PS5 consoles on your Wi-Fi"
+                                  : "Opens a live room on P5PSP Hub, Website & Discord #live-lobbies",
+                           FontSize::Caption, theme::kTextSecondary);
+        }
+
+        // Discovered Rooms List
+        font.draw_text(canvas, px + 52, py + 260,
+                       is_lan ? "Discovered Local LAN Rooms" : "Live Online Hub Rooms",
+                       FontSize::BodyBold, theme::kTextSecondary);
+        canvas.fill_rect(px + 48, py + 292, kPW - 96, 1, theme::kGlassBorder);
+
+        if (hub_state_.room_count == 0u) {
+            canvas.fill_rounded_rect(px + 48, py + 314, kPW - 96, 220, 16, rgba(255, 255, 255, 6));
+            font.draw_text(canvas, px + 84, py + 368, "No open rooms found yet", FontSize::Heading, theme::kTextPrimary);
+            font.draw_text(canvas, px + 84, py + 418,
+                           "Select '+ Host New Room' above to start a lobby, or press Triangle to refresh.",
+                           FontSize::Body, theme::kTextSecondary);
+        } else {
+            const size_t vis = hub_state_.room_count < 5u ? hub_state_.room_count : 5u;
+            for (size_t i = 0u; i < vis; ++i) {
+                const auto& r = hub_state_.rooms[i];
+                const int32_t ry = py + 310 + static_cast<int32_t>(i) * 82;
+                const bool sel = (net_room_cursor_ == static_cast<uint8_t>(i + 1u));
+                canvas.fill_rounded_rect(px + 48, ry, kPW - 96, 72, 14,
+                                         sel ? theme::kGlassFocus : rgba(255, 255, 255, 8));
+                if (sel) {
+                    canvas.stroke_rounded_rect(px + 48, ry, kPW - 96, 72, 14, 2, theme::kFocusRing);
+                    canvas.fill_pill(px + 48, ry + 14, 4, 44, theme::kAccentPsBlue);
+                }
+                font.draw_text_ellipsis(canvas, px + 74, ry + 12, 640, r.game_title, FontSize::BodyBold, theme::kTextPrimary, true);
+                char meta[96];
+                std::snprintf(meta, sizeof(meta), "[%s]   Host: %s   |   Room #%u",
+                              r.disc_id, r.host_nick, r.room_id);
+                font.draw_text(canvas, px + 74, ry + 42, meta, FontSize::Caption, theme::kTextSecondary);
+
+                char slots[24];
+                std::snprintf(slots, sizeof(slots), "%u / %u Players",
+                              static_cast<unsigned>(r.players), static_cast<unsigned>(r.max_players));
+                const int32_t sw = font.measure_text(slots, FontSize::BodyBold);
+                font.draw_text(canvas, px + kPW - 74 - sw, ry + 24, slots, FontSize::BodyBold, theme::kAccentEmerald);
+            }
+        }
+    }
+
+    int32_t bx = 96;
+    if (net_menu_idx_ == 0u) {
+        bx += font.draw_face_badge(canvas, bx, 1002, UiIcon::Cross, "Edit Nickname", theme::kTextPrimary);
+    } else {
+        const char* cross_lbl = (hub_state_.active_room_id != 0u && net_room_cursor_ == 0u)
+                                    ? "Leave Room"
+                                    : (net_room_cursor_ == 0u ? "Host Room" : "Join Room");
+        bx += font.draw_face_badge(canvas, bx, 1002, UiIcon::Cross, cross_lbl, theme::kTextPrimary);
+        bx += font.draw_face_badge(canvas, bx, 1002, UiIcon::Triangle, "Refresh", theme::kTextSecondary);
+        if (net_menu_idx_ == 2u) {
+            bx += font.draw_face_badge(canvas, bx, 1002, UiIcon::Square, "Hub Server IP", theme::kTextSecondary);
+        }
+    }
+    bx += font.draw_face_badge(canvas, bx, 1002, UiIcon::Circle, "Back", theme::kTextSecondary);
+    draw_bottom_hw_status(canvas, font, diag_.pad_connected, diag_.pad_battery_bars, diag_.pad_charging);
 }
 
 void UiShell::draw_dualsense_diagram(UiCanvas& canvas,
@@ -2054,38 +2847,40 @@ void UiShell::draw_dualsense_diagram(UiCanvas& canvas,
                                      int32_t y,
                                      int32_t w,
                                      int32_t h) const noexcept {
-    canvas.fill_rounded_rect(x, y, w, h, 18, rgba(10, 12, 19, 194));
-    canvas.stroke_rounded_rect(x, y, w, h, 18, 1, with_alpha(theme::kAccentCyan, 100u));
-    font.draw_icon(canvas, x + 22, y + 16, UiIcon::Controller, FontSize::Body, theme::kAccentCyan);
-    font.draw_text(canvas, x + 56, y + 16, "LIVE DUALSENSE INPUT TESTER", FontSize::BodyBold, theme::kTextPrimary);
+    canvas.fill_rounded_rect(x, y, w, h, 18, rgba(255, 255, 255, 8));
+    canvas.stroke_rounded_rect(x, y, w, h, 18, 1, theme::kGlassBorder);
+    font.draw_icon(canvas, x + 24, y + 18, UiIcon::Controller, FontSize::Body, theme::kTextPrimary);
+    font.draw_text(canvas, x + 58, y + 18, "DualSense Input Tester", FontSize::BodyBold, theme::kTextPrimary);
 
     const uint32_t b = diag_.pad_buttons;
     const int32_t cx = x + w / 2;
     const int32_t cy = y + h / 2 + 16;
 
-    // Trigger analog meters (L2 left, R2 right)
     auto draw_trig = [&](int32_t tx, const char* lbl, uint8_t val, bool l1_held, const char* l1_lbl) {
-        canvas.fill_rounded_rect(tx, y + 60, 160, 26, 8, l1_held ? theme::kAccentCyan : rgba(24, 28, 42, 220));
+        canvas.fill_rounded_rect(tx, y + 60, 160, 26, 8, l1_held ? theme::kTextPrimary : rgba(255, 255, 255, 16));
         font.draw_text(canvas, tx + 64, y + 65, l1_lbl, FontSize::Caption, l1_held ? theme::kBgAbyss : theme::kTextSecondary);
-        canvas.fill_rounded_rect(tx, y + 94, 160, 16, 6, rgba(20, 24, 34, 220));
+        canvas.fill_rounded_rect(tx, y + 94, 160, 14, 6, rgba(255, 255, 255, 14));
         const int32_t fw = (static_cast<int32_t>(val) * 156) / 255;
-        if (fw > 2) canvas.fill_rounded_rect(tx + 2, y + 96, fw, 12, 4, theme::kAccentAmber);
-        font.draw_text(canvas, tx + 168, y + 94, lbl, FontSize::Caption, theme::kTextMuted);
+        if (fw > 2) canvas.fill_rounded_rect(tx + 2, y + 96, fw, 10, 4, theme::kAccentPsBlue);
+        font.draw_text(canvas, tx + 168, y + 93, lbl, FontSize::Caption, theme::kTextMuted);
     };
     draw_trig(x + 48, "L2", diag_.pad_l2, (b & platform::kPadL1) != 0u, "L1");
     draw_trig(x + w - 248, "R2", diag_.pad_r2, (b & platform::kPadR1) != 0u, "R1");
 
-    // Touchpad center slab
     const bool tp = (b & platform::kPadTouchPad) != 0u;
-    canvas.fill_rounded_rect(cx - 88, y + 64, 176, 64, 14, tp ? theme::kAccentAmber : rgba(20, 24, 36, 220));
-    canvas.stroke_rounded_rect(cx - 88, y + 64, 176, 64, 14, 1, with_alpha(theme::kAccentCyan, 120u));
-    font.draw_text(canvas, cx - 44, y + 88, "TOUCHPAD", FontSize::Caption, tp ? theme::kBgAbyss : theme::kTextSecondary);
+    canvas.fill_rounded_rect(cx - 88, y + 64, 176, 62, 14, tp ? theme::kTextPrimary : rgba(255, 255, 255, 14));
+    canvas.stroke_rounded_rect(cx - 88, y + 64, 176, 62, 14, 1, theme::kGlassBorder);
+    font.draw_text(canvas, cx - 44, y + 86, "Touchpad", FontSize::Caption, tp ? theme::kBgAbyss : theme::kTextSecondary);
 
-    // D-Pad (left cluster)
+    const bool opt = (b & platform::kPadOptions) != 0u;
+    canvas.fill_rounded_rect(cx + 112, y + 76, 86, 36, 12, opt ? theme::kTextPrimary : rgba(255, 255, 255, 14));
+    canvas.stroke_rounded_rect(cx + 112, y + 76, 86, 36, 12, 1, theme::kGlassBorder);
+    font.draw_text(canvas, cx + 124, y + 86, "Options", FontSize::Caption, opt ? theme::kBgAbyss : theme::kTextSecondary);
+
     const int32_t dpx = x + 132;
     const int32_t dpy = cy + 6;
     auto dbtn = [&](int32_t bx, int32_t by, bool on) {
-        canvas.fill_rounded_rect(bx, by, 34, 34, 8, on ? theme::kAccentAmber : rgba(26, 30, 44, 220));
+        canvas.fill_rounded_rect(bx, by, 34, 34, 8, on ? theme::kTextPrimary : rgba(255, 255, 255, 18));
         canvas.stroke_rounded_rect(bx, by, 34, 34, 8, 1, theme::kGlassBorder);
     };
     dbtn(dpx - 17, dpy - 52, (b & platform::kPadUp) != 0u);
@@ -2093,51 +2888,102 @@ void UiShell::draw_dualsense_diagram(UiCanvas& canvas,
     dbtn(dpx - 52, dpy - 17, (b & platform::kPadLeft) != 0u);
     dbtn(dpx + 18, dpy - 17, (b & platform::kPadRight) != 0u);
 
-    // Face Buttons (right cluster)
     const int32_t fpx = x + w - 132;
     const int32_t fpy = cy + 6;
     auto fbtn = [&](float fx, float fy, UiIcon ic, uint32_t col, bool on) {
-        canvas.fill_circle(fx, fy, 19.0f, on ? col : rgba(24, 28, 42, 230));
-        canvas.stroke_rounded_rect(static_cast<int32_t>(fx) - 19, static_cast<int32_t>(fy) - 19, 38, 38, 19, 1, with_alpha(col, 170u));
+        canvas.fill_circle(fx, fy, 19.0f, on ? theme::kTextPrimary : rgba(255, 255, 255, 18));
+        canvas.stroke_rounded_rect(static_cast<int32_t>(fx) - 19, static_cast<int32_t>(fy) - 19, 38, 38, 19, 1,
+                                   on ? theme::kTextPrimary : theme::kGlassBorder);
         const int32_t iw = font.icon_width(ic, FontSize::Caption);
-        font.draw_icon(canvas, static_cast<int32_t>(fx) - iw / 2, static_cast<int32_t>(fy) - 8, ic, FontSize::Caption, on ? theme::kBgAbyss : col);
+        font.draw_icon(canvas, static_cast<int32_t>(fx) - iw / 2, static_cast<int32_t>(fy) - 8, ic, FontSize::Caption,
+                       on ? theme::kBgAbyss : col);
     };
-    fbtn(static_cast<float>(fpx), static_cast<float>(fpy - 40), UiIcon::Triangle, theme::kBtnTriangle, (b & platform::kPadTriangle) != 0u);
-    fbtn(static_cast<float>(fpx), static_cast<float>(fpy + 40), UiIcon::Cross, theme::kBtnCross, (b & platform::kPadCross) != 0u);
-    fbtn(static_cast<float>(fpx - 40), static_cast<float>(fpy), UiIcon::Square, theme::kBtnSquare, (b & platform::kPadSquare) != 0u);
-    fbtn(static_cast<float>(fpx + 40), static_cast<float>(fpy), UiIcon::Circle, theme::kBtnCircle, (b & platform::kPadCircle) != 0u);
+    fbtn(static_cast<float>(fpx), static_cast<float>(fpy - 40), UiIcon::Triangle, theme::kTextPrimary, (b & platform::kPadTriangle) != 0u);
+    fbtn(static_cast<float>(fpx), static_cast<float>(fpy + 40), UiIcon::Cross, theme::kTextPrimary, (b & platform::kPadCross) != 0u);
+    fbtn(static_cast<float>(fpx - 40), static_cast<float>(fpy), UiIcon::Square, theme::kTextPrimary, (b & platform::kPadSquare) != 0u);
+    fbtn(static_cast<float>(fpx + 40), static_cast<float>(fpy), UiIcon::Circle, theme::kTextPrimary, (b & platform::kPadCircle) != 0u);
 
-    // Live Analog Stick Crosshairs (L3 & R3)
-    auto draw_stick = [&](float scx, float scy, uint8_t sx, uint8_t sy, bool pressed, const char* lbl) {
-        canvas.fill_circle(scx, scy, 44.0f, rgba(16, 19, 30, 230));
+    auto draw_stick = [&](float scx, float scy, uint8_t sx_v, uint8_t sy_v, bool pressed, const char* lbl) {
+        canvas.fill_circle(scx, scy, 44.0f, rgba(255, 255, 255, 12));
         canvas.stroke_rounded_rect(static_cast<int32_t>(scx) - 44, static_cast<int32_t>(scy) - 44, 88, 88, 44, 1,
-                                   pressed ? theme::kAccentAmber : with_alpha(theme::kAccentCyan, 120u));
-        const float dx = (static_cast<float>(sx) - 128.0f) * (28.0f / 128.0f);
-        const float dy = (static_cast<float>(sy) - 128.0f) * (28.0f / 128.0f);
-        canvas.draw_line(scx, scy, scx + dx, scy + dy, 2.5f, with_alpha(theme::kAccentCyan, 160u));
-        canvas.fill_circle(scx + dx, scy + dy, 12.0f, pressed ? theme::kAccentAmber : theme::kAccentCyan);
+                                   pressed ? theme::kFocusRing : theme::kGlassBorder);
+        const float dx = (static_cast<float>(sx_v) - 128.0f) * (28.0f / 128.0f);
+        const float dy = (static_cast<float>(sy_v) - 128.0f) * (28.0f / 128.0f);
+        canvas.draw_line(scx, scy, scx + dx, scy + dy, 2.5f, with_alpha(theme::kAccentPsBlue, 180u));
+        canvas.fill_circle(scx + dx, scy + dy, 12.0f, pressed ? theme::kTextPrimary : theme::kAccentPsBlue);
         font.draw_text(canvas, static_cast<int32_t>(scx) - 10, static_cast<int32_t>(scy) + 50, lbl, FontSize::Caption, theme::kTextMuted);
     };
     draw_stick(static_cast<float>(cx - 106), static_cast<float>(cy + 34), diag_.pad_lx, diag_.pad_ly, (b & platform::kPadL3) != 0u, "L3");
     draw_stick(static_cast<float>(cx + 106), static_cast<float>(cy + 34), diag_.pad_rx, diag_.pad_ry, (b & platform::kPadR3) != 0u, "R3");
 }
 
+void UiShell::draw_controller_test_modal(UiCanvas& canvas, const UiFontAtlas& font) const noexcept {
+    canvas.fill_rect(0, 0, 1920, 1080, rgba(5, 7, 11, 212));
+    constexpr int32_t kW = 1280;
+    constexpr int32_t kH = 744;
+    constexpr int32_t kX = (1920 - kW) / 2;
+    constexpr int32_t kY = (1080 - kH) / 2;
+
+    canvas.draw_drop_shadow(kX, kY, kW, kH, 24, 18, 165u);
+    canvas.fill_frosted_glass(kX, kY, kW, kH, 24, rgba(15, 18, 27, 242), 52u);
+    canvas.stroke_rounded_rect(kX, kY, kW, kH, 24, 2, theme::kFocusRing);
+
+    font.draw_icon(canvas, kX + 40, kY + 30, UiIcon::Controller, FontSize::Heading, theme::kAccentBlueSoft);
+    font.draw_text(canvas, kX + 84, kY + 28, "DualSense Controller Input Tester", FontSize::Heading, theme::kTextPrimary);
+    font.draw_text(canvas, kX + 40, kY + 72,
+                   "All inputs are isolated for live testing - pressing Circle, Cross, L1/R1, Options, or Touchpad will not navigate.",
+                   FontSize::Caption, theme::kTextSecondary);
+    canvas.fill_rect(kX + 40, kY + 104, kW - 80, 1, theme::kGlassBorder);
+
+    draw_dualsense_diagram(canvas, font, kX + 40, kY + 122, kW - 80, 424);
+
+    // Live raw telemetry readout bar
+    char raw_line[160];
+    std::snprintf(raw_line, sizeof(raw_line),
+                  "Status: %s   |   Mask: 0x%06X   |   L-Stick: (%3u, %3u)   |   R-Stick: (%3u, %3u)   |   L2: %3u   R2: %3u",
+                  diag_.pad_connected ? "Connected" : "Waiting",
+                  diag_.pad_buttons,
+                  diag_.pad_lx, diag_.pad_ly,
+                  diag_.pad_rx, diag_.pad_ry,
+                  diag_.pad_l2, diag_.pad_r2);
+    canvas.fill_rounded_rect(kX + 40, kY + 566, kW - 80, 54, 12, rgba(255, 255, 255, 8));
+    canvas.stroke_rounded_rect(kX + 40, kY + 566, kW - 80, 54, 12, 1, theme::kGlassBorder);
+    font.draw_text(canvas, kX + 64, kY + 584, raw_line, FontSize::Caption, theme::kAccentBlueSoft);
+
+    // Hold Circle (1.5s) to Exit progress bar
+    const int32_t footer_y = kY + kH - 86;
+    (void)font.draw_face_badge(canvas, kX + 40, footer_y + 12, UiIcon::Circle, "Hold O (1.5s) to Exit Tester", theme::kTextPrimary);
+
+    constexpr int32_t kBarW = 420;
+    constexpr int32_t kBarH = 16;
+    const int32_t bar_x = kX + kW - 40 - kBarW;
+    const int32_t bar_y = footer_y + 22;
+    canvas.fill_rounded_rect(bar_x, bar_y, kBarW, kBarH, 8, rgba(255, 255, 255, 16));
+    const int32_t fill_w = (static_cast<int32_t>(std::min<uint16_t>(controller_test_exit_hold_, 90u)) * (kBarW - 4)) / 90;
+    if (fill_w > 2) {
+        canvas.fill_rounded_rect(bar_x + 2, bar_y + 2, fill_w, kBarH - 4, 6, theme::kAccentPsBlue);
+    }
+    canvas.stroke_rounded_rect(bar_x, bar_y, kBarW, kBarH, 8, 1, theme::kGlassBorder);
+}
+
 void UiShell::draw_system_hub(UiCanvas& canvas, const UiFontAtlas& font) const noexcept {
     const int32_t sx = static_cast<int32_t>(hub_slide_offset_.value);
 
-    // Left Category Rail (6 Categories)
-    canvas.draw_drop_shadow(72 + sx, 128, 448, 842, 22, 16, 118u);
-    canvas.fill_frosted_glass(72 + sx, 128, 448, 842, 22, rgba(12, 14, 22, 188), 60u);
-    canvas.stroke_rounded_rect(72 + sx, 128, 448, 842, 22, !sys_focus_right_ ? 2 : 1,
-                               !sys_focus_right_ ? theme::kAccentCyan : theme::kGlassBorder);
-
     const char* cats[6] = {
-        "Appearance & Theme",
-        "Display & Shaders",
-        "Audio & Soundscape",
-        "DualSense Pro",
+        "Appearance",
+        "Display & Video",
+        "Audio",
+        "Controller",
         "Storage & Backup",
-        "System & Diagnostics",
+        "Debug & System",
+    };
+    const char* cat_subs[6] = {
+        "Accent theme, frosted glass & background motion",
+        "Display shaders, Performance HUD & max resolution",
+        "Audio resampler, UI sound effects & hover music",
+        "Right stick camera, DualSense rumble & Input Tester",
+        "USB backup/restore & game library rescan",
+        "Emulator Debug Console, report export & hardware diagnostics",
     };
     const UiIcon cat_icons[6] = {
         UiIcon::Sparkles,
@@ -2147,73 +2993,128 @@ void UiShell::draw_system_hub(UiCanvas& canvas, const UiFontAtlas& font) const n
         UiIcon::Folder,
         UiIcon::Gear,
     };
-    for (uint8_t c = 0u; c < 6u; ++c) {
-        const int32_t cy = 166 + static_cast<int32_t>(c) * 86;
-        const bool sel = (c == sys_category_);
-        canvas.fill_rounded_rect(98 + sx, cy, 396, 68, 14, sel ? rgba(18, 34, 46, 232) : rgba(10, 11, 17, 140));
-        if (sel) {
-            canvas.fill_pill(98 + sx, cy + 12, 5, 44, theme::kAccentCyan);
+
+    if (!tab_panel_open_) {
+        // Clean PS5-style single-column Settings Categories list — NO panel displayed open until user selects one!
+        constexpr int32_t kLW = 920;
+        constexpr int32_t kLH = 768;
+        const int32_t lx = (1920 - kLW) / 2 + sx;
+        constexpr int32_t ly = 160;
+
+        canvas.draw_drop_shadow(lx, ly, kLW, kLH, 24, 14, 118u);
+        canvas.fill_frosted_glass(lx, ly, kLW, kLH, 24, rgba(16, 19, 27, 214), 46u);
+        canvas.stroke_rounded_rect(lx, ly, kLW, kLH, 24, 1, theme::kGlassBorder);
+
+        font.draw_text(canvas, lx + 42, ly + 30, "Settings", FontSize::Heading, theme::kTextPrimary);
+        canvas.fill_rect(lx + 42, ly + 78, kLW - 84, 1, theme::kGlassBorder);
+
+        for (uint8_t c = 0u; c < 6u; ++c) {
+            const int32_t ry = ly + 98 + static_cast<int32_t>(c) * 108;
+            const bool sel = (c == sys_category_);
+            canvas.fill_rounded_rect(lx + 32, ry, kLW - 64, 92, 16, sel ? theme::kGlassFocus : rgba(255, 255, 255, 8));
+            if (sel) {
+                canvas.stroke_rounded_rect(lx + 32, ry, kLW - 64, 92, 16, 2, theme::kFocusRing);
+                canvas.fill_pill(lx + 32, ry + 20, 4, 52, theme::kAccentPsBlue);
+            }
+            font.draw_icon(canvas, lx + 62, ry + 32, cat_icons[c], FontSize::Heading, sel ? theme::kTextPrimary : theme::kTextMuted);
+            font.draw_text(canvas, lx + 112, ry + 18, cats[c], sel ? FontSize::BodyBold : FontSize::Body, theme::kTextPrimary);
+            font.draw_text(canvas, lx + 112, ry + 52, cat_subs[c], FontSize::Caption, theme::kTextSecondary);
+            font.draw_icon(canvas, lx + kLW - 74, ry + 34, UiIcon::ChevronRight, FontSize::Body,
+                           sel ? theme::kTextPrimary : theme::kTextMuted);
         }
-        font.draw_icon(canvas, 118 + sx, cy + 23, cat_icons[c], FontSize::Body, sel ? theme::kAccentCyan : theme::kTextMuted);
-        font.draw_text(canvas, 152 + sx, cy + 22, cats[c], sel ? FontSize::BodyBold : FontSize::Body, sel ? theme::kTextPrimary : theme::kTextSecondary);
+
+        int32_t bx = 96;
+        bx += font.draw_face_badge(canvas, bx, 1002, UiIcon::Cross, "Open", theme::kTextPrimary);
+        bx += font.draw_face_badge(canvas, bx, 1002, UiIcon::Circle, "My games", theme::kTextSecondary);
+        (void)font.draw_options_badge(canvas, bx, 1002, "Options", theme::kTextSecondary);
+        draw_bottom_hw_status(canvas, font, diag_.pad_connected, diag_.pad_battery_bars, diag_.pad_charging);
+        return;
     }
 
-    // Right Frosted Details Panel
-    canvas.draw_drop_shadow(552 + sx, 128, 1296, 842, 22, 16, 118u);
-    canvas.fill_frosted_glass(552 + sx, 128, 1296, 842, 22, rgba(12, 14, 22, 188), 60u);
-    canvas.stroke_rounded_rect(552 + sx, 128, 1296, 842, 22, sys_focus_right_ ? 2 : 1,
-                               sys_focus_right_ ? theme::kAccentCyan : theme::kGlassBorder);
+    // Dedicated opened panel for ONLY the selected Settings category!
+    constexpr int32_t kPW = 1280;
+    constexpr int32_t kPH = 788;
+    const int32_t px = (1920 - kPW) / 2 + sx;
+    constexpr int32_t py = 156;
 
-    font.draw_icon(canvas, 594 + sx, 160, cat_icons[sys_category_], FontSize::Heading, theme::kAccentCyan);
-    font.draw_text_shadow(canvas, 636 + sx, 158, cats[sys_category_], FontSize::Heading, theme::kTextPrimary);
-    canvas.fill_rect(594 + sx, 204, 1212, 1, theme::kGlassBorder);
+    canvas.draw_drop_shadow(px, py, kPW, kPH, 24, 14, 120u);
+    canvas.fill_frosted_glass(px, py, kPW, kPH, 24, rgba(16, 19, 27, 224), 46u);
+    canvas.stroke_rounded_rect(px, py, kPW, kPH, 24, 1, rgba(255, 255, 255, 42));
 
-    auto draw_setting_row = [&](uint8_t idx, const char* name, const char* val) {
-        const int32_t ry = 230 + static_cast<int32_t>(idx) * 96;
-        const bool sel = sys_focus_right_ && (sys_item_ == idx);
-        canvas.fill_rounded_rect(594 + sx, ry, 1212, 80, 14, sel ? theme::kGlassFocus : rgba(10, 11, 17, 178));
-        if (sel) canvas.stroke_rounded_rect(594 + sx, ry, 1212, 80, 14, 2, theme::kAccentAmber);
-        font.draw_text(canvas, 624 + sx, ry + 28, name, sel ? FontSize::BodyBold : FontSize::Body, theme::kTextPrimary);
+    font.draw_icon(canvas, px + 44, py + 32, cat_icons[sys_category_], FontSize::Heading, theme::kAccentBlueSoft);
+    char hdr[80];
+    std::snprintf(hdr, sizeof(hdr), "Settings  >  %s", cats[sys_category_]);
+    font.draw_text(canvas, px + 88, py + 30, hdr, FontSize::Heading, theme::kTextPrimary);
+    canvas.fill_rect(px + 44, py + 82, kPW - 88, 1, theme::kGlassBorder);
+
+    auto draw_setting_row = [&](uint8_t idx, const char* name, const char* val, bool action_row = false) {
+        const int32_t ry = py + 108 + static_cast<int32_t>(idx) * 96;
+        const bool sel = (sys_item_ == idx);
+        const uint32_t fill = sel ? (action_row ? theme::kTextPrimary : theme::kGlassFocus) : rgba(255, 255, 255, 8);
+        canvas.fill_rounded_rect(px + 44, ry, kPW - 88, 78, 14, fill);
+        if (sel && !action_row) {
+            canvas.stroke_rounded_rect(px + 44, ry, kPW - 88, 78, 14, 2, theme::kFocusRing);
+        } else if (!sel) {
+            canvas.stroke_rounded_rect(px + 44, ry, kPW - 88, 78, 14, 1, theme::kGlassBorder);
+        }
+        const uint32_t fg = (sel && action_row) ? theme::kBgAbyss : theme::kTextPrimary;
+        font.draw_text(canvas, px + 72, ry + 26, name, sel ? FontSize::BodyBold : FontSize::Body, fg);
         char vbuf[64];
-        std::snprintf(vbuf, sizeof(vbuf), sel ? "<  %s  >" : "%s", val);
+        if (action_row) {
+            std::snprintf(vbuf, sizeof(vbuf), "%s", val);
+        } else {
+            std::snprintf(vbuf, sizeof(vbuf), sel ? "<  %s  >" : "%s", val);
+        }
         const int32_t vw = font.measure_text(vbuf, sel ? FontSize::BodyBold : FontSize::Body);
-        font.draw_text(canvas, 1776 + sx - vw, ry + 28, vbuf, sel ? FontSize::BodyBold : FontSize::Body,
-                       sel ? theme::kAccentGold : theme::kAccentCyan);
+        font.draw_text(canvas, px + kPW - 72 - vw, ry + 26, vbuf, sel ? FontSize::BodyBold : FontSize::Body,
+                       (sel && action_row) ? theme::kBgAbyss : (sel ? theme::kTextPrimary : theme::kAccentBlueSoft));
     };
 
     if (sys_category_ == 0u) {
-        draw_setting_row(0u, "Console OS Theme & Accent Mode", theme_preset_label(settings_.theme_preset));
-        draw_setting_row(1u, "RDNA2 Frosted-Glass Backdrop Blur", settings_.frosted_glass ? "Enabled (Hardware GPU)" : "Off (Fast Matte)");
-        draw_setting_row(2u, "Animated Dual-Tone Aurora Waves", settings_.show_waves ? "On (60 fps)" : "Off");
-        draw_setting_row(3u, "Fast Boot Splash", settings_.fast_boot ? "Fast (0.3s)" : "Cinematic (0.8s)");
+        draw_setting_row(0u, "Accent Theme", theme_preset_label(settings_.theme_preset));
+        draw_setting_row(1u, "Frosted Glass Blur", settings_.frosted_glass ? "Enabled" : "Off");
+        draw_setting_row(2u, "Ambient Background Motion", settings_.show_waves ? "On" : "Off");
+        draw_setting_row(3u, "Fast Boot", settings_.fast_boot ? "Fast" : "Standard");
     } else if (sys_category_ == 1u) {
-        draw_setting_row(0u, "Default Internal Resolution", render_mode_long(settings_.default_render_mode));
-        draw_setting_row(1u, "Default Presentation Shader", display_shader_long(settings_.default_display_shader));
-        draw_setting_row(2u, "Default Display Zoom", settings_.default_fullscreen_4x ? "4X Fullscreen (1080p)" : "3X Centered + HUD");
-        draw_setting_row(3u, "Default Performance HUD", perf_hud_label(settings_.default_perf_hud_mode));
+        draw_setting_row(0u, "Display Shader", display_shader_long(settings_.default_display_shader));
+        draw_setting_row(1u, "Performance HUD", perf_hud_label(settings_.default_perf_hud_mode));
+        canvas.fill_rounded_rect(px + 44, py + 324, kPW - 88, 128, 16, rgba(255, 255, 255, 8));
+        canvas.stroke_rounded_rect(px + 44, py + 324, kPW - 88, 128, 16, 1, theme::kGlassBorder);
+        font.draw_text(canvas, px + 72, py + 350, "Maximum Resolution & Fullscreen Active", FontSize::BodyBold, theme::kAccentEmerald);
+        font.draw_text(canvas, px + 72, py + 392,
+                       "All games automatically render at maximum HD 4X resolution in full-screen output.",
+                       FontSize::Body, theme::kTextSecondary);
     } else if (sys_category_ == 2u) {
         draw_setting_row(0u, "Default Audio Filter", audio_filter_name(settings_.default_audio_filter));
-        draw_setting_row(1u, "Console UI Sound Effects", settings_.sfx_enabled ? "On (Spatial Stereo)" : "Off");
-        draw_setting_row(2u, "Hover Game Music (SND0.AT3)", settings_.hover_music_enabled ? "On" : "Off");
+        draw_setting_row(1u, "UI Sound Effects", settings_.sfx_enabled ? "On" : "Off");
+        draw_setting_row(2u, "Game Hover Music (SND0)", settings_.hover_music_enabled ? "On" : "Off");
     } else if (sys_category_ == 3u) {
-        draw_setting_row(0u, "Default Right-Stick Camera", rstick_label(settings_.default_right_stick_mode));
+        draw_setting_row(0u, "Default Right Stick", rstick_label(settings_.default_right_stick_mode));
         char rbuf[24];
         std::snprintf(rbuf, sizeof(rbuf), "%u%%", static_cast<unsigned>(settings_.default_rumble_strength));
-        draw_setting_row(1u, "Default DualSense SFX Rumble", rbuf);
-        draw_setting_row(2u, "Menu Micro-Haptic Detents", settings_.ui_haptics_enabled ? "On" : "Off");
-        // Live interactive DualSense visual diagram right underneath!
-        draw_dualsense_diagram(canvas, font, 594 + sx, 540, 1212, 392);
+        draw_setting_row(1u, "DualSense Rumble Strength", rbuf);
+        draw_setting_row(2u, "Menu Haptics", settings_.ui_haptics_enabled ? "On" : "Off");
+        draw_setting_row(3u, "Test Controller Inputs", "Press X to Start Isolated Test", true);
+        canvas.fill_rounded_rect(px + 44, py + 508, kPW - 88, 112, 16, rgba(255, 255, 255, 8));
+        canvas.stroke_rounded_rect(px + 44, py + 508, kPW - 88, 112, 16, 1, theme::kGlassBorder);
+        font.draw_text(canvas, px + 72, py + 532, "Isolated DualSense Tester", FontSize::BodyBold, theme::kTextPrimary);
+        font.draw_text(canvas, px + 72, py + 568,
+                       "Select 'Test Controller Inputs' above to test all buttons, triggers & sticks without triggering emulator UI.",
+                       FontSize::Caption, theme::kTextSecondary);
     } else if (sys_category_ == 4u) {
-        draw_setting_row(0u, "Export Saves & Per-Game Configs", "Press X to Backup");
-        draw_setting_row(1u, "Import Saves & Configs from USB", "Press X to Restore");
-        draw_setting_row(2u, "Rescan ISO / Homebrew Library", "Press X to Scan");
+        draw_setting_row(0u, "Export Saves & Configs", "Press X to Backup", true);
+        draw_setting_row(1u, "Import Saves & Configs", "Press X to Restore", true);
+        draw_setting_row(2u, "Rescan Game Library", "Press X to Scan", true);
         char st_summary[128];
         std::snprintf(st_summary, sizeof(st_summary),
-                      "Indexed Library: %zu titles   |   Memory Card Saves: %zu   |   Screenshots: %zu",
+                      "Library: %zu games   |   Saves: %zu   |   Captures: %zu",
                       game_count_, save_count_, screenshot_count_);
-        font.draw_text(canvas, 610 + sx, 560, st_summary, FontSize::Body, theme::kTextSecondary);
+        font.draw_text(canvas, px + 52, py + 432, st_summary, FontSize::Body, theme::kTextSecondary);
     } else {
-        char line1[128], line2[128], line3[128], line4[128];
+        draw_setting_row(0u, "Open Emulator Debug Console", "Press X to Open", true);
+        draw_setting_row(1u, "Export Shareable Debug Report", "Press X to Dump", true);
+
+        char line1[128], line2[128], line3[128];
         std::snprintf(line1, sizeof(line1),
                       "Self-Test:  DMEM=%s  MIR=%s  CPU=%s  VFPU=%s  LDR=%s  GE=%s  [%s]",
                       diag_.memory_ready ? "OK" : "NO", diag_.mirror_ok ? "OK" : "NO",
@@ -2221,69 +3122,73 @@ void UiShell::draw_system_hub(UiCanvas& canvas, const UiFontAtlas& font) const n
                       diag_.loader_ok ? "OK" : "NO", diag_.hle_ge_ok ? "OK" : "NO",
                       diag_.self_test_passed() ? "PASS" : "FAIL");
         std::snprintf(line2, sizeof(line2),
-                      "Runtime:  PS5 FW 13.60 (PPSA99201)   Zen 2 Worker Lanes: %u   Bus Faults: %llu",
-                      diag_.worker_lanes, static_cast<unsigned long long>(diag_.bus_faults));
+                      "UI Perf:  %.1f FPS  |  gpu_bg=%uus  cpu_ui=%uus  blit=%uus  (%s)",
+                      diag_.ui_fps, diag_.ui_gpu_bg_us, diag_.ui_cpu_us, diag_.ui_blit_us,
+                      diag_.rdna2_active ? "RDNA2" : "CPU");
         std::snprintf(line3, sizeof(line3),
-                      "Audio:  %s (48 kHz S16 Stereo, Catmull-Rom Cubic + Soft Limiter)",
-                      diag_.audio_ready ? "Active" : "Offline");
-        std::snprintf(line4, sizeof(line4),
-                      "DualSense Live:  Connected=%s   BTN=0x%06X   L=(%u,%u)   R=(%u,%u)",
-                      diag_.pad_connected ? "YES" : "WAIT", diag_.pad_buttons,
-                      diag_.pad_lx, diag_.pad_ly, diag_.pad_rx, diag_.pad_ry);
+                      "Workers: %u lanes   |   Audio: %s   |   Bus Faults: %llu",
+                      diag_.worker_lanes, diag_.audio_ready ? "48kHz" : "Offline",
+                      static_cast<unsigned long long>(diag_.bus_faults));
 
-        canvas.fill_rounded_rect(594 + sx, 234, 1212, 410, 16, rgba(10, 11, 17, 190));
-        canvas.stroke_rounded_rect(594 + sx, 234, 1212, 410, 16, 1, theme::kGlassBorder);
-        font.draw_text(canvas, 626 + sx, 270, line1, FontSize::Body, diag_.self_test_passed() ? theme::kAccentEmerald : theme::kAccentRose);
-        font.draw_text(canvas, 626 + sx, 328, line2, FontSize::Body, theme::kTextPrimary);
-        font.draw_text(canvas, 626 + sx, 386, line3, FontSize::Body, theme::kTextSecondary);
-        font.draw_text(canvas, 626 + sx, 444, line4, FontSize::Body, theme::kAccentCyan);
+        canvas.fill_rounded_rect(px + 44, py + 332, kPW - 88, 260, 16, rgba(255, 255, 255, 8));
+        canvas.stroke_rounded_rect(px + 44, py + 332, kPW - 88, 260, 16, 1, theme::kGlassBorder);
+        font.draw_text(canvas, px + 76, py + 364, line1, FontSize::Body, diag_.self_test_passed() ? theme::kAccentEmerald : theme::kAccentRose);
+        font.draw_text(canvas, px + 76, py + 416, line2, FontSize::Body, theme::kAccentBlueSoft);
+        font.draw_text(canvas, px + 76, py + 468, line3, FontSize::Body, theme::kTextSecondary);
         char gpu_line[224];
-        std::snprintf(gpu_line, sizeof(gpu_line), "GPU Pipeline:  %s",
+        std::snprintf(gpu_line, sizeof(gpu_line), "GPU:  %s",
                       diag_.gpu_probe_summary[0] ? diag_.gpu_probe_summary : "RDNA2 gfx1013 Ready");
-        font.draw_text_ellipsis(canvas, 626 + sx, 504, 1148, gpu_line, FontSize::Body, theme::kAccentGold, false);
-        font.draw_text(canvas, 626 + sx, 578, "Persistent Storage: /download0  (Atomic Fsync + CRC32 Configs & Stats)", FontSize::Caption, theme::kTextMuted);
+        font.draw_text_ellipsis(canvas, px + 76, py + 520, kPW - 152, gpu_line, FontSize::Caption, theme::kTextPrimary, false);
     }
 
-    int32_t bx = 76;
-    bx += font.draw_face_badge(canvas, bx, 1008, UiIcon::Cross, sys_focus_right_ ? "Change" : "Edit Category");
-    if (sys_focus_right_) {
-        bx += font.draw_face_badge(canvas, bx, 1008, UiIcon::Circle, "Categories");
-    }
-    (void)font.draw_keycap_badge(canvas, bx, 1008, "L1/R1", "Switch Hub");
+    int32_t bx = 96;
+    bx += font.draw_face_badge(canvas, bx, 1002, UiIcon::Cross, "Select", theme::kTextPrimary);
+    bx += font.draw_face_badge(canvas, bx, 1002, UiIcon::Circle, "Back to Settings", theme::kTextSecondary);
+    draw_bottom_hw_status(canvas, font, diag_.pad_connected, diag_.pad_battery_bars, diag_.pad_charging);
 }
 
 void UiShell::draw_osk_modal(UiCanvas& canvas, const UiFontAtlas& font) const noexcept {
-    canvas.fill_rect(0, 0, 1920, 1080, rgba(4, 5, 10, 175));
+    canvas.fill_rect(0, 0, 1920, 1080, rgba(5, 7, 11, 185));
     constexpr int32_t kW = 920;
     constexpr int32_t kH = 520;
     constexpr int32_t kX = (1920 - kW) / 2;
     constexpr int32_t kY = (1080 - kH) / 2;
 
-    canvas.draw_drop_shadow(kX, kY, kW, kH, 26, 22, 160u);
-    canvas.fill_frosted_glass(kX, kY, kW, kH, 26, rgba(13, 15, 24, 212), 64u);
-    canvas.stroke_rounded_rect(kX, kY, kW, kH, 26, 2, theme::kAccentViolet);
+    canvas.draw_drop_shadow(kX, kY, kW, kH, 24, 18, 155u);
+    canvas.fill_frosted_glass(kX, kY, kW, kH, 24, rgba(18, 21, 30, 236), 54u);
+    canvas.stroke_rounded_rect(kX, kY, kW, kH, 24, 1, rgba(255, 255, 255, 48));
 
-    font.draw_text(canvas, kX + 36, kY + 28, "EDIT PLAYER NICKNAME", FontSize::Heading, theme::kTextPrimary);
+    const char* osk_title = osk_search_mode_ ? "Search Game Library"
+                                             : (osk_hub_mode_ ? "Hub Server IP (e.g. 192.168.12.157)" : "Edit Nickname");
+    font.draw_text(canvas, kX + 36, kY + 28, osk_title, FontSize::Heading, theme::kTextPrimary);
+    if (osk_search_mode_) {
+        char mcnt[48];
+        std::snprintf(mcnt, sizeof(mcnt), "%zu of %zu games matched", filtered_count_, game_count_);
+        const int32_t mw = font.measure_text(mcnt, FontSize::Body);
+        font.draw_text(canvas, kX + kW - 36 - mw, kY + 34, mcnt, FontSize::Body, theme::kAccentBlueSoft);
+    }
 
-    // Input preview box with blinking cursor
-    canvas.fill_rounded_rect(kX + 36, kY + 80, kW - 72, 62, 14, rgba(8, 10, 16, 230));
-    canvas.stroke_rounded_rect(kX + 36, kY + 80, kW - 72, 62, 14, 1, theme::kAccentCyan);
+    canvas.fill_rounded_rect(kX + 36, kY + 80, kW - 72, 60, 14, rgba(9, 11, 16, 236));
+    canvas.stroke_rounded_rect(kX + 36, kY + 80, kW - 72, 60, 14, 1, theme::kAccentPsBlue);
     char preview[32];
     const bool blink = (static_cast<uint32_t>(time_sec_ * 2.5f) & 1u) == 0u;
     std::snprintf(preview, sizeof(preview), "%s%s", osk_buf_, blink ? "_" : "");
-    font.draw_text(canvas, kX + 56, kY + 98, preview, FontSize::Heading, theme::kAccentGold);
+    font.draw_text(canvas, kX + 56, kY + 96, preview, FontSize::Heading, theme::kTextPrimary);
 
     const char* const* rows = osk_upper_ ? kOskRowsUpper : kOskRowsLower;
     for (uint8_t r = 0u; r < 4u; ++r) {
         for (uint8_t c = 0u; c < 10u; ++c) {
             const int32_t kx = kX + 40 + static_cast<int32_t>(c) * 84;
-            const int32_t ky = kY + 168 + static_cast<int32_t>(r) * 72;
+            const int32_t ky = kY + 166 + static_cast<int32_t>(r) * 72;
             const bool sel = (r == osk_row_ && c == osk_col_);
-            const char ch = rows[r][c];
-            uint32_t fill = sel ? theme::kAccentViolet : rgba(22, 25, 38, 210);
-            if (ch == '+') fill = sel ? theme::kAccentEmerald : rgba(20, 44, 34, 210);
+            char ch = rows[r][c];
+            if (osk_hub_mode_) {
+                if (ch == '_') ch = '.';
+                else if (ch == '-') ch = ':';
+            }
+            uint32_t fill = sel ? theme::kTextPrimary : rgba(255, 255, 255, 16);
+            if (ch == '+' && !sel) fill = with_alpha(theme::kAccentPsBlue, 180u);
             canvas.fill_rounded_rect(kx, ky, 76, 60, 12, fill);
-            if (sel) canvas.stroke_rounded_rect(kx - 2, ky - 2, 80, 64, 14, 2, theme::kTextPrimary);
 
             const char* lbl = nullptr;
             char one[2]{ch, '\0'};
@@ -2297,43 +3202,42 @@ void UiShell::draw_osk_modal(UiCanvas& canvas, const UiFontAtlas& font) const no
     }
 
     int32_t bx = kX + 36;
-    bx += font.draw_face_badge(canvas, bx, kY + kH - 44, UiIcon::Cross, "Type");
-    bx += font.draw_face_badge(canvas, bx, kY + kH - 44, UiIcon::Square, "Backspace");
-    bx += font.draw_face_badge(canvas, bx, kY + kH - 44, UiIcon::Triangle, osk_upper_ ? "Lowercase" : "Uppercase");
-    bx += font.draw_keycap_badge(canvas, bx, kY + kH - 44, "OPT", "Save");
-    (void)font.draw_face_badge(canvas, bx, kY + kH - 44, UiIcon::Circle, "Cancel");
+    bx += font.draw_face_badge(canvas, bx, kY + kH - 46, UiIcon::Cross, "Type", theme::kTextPrimary);
+    bx += font.draw_face_badge(canvas, bx, kY + kH - 46, UiIcon::Square, "Delete", theme::kTextSecondary);
+    bx += font.draw_face_badge(canvas, bx, kY + kH - 46, UiIcon::Triangle, osk_upper_ ? "Lowercase" : "Uppercase", theme::kTextSecondary);
+    (void)font.draw_face_badge(canvas, bx, kY + kH - 46, UiIcon::Circle, "Cancel", theme::kTextSecondary);
 }
 
 void UiShell::draw_screenshot_lightbox(UiCanvas& canvas, const UiFontAtlas& font) const noexcept {
-    canvas.fill_rect(0, 0, 1920, 1080, rgba(4, 5, 10, 232));
+    canvas.fill_rect(0, 0, 1920, 1080, rgba(5, 7, 11, 240));
     if (selected_shot_ >= screenshot_count_) return;
     const auto& s = screenshots_[selected_shot_];
     if (s.thumb_rgba && s.thumb_w > 0u) {
-        canvas.draw_drop_shadow(160, 90, 1600, 900, 20, 24, 160u);
-        canvas.blit_image_rounded(160, 90, 1600, 900, s.thumb_rgba, s.thumb_w, s.thumb_h, 20);
-        canvas.stroke_rounded_rect(160, 90, 1600, 900, 20, 2, with_alpha(theme::kAccentCyan, 160u));
+        canvas.draw_drop_shadow(160, 90, 1600, 900, 18, 18, 150u);
+        canvas.blit_image_rounded(160, 90, 1600, 900, s.thumb_rgba, s.thumb_w, s.thumb_h, 18);
+        canvas.stroke_rounded_rect(160, 90, 1600, 900, 18, 1, rgba(255, 255, 255, 56));
     }
     font.draw_text_shadow(canvas, 176, 40, s.label, FontSize::Heading, theme::kTextPrimary);
     int32_t bx = 176;
-    bx += font.draw_face_badge(canvas, bx, 1014, UiIcon::Circle, "Close");
-    bx += font.draw_keycap_badge(canvas, bx, 1014, "L1/R1", "Prev / Next");
-    (void)font.draw_face_badge(canvas, bx, 1014, UiIcon::Triangle, "Delete");
+    bx += font.draw_face_badge(canvas, bx, 1004, UiIcon::Circle, "Close", theme::kTextPrimary);
+    bx += font.draw_keycap_badge(canvas, bx, 1004, "L1/R1", "Navigate", theme::kTextSecondary);
+    (void)font.draw_face_badge(canvas, bx, 1004, UiIcon::Triangle, "Delete", theme::kTextSecondary);
 }
 
 void UiShell::draw_toast(UiCanvas& canvas, const UiFontAtlas& font) const noexcept {
     if (!toast_active_ || toast_slide_.value <= 0.01f) return;
     const float t = clamp_01(toast_slide_.value);
-    constexpr int32_t kTW = 528;
-    constexpr int32_t kTH = 84;
-    const int32_t tx = 1920 - static_cast<int32_t>(static_cast<float>(kTW + 48) * t);
-    constexpr int32_t ty = 104;
+    constexpr int32_t kTW = 480;
+    constexpr int32_t kTH = 80;
+    const int32_t tx = 1920 - static_cast<int32_t>(static_cast<float>(kTW + 64) * t);
+    constexpr int32_t ty = 128;
 
-    canvas.draw_drop_shadow(tx, ty, kTW, kTH, 18, 16, 140u);
-    canvas.fill_frosted_glass(tx, ty, kTW, kTH, 18, rgba(16, 18, 28, 206), 60u);
-    canvas.stroke_rounded_rect(tx, ty, kTW, kTH, 18, 1, with_alpha(toast_accent_, 185u));
-    canvas.fill_pill(tx + 12, ty + 14, 5, kTH - 28, toast_accent_);
-    font.draw_text_ellipsis(canvas, tx + 30, ty + 16, kTW - 48, toast_title_, FontSize::BodyBold, theme::kTextPrimary, false);
-    font.draw_text_ellipsis(canvas, tx + 30, ty + 48, kTW - 48, toast_sub_, FontSize::Caption, theme::kTextSecondary, false);
+    canvas.draw_drop_shadow(tx, ty, kTW, kTH, 18, 12, 125u);
+    canvas.fill_frosted_glass(tx, ty, kTW, kTH, 18, rgba(18, 21, 30, 228), 46u);
+    canvas.stroke_rounded_rect(tx, ty, kTW, kTH, 18, 1, rgba(255, 255, 255, 42));
+    canvas.fill_pill(tx + 14, ty + 16, 4, kTH - 32, toast_accent_);
+    font.draw_text_ellipsis(canvas, tx + 32, ty + 15, kTW - 50, toast_title_, FontSize::BodyBold, theme::kTextPrimary, false);
+    font.draw_text_ellipsis(canvas, tx + 32, ty + 46, kTW - 50, toast_sub_, FontSize::Caption, theme::kTextSecondary, false);
 }
 
 uint8_t UiShell::pic_fade_u8() const noexcept {
@@ -2342,7 +3246,7 @@ uint8_t UiShell::pic_fade_u8() const noexcept {
 
 void UiShell::draw_boot_splash(UiCanvas& canvas, const UiFontAtlas& font, bool backdrop_prerendered) const noexcept {
     if (!backdrop_prerendered) {
-        canvas.draw_xmb_backdrop_parallel(time_sec_, nullptr, 0u, 0u, nullptr, 0u, 0u, 255u, true,
+        canvas.draw_xmb_backdrop_parallel(time_sec_, nullptr, 0u, 0u, nullptr, 0u, 0u, 255u, false,
                                           active_accent1_rgb(), active_accent2_rgb());
     }
     const float total_f = settings_.fast_boot ? 20.0f : 46.0f;
@@ -2350,25 +3254,13 @@ void UiShell::draw_boot_splash(UiCanvas& canvas, const UiFontAtlas& font, bool b
     const float alpha_f = (progress < 0.7f) ? clamp_01(progress / 0.35f) : clamp_01((1.0f - progress) / 0.3f);
     const uint8_t a = static_cast<uint8_t>(alpha_f * 255.0f);
 
-    // Sculpted Obsidian Emblem Card with outer bloom & diagonal specular light sweep
-    constexpr int32_t kEW = 600;
-    constexpr int32_t kEH = 224;
-    constexpr int32_t kEX = (1920 - kEW) / 2;
-    constexpr int32_t kEY = (1080 - kEH) / 2;
-    canvas.draw_focus_glow(kEX, kEY, kEW, kEH, 32, theme::kAccentAmber, alpha_f * 0.65f);
-    canvas.draw_drop_shadow(kEX, kEY, kEW, kEH, 32, 24, static_cast<uint8_t>((a * 140u) / 255u));
-    canvas.fill_frosted_glass(kEX, kEY, kEW, kEH, 32, with_alpha(theme::kObsidianDock, static_cast<uint8_t>((a * 210u) / 255u)), static_cast<uint8_t>((a * 72u) / 255u));
-    canvas.draw_specular_sweep(kEX, kEY, kEW, kEH, 32, progress, static_cast<uint8_t>((a * 96u) / 255u));
-    canvas.stroke_rounded_rect(kEX, kEY, kEW, kEH, 32, 2, with_alpha(theme::kAccentAmber, static_cast<uint8_t>((a * 195u) / 255u)));
-    canvas.fill_pill(kEX + 130, kEY + 26, 160, 4, with_alpha(theme::kAccentAmber, a));
-    canvas.fill_pill(kEX + 310, kEY + 26, 160, 4, with_alpha(theme::kAccentCyan, a));
-
     const char* brand = "P5PSP";
-    const char* sub = "OBSIDIAN RDNA2 CONSOLE OS";
     const int32_t bw = font.measure_text(brand, FontSize::Display);
-    const int32_t sw = font.measure_text(sub, FontSize::BodyBold);
-    font.draw_text_shadow(canvas, (1920 - bw) / 2, kEY + 64, brand, FontSize::Display, with_alpha(theme::kTextPrimary, a));
-    font.draw_text_shadow(canvas, (1920 - sw) / 2, kEY + 148, sub, FontSize::BodyBold, with_alpha(theme::kAccentGold, a));
+    font.draw_text_shadow(canvas, (1920 - bw) / 2, 488, brand, FontSize::Display, with_alpha(theme::kTextPrimary, a), 160u);
+    const int32_t line_w = static_cast<int32_t>(96.0f * ease_out_cubic(clamp_01(progress * 1.4f)));
+    if (line_w > 6) {
+        canvas.fill_pill((1920 - line_w) / 2, 568, line_w, 4, with_alpha(theme::kAccentPsBlue, a));
+    }
 }
 
 void UiShell::render(UiCanvas& canvas,
@@ -2391,7 +3283,7 @@ void UiShell::render(UiCanvas& canvas,
                                           show_pic ? pic_prev_w_ : 0u,
                                           show_pic ? pic_prev_h_ : 0u,
                                           fade_u8,
-                                          settings_.show_waves,
+                                          settings_.show_waves && !show_pic,
                                           active_accent1_rgb(),
                                           active_accent2_rgb(),
                                           cam_zoom(),
@@ -2401,16 +3293,27 @@ void UiShell::render(UiCanvas& canvas,
     switch (hub_) {
         case ConsoleHub::Games:       draw_games_hub(canvas, font, sfx); break;
         case ConsoleHub::Saves:       draw_saves_hub(canvas, font); break;
+        case ConsoleHub::Library:     draw_games_grid_view(canvas, font); break;
         case ConsoleHub::Multiplayer: draw_multiplayer_hub(canvas, font); break;
         case ConsoleHub::System:      draw_system_hub(canvas, font); break;
         default: break;
     }
 
-    // Draw floating Top Bar over content so it anchors cleanly during Game Hub & Grid transitions
     if (!lightbox_open_) {
         draw_top_bar(canvas, font);
     }
 
+    draw_live_debug_hud(canvas, font, sfx);
+
+    if (drawer_slide_.value > 0.01f) {
+        draw_game_settings_drawer(canvas, font);
+    }
+    if (debug_panel_open_) {
+        draw_debug_panel(canvas, font, sfx);
+    }
+    if (controller_test_active_) {
+        draw_controller_test_modal(canvas, font);
+    }
     if (osk_open_) {
         draw_osk_modal(canvas, font);
     }

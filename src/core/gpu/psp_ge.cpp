@@ -606,6 +606,12 @@ void PspGe::reset() noexcept {
     alpha_test_func_ = 1u;
     alpha_test_ref_ = 0u;
     alpha_test_mask_ = 0xFFu;
+    stencil_func_ = 1u;
+    stencil_ref_ = 0u;
+    stencil_mask_ = 0xFFu;
+    stencil_sfail_ = 0u;
+    stencil_zfail_ = 0u;
+    stencil_zpass_ = 0u;
     ztest_func_ = 7u;
     alpha_blend_ = 0u;
     blend_fix_a_ = 0u;
@@ -626,6 +632,8 @@ void PspGe::reset() noexcept {
     hd_slot_fb_off_[1] = 0xFFFFFFFFu;
     hd_slot_valid_[0] = false;
     hd_slot_valid_[1] = false;
+    hd_slot_dirty_for_vram_[0] = false;
+    hd_slot_dirty_for_vram_[1] = false;
     hd_slot_age_[0] = 0u;
     hd_slot_age_[1] = 0u;
     hd_age_counter_ = 0u;
@@ -761,13 +769,81 @@ uint32_t PspGe::select_hd_slot(core::PspMemory& mem) noexcept {
     if (hd_prim_count_ > 0u && slot != hd_active_slot_) {
         flush_hd_queue(mem);
     }
+    if (hd_slot_valid_[slot] && hd_slot_fb_off_[slot] != off && hd_slot_dirty_for_vram_[slot]) {
+        resolve_hd_slot_to_vram(mem, slot);
+    }
     if (!hd_slot_valid_[slot] || hd_slot_fb_off_[slot] != off) {
         hd_slot_fb_off_[slot] = off;
         hd_slot_valid_[slot] = true;
     }
+    hd_slot_pixel_mode_[slot] = pixel_mode_ & 3u;
+    hd_slot_fb_stride_[slot] = fb_stride_;
+    hd_slot_dirty_for_vram_[slot] = true;
     hd_slot_age_[slot] = ++hd_age_counter_;
     hd_active_slot_ = slot;
     return slot;
+}
+
+void PspGe::resolve_hd_slot_to_vram(core::PspMemory& mem, uint32_t slot) noexcept {
+    if (!hd_ctx_ || slot >= 2u || !hd_slot_valid_[slot] || !hd_slot_dirty_for_vram_[slot]) {
+        return;
+    }
+    if (hd_prim_count_ > 0u && slot == hd_active_slot_) {
+        flush_hd_queue(mem, false);
+    }
+    wait_hd_idle();
+    uint8_t* const vram = mem.translate(0x04000000u, core::psp_mem::kVramSize);
+    if (!vram) {
+        hd_slot_dirty_for_vram_[slot] = false;
+        return;
+    }
+    if (hd_gpu_sync_fn_) {
+        // Invalidate/flush CPU cache lines before reading GPU-rendered HD color buffer back to 1X VRAM.
+        hd_gpu_sync_fn_(hd_ctx_->color[slot], sizeof(hd_ctx_->color[0]), hd_gpu_user_);
+    }
+    const uint32_t fb_off = hd_slot_fb_off_[slot] & 0x001FFFFFu;
+    const uint32_t stride = (hd_slot_fb_stride_[slot] >= kScreenWidth) ? hd_slot_fb_stride_[slot] : 512u;
+    const uint32_t fmt = hd_slot_pixel_mode_[slot] & 3u;
+    const uint32_t bpp = (fmt == 3u) ? 4u : 2u;
+    const uint32_t* const hd_src = hd_ctx_->color[slot];
+
+    for (uint32_t y = 0u; y < kScreenHeight; ++y) {
+        const uint32_t hy = std::min<uint32_t>(hd_h_ - 1u, static_cast<uint32_t>(hd_y_edge(static_cast<int32_t>(y))));
+        const uint32_t row_off = fb_off + y * stride * bpp;
+        if (row_off + kScreenWidth * bpp > core::psp_mem::kVramSize) break;
+        const uint32_t* const src_row = hd_src + hy * kHdWidth;
+        uint8_t* const dst_row = vram + row_off;
+        if (fmt == 3u) {
+            for (uint32_t x = 0u; x < kScreenWidth; ++x) {
+                const uint32_t hx = std::min<uint32_t>(hd_w_ - 1u, static_cast<uint32_t>(hd_x_edge(static_cast<int32_t>(x))));
+                const uint32_t c = src_row[hx];
+                std::memcpy(dst_row + x * 4u, &c, 4u);
+            }
+        } else {
+            for (uint32_t x = 0u; x < kScreenWidth; ++x) {
+                const uint32_t hx = std::min<uint32_t>(hd_w_ - 1u, static_cast<uint32_t>(hd_x_edge(static_cast<int32_t>(x))));
+                const uint16_t c16 = static_cast<uint16_t>(abgr8_to_psp_pixel(src_row[hx], fmt));
+                std::memcpy(dst_row + x * 2u, &c16, 2u);
+            }
+        }
+    }
+    hd_slot_dirty_for_vram_[slot] = false;
+}
+
+void PspGe::ensure_vram_texture_resolved(core::PspMemory& mem) noexcept {
+    if (!texture_enable_ || !hd_ctx_) return;
+    const uint32_t taddr = tex_addr_[0];
+    if ((taddr & 0x1FC00000u) != 0x04000000u) return;
+    const uint32_t toff = taddr & 0x001FFFFFu;
+    for (uint32_t s = 0u; s < 2u; ++s) {
+        if (!hd_slot_valid_[s] || !hd_slot_dirty_for_vram_[s]) continue;
+        const uint32_t soff = hd_slot_fb_off_[s] & 0x001FFFFFu;
+        const uint32_t bpp = ((hd_slot_pixel_mode_[s] & 3u) == 3u) ? 4u : 2u;
+        const uint32_t sbytes = hd_slot_fb_stride_[s] * kScreenHeight * bpp;
+        if (toff >= soff && toff < soff + sbytes) {
+            resolve_hd_slot_to_vram(mem, s);
+        }
+    }
 }
 
 uint16_t PspGe::ensure_hd_clut_snapshot(core::PspMemory& mem) noexcept {
@@ -1614,7 +1690,7 @@ void PspGe::rasterize_triangle(core::PspMemory& mem,
                                const ScreenVertex& in2,
                                bool perspective,
                                bool is_2d) noexcept {
-    if (is_hd_target() && !color_test_enable_ && pmskc_ == 0u && pmska_ == 0u && (clear_mode_ & 1u) == 0u) {
+    if (is_hd_target() && !color_test_enable_) {
         if (enqueue_hd_triangle(mem, tex_ptr, tex_limit, in0, in1, in2, perspective, is_2d)) {
             return;
         }
@@ -1906,7 +1982,7 @@ void PspGe::rasterize_sprite(core::PspMemory& mem,
                              uint32_t tex_limit,
                              const ScreenVertex& v0,
                              const ScreenVertex& v1) noexcept {
-    if (is_hd_target() && !color_test_enable_ && pmskc_ == 0u && pmska_ == 0u) {
+    if (is_hd_target() && !color_test_enable_) {
         if (enqueue_hd_sprite(mem, tex_ptr, tex_limit, v0, v1)) {
             return;
         }
@@ -2981,6 +3057,16 @@ void PspGe::handle_command(core::PspMemory& mem, uint8_t cmd, uint32_t arg, uint
             alpha_test_ref_ = (arg >> 8) & 0xFFu;
             alpha_test_mask_ = (arg >> 16) & 0xFFu;
             break;
+        case 0xDCu:  // STST (Stencil Test: func, ref, mask)
+            stencil_func_ = arg & 7u;
+            stencil_ref_ = (arg >> 8) & 0xFFu;
+            stencil_mask_ = (arg >> 16) & 0xFFu;
+            break;
+        case 0xDDu:  // SOP (Stencil Op: sfail, zfail, zpass)
+            stencil_sfail_ = arg & 7u;
+            stencil_zfail_ = (arg >> 8) & 7u;
+            stencil_zpass_ = (arg >> 16) & 7u;
+            break;
         case 0xDEu: ztest_func_ = arg & 7u; break;
         case 0xDFu: alpha_blend_ = arg; break;
         case 0xE0u: blend_fix_a_ = arg & 0x00FFFFFFu; break;
@@ -3367,6 +3453,18 @@ template <bool Swizzled, bool T4>
     return sample_hd_generic_texel(mem, p, clut, tx, ty);
 }
 
+inline uint32_t apply_stencil_op_cpu(uint32_t op, uint32_t dst_a, uint32_t ref) noexcept {
+    switch (op & 7u) {
+        case 0u: return dst_a;
+        case 1u: return 0u;
+        case 2u: return ref & 0xFFu;
+        case 3u: return (~dst_a) & 0xFFu;
+        case 4u: return (dst_a < 255u) ? (dst_a + 1u) : 255u;
+        case 5u: return (dst_a > 0u) ? (dst_a - 1u) : 0u;
+        default: return dst_a;
+    }
+}
+
 inline void write_hd_pixel(uint32_t* fb_row,
                            int32_t x,
                            uint32_t frag,
@@ -3374,24 +3472,81 @@ inline void write_hd_pixel(uint32_t* fb_row,
                            bool std_blend,
                            uint32_t alpha_blend,
                            uint32_t fix_a,
-                           uint32_t fix_b) noexcept {
-    if (!ablend) {
-        fb_row[x] = frag;
-        return;
+                           uint32_t fix_b,
+                           uint32_t pmsk_rgba = 0u) noexcept {
+    const uint32_t dst = fb_row[x];
+    uint32_t out_col = frag;
+    if (ablend) {
+        const uint32_t sa = frag >> 24;
+        if (std_blend) {
+            if (sa == 0u) return;
+            if (sa == 255u) {
+                out_col = (dst & 0xFF000000u) | (frag & 0x00FFFFFFu);
+            } else {
+                const uint32_t t = sa + (sa >> 7);  // map 0..255 -> 0..256
+                out_col = (lerp_abgr8(dst, frag, t) & 0x00FFFFFFu) | (dst & 0xFF000000u);
+            }
+        } else {
+            out_col = (apply_alpha_blend(frag, dst, alpha_blend, fix_a, fix_b) & 0x00FFFFFFu) | (dst & 0xFF000000u);
+        }
     }
-    const uint32_t sa = frag >> 24;
-    if (std_blend) {
-        if (sa == 0u) return;
-        if (sa == 255u) {
-            fb_row[x] = frag;
+    fb_row[x] = (pmsk_rgba == 0u) ? out_col : ((dst & pmsk_rgba) | (out_col & ~pmsk_rgba));
+}
+
+inline void commit_hd_fragment_full(uint32_t* fb_row,
+                                    uint16_t* zb_row,
+                                    int32_t x,
+                                    uint16_t z16,
+                                    uint32_t frag,
+                                    const PspGe::HdQueuedPrim& p,
+                                    bool ztest,
+                                    bool zmask,
+                                    bool atest,
+                                    bool ablend,
+                                    bool std_blend) noexcept {
+    if (atest) {
+        const uint32_t a = ((frag >> 24) & 0xFFu) & p.alpha_test_mask;
+        const uint32_t ref = static_cast<uint32_t>(p.alpha_test_ref) & p.alpha_test_mask;
+        if (!compare_func(p.alpha_test_func, a, ref)) return;
+    }
+    const uint32_t pmsk = p.pmsk_rgba;
+    if ((p.stencil_test & 0x08u) != 0u) {
+        const uint32_t sfunc = p.stencil_test & 7u;
+        const uint32_t sref = (p.stencil_test >> 8) & 0xFFu;
+        const uint32_t smask = (p.stencil_test >> 16) & 0xFFu;
+        const uint32_t dst = fb_row[x];
+        const uint32_t dst_a = (dst >> 24) & 0xFFu;
+        const uint32_t amask_keep = pmsk & 0xFF000000u;
+        if (!compare_func(sfunc, sref & smask, dst_a & smask)) {
+            const uint32_t na = apply_stencil_op_cpu(p.stencil_op & 7u, dst_a, sref);
+            fb_row[x] = (dst & (0x00FFFFFFu | amask_keep)) | ((na << 24) & ~amask_keep);
             return;
         }
-        const uint32_t dst = fb_row[x];
-        const uint32_t t = sa + (sa >> 7);  // map 0..255 -> 0..256
-        fb_row[x] = (lerp_abgr8(dst, frag, t) & 0x00FFFFFFu) | (dst & 0xFF000000u);
+        if (ztest && !compare_func(p.ztest_func, z16, zb_row[x])) {
+            const uint32_t na = apply_stencil_op_cpu((p.stencil_op >> 8) & 7u, dst_a, sref);
+            fb_row[x] = (dst & (0x00FFFFFFu | amask_keep)) | ((na << 24) & ~amask_keep);
+            return;
+        }
+        if (ztest && !zmask) zb_row[x] = z16;
+        uint32_t out_col = frag;
+        if (ablend) {
+            const uint32_t sa = frag >> 24;
+            if (std_blend) {
+                if (sa == 0u) out_col = dst;
+                else if (sa == 255u) out_col = frag;
+                else out_col = lerp_abgr8(dst, frag, sa + (sa >> 7));
+            } else {
+                out_col = apply_alpha_blend(frag, dst, p.alpha_blend, p.blend_fix_a, p.blend_fix_b);
+            }
+        }
+        const uint32_t na = apply_stencil_op_cpu((p.stencil_op >> 16) & 7u, dst_a, sref);
+        out_col = (out_col & 0x00FFFFFFu) | (na << 24);
+        fb_row[x] = (pmsk == 0u) ? out_col : ((dst & pmsk) | (out_col & ~pmsk));
         return;
     }
-    fb_row[x] = apply_alpha_blend(frag, fb_row[x], alpha_blend, fix_a, fix_b);
+    if (ztest && !compare_func(p.ztest_func, z16, zb_row[x])) return;
+    if (ztest && !zmask) zb_row[x] = z16;
+    write_hd_pixel(fb_row, x, frag, ablend, std_blend, p.alpha_blend, p.blend_fix_a, p.blend_fix_b, pmsk);
 }
 
 #if defined(__AVX2__)
@@ -3603,6 +3758,7 @@ void hd_strip_worker(uint32_t strip_idx, void* ctx_ptr) noexcept {
         const bool atest = (p.flags & 0x40u) != 0u;
         const bool ablend = (p.flags & 0x80u) != 0u;
         const bool std_blend = (p.flags2 & 0x01u) != 0u;
+        const bool has_stencil_or_mask = ((p.stencil_test & 0x08u) != 0u) || (p.pmsk_rgba != 0u);
         const uint32_t* const clut = ctx->cluts[p.clut_snap];
         const uint32_t bpp_bits = (p.tex_fmt == 4u) ? 4u : 8u;
         const uint32_t row_bytes = std::max(1u, (static_cast<uint32_t>(p.bufw) * bpp_bits) >> 3);
@@ -3623,7 +3779,7 @@ void hd_strip_worker(uint32_t strip_idx, void* ctx_ptr) noexcept {
             const bool clamp_v = (p.flags2 & 0x10u) != 0u;
             const bool t4 = (p.tex_fmt == 4u);
 
-            if (!use_tex && !ztest && !atest) {
+            if (!use_tex && !ztest && !atest && !has_stencil_or_mask) {
                 const int32_t span_w = p.max_x - p.min_x + 1;
                 for (int32_t y = y_begin; y <= y_end; ++y) {
                     uint32_t* const fb_row = fb_base + static_cast<uint32_t>(y) * PspGe::kHdWidth;
@@ -3653,7 +3809,7 @@ void hd_strip_worker(uint32_t strip_idx, void* ctx_ptr) noexcept {
                 continue;
             }
 
-            if (use_tex && fast_clut && !ztest) {
+            if (use_tex && fast_clut && !ztest && !has_stencil_or_mask) {
                 const uint32_t lut_count = t4 ? 16u : 256u;
                 const uint32_t txf = p.tex_func & 7u;
                 const bool can_pretint = ((p.tex_func & 0x10000u) == 0u) && (txf == 0u || txf == 3u);
@@ -3747,7 +3903,7 @@ void hd_strip_worker(uint32_t strip_idx, void* ctx_ptr) noexcept {
             }
 
             // Fast path for direct-color (RGB565 / RGBA5551 / RGBA4444 / RGBA8888) linear 2D sprites/bloom passes!
-            if (use_tex && !ztest && !swizzled && p.tex_ptr != nullptr && p.tex_fmt <= 3u) {
+            if (use_tex && !ztest && !swizzled && !has_stencil_or_mask && p.tex_ptr != nullptr && p.tex_fmt <= 3u) {
                 const uint32_t dir_bpp = (p.tex_fmt == 3u) ? 4u : 2u;
                 const uint32_t dir_bufw = (p.bufw != 0u) ? p.bufw : p.tw;
                 const uint32_t dir_row_bytes = dir_bufw * dir_bpp;
@@ -3886,7 +4042,7 @@ void hd_strip_worker(uint32_t strip_idx, void* ctx_ptr) noexcept {
                 uint16_t* const zb_row = zb_base + static_cast<uint32_t>(y) * PspGe::kHdWidth;
 
                 for (int32_t x = p.min_x; x <= p.max_x; ++x) {
-                    if (ztest && !atest && !compare_func(p.ztest_func, z16, zb_row[x])) {
+                    if (ztest && !atest && !has_stencil_or_mask && !compare_func(p.ztest_func, z16, zb_row[x])) {
                         u_tex += p.duw_dx;
                         continue;
                     }
@@ -3896,22 +4052,7 @@ void hd_strip_worker(uint32_t strip_idx, void* ctx_ptr) noexcept {
                             mem, p, clut, u_tex, v_tex, row_bytes, tiles_per_row, c_shift, c_mask, c_start, c_wrap);
                         frag = combine_tex_func(tex_abgr, col, p.tex_func, p.tex_env_color);
                     }
-                    if (atest) {
-                        const uint32_t a = ((frag >> 24) & 0xFFu) & p.alpha_test_mask;
-                        const uint32_t ref = static_cast<uint32_t>(p.alpha_test_ref) & p.alpha_test_mask;
-                        if (!compare_func(p.alpha_test_func, a, ref)) {
-                            u_tex += p.duw_dx;
-                            continue;
-                        }
-                        if (ztest && !compare_func(p.ztest_func, z16, zb_row[x])) {
-                            u_tex += p.duw_dx;
-                            continue;
-                        }
-                    }
-                    if (ztest && !zmask) {
-                        zb_row[x] = z16;
-                    }
-                    write_hd_pixel(fb_row, x, frag, ablend, std_blend, p.alpha_blend, p.blend_fix_a, p.blend_fix_b);
+                    commit_hd_fragment_full(fb_row, zb_row, x, z16, frag, p, ztest, zmask, atest, ablend, std_blend);
                     u_tex += p.duw_dx;
                 }
             }
@@ -3921,9 +4062,9 @@ void hd_strip_worker(uint32_t strip_idx, void* ctx_ptr) noexcept {
         // 2x HD Triangle with analytic scanline span & pure linear incremental gradients!
         const bool perspective = (p.flags & 0x02u) != 0u;
         const bool flat_col = (p.flags & 0x04u) != 0u;
-        const bool early_z = ztest && !atest;
-        const bool fast_clut = (p.flags2 & 0x02u) != 0u;
-        const bool fast_opaque_3d = use_tex && fast_clut && !atest && !ablend && (!ztest || !zmask);
+        const bool early_z = ztest && !atest && !has_stencil_or_mask;
+        const bool fast_clut = (p.flags2 & 0x02u) != 0u && !has_stencil_or_mask;
+        const bool fast_opaque_3d = use_tex && fast_clut && !atest && !ablend && !has_stencil_or_mask && (!ztest || !zmask);
         const bool tl0 = (p.tl_mask & 1u) != 0u;
         const bool tl1 = (p.tl_mask & 2u) != 0u;
         const bool tl2 = (p.tl_mask & 4u) != 0u;
@@ -4156,19 +4297,7 @@ void hd_strip_worker(uint32_t strip_idx, void* ctx_ptr) noexcept {
                                 frag = combine_tex_func(tex_abgr, vert_abgr, p.tex_func, p.tex_env_color);
                             }
 
-                            bool pass = true;
-                            if (atest) {
-                                const uint32_t a = ((frag >> 24) & 0xFFu) & p.alpha_test_mask;
-                                const uint32_t ref = static_cast<uint32_t>(p.alpha_test_ref) & p.alpha_test_mask;
-                                pass = compare_func(p.alpha_test_func, a, ref) &&
-                                       (!ztest || compare_func(p.ztest_func, z16, zb_row[x]));
-                            }
-                            if (pass) {
-                                if (ztest && !zmask) {
-                                    zb_row[x] = z16;
-                                }
-                                write_hd_pixel(fb_row, x, frag, ablend, std_blend, p.alpha_blend, p.blend_fix_a, p.blend_fix_b);
-                            }
+                            commit_hd_fragment_full(fb_row, zb_row, x, z16, frag, p, ztest, zmask, atest, ablend, std_blend);
                         }
                         zf += p.dz_dx;
                         iw += p.diw_dx;
@@ -4320,6 +4449,30 @@ bool PspGe::enqueue_hd_triangle(core::PspMemory& mem,
     }
 
     (void)select_hd_slot(mem);
+    if ((clear_mode_ & 1u) != 0u) {
+        if (hd_prim_count_ >= HdRenderContext::kMaxPrims) {
+            flush_hd_queue(mem);
+        }
+        HdQueuedPrim& cp = hd_ctx_->prims[hd_prim_count_++];
+        cp = HdQueuedPrim{};
+        cp.kind = 2u;
+        cp.min_x = static_cast<int16_t>(min_x);
+        cp.max_x = static_cast<int16_t>(max_x);
+        cp.min_y = static_cast<int16_t>(min_y);
+        cp.max_y = static_cast<int16_t>(max_y);
+        cp.const_abgr = (clamp_u8(static_cast<int32_t>(in2.a + 0.5f)) << 24) |
+                        (clamp_u8(static_cast<int32_t>(in2.b + 0.5f)) << 16) |
+                        (clamp_u8(static_cast<int32_t>(in2.g + 0.5f)) << 8) |
+                        clamp_u8(static_cast<int32_t>(in2.r + 0.5f));
+        cp.clear_z16 = static_cast<uint16_t>(std::clamp(in2.z, 0.0f, 65535.0f));
+        cp.flags2 = ((clear_mode_ & 0x100u) ? 0x20u : 0u) |
+                    ((clear_mode_ & 0x200u) ? 0x40u : 0u) |
+                    ((clear_mode_ & 0x400u) ? 0x80u : 0u);
+        ++primitives_drawn_;
+        return true;
+    }
+
+    ensure_vram_texture_resolved(mem);
     if (hd_prim_count_ >= HdRenderContext::kMaxPrims) {
         flush_hd_queue(mem);
     }
@@ -4449,6 +4602,11 @@ bool PspGe::enqueue_hd_triangle(core::PspMemory& mem,
         p.dal_dy = (b0 * v0.a + b1 * v1.a + b2 * v2.a) * inv_area;
     }
 
+    p.pmsk_rgba = (pmska_ << 24) | (pmskc_ & 0x00FFFFFFu);
+    p.stencil_test = (stencil_test_enable_ ? 0x08u : 0u) | (stencil_func_ & 7u) |
+                     ((stencil_ref_ & 0xFFu) << 8) | ((stencil_mask_ & 0xFFu) << 16);
+    p.stencil_op = (stencil_sfail_ & 7u) | ((stencil_zfail_ & 7u) << 8) | ((stencil_zpass_ & 7u) << 16);
+
     ++primitives_drawn_;
     return true;
 }
@@ -4498,6 +4656,7 @@ bool PspGe::enqueue_hd_sprite(core::PspMemory& mem,
 
     if ((clear_mode_ & 1u) != 0u) {
         HdQueuedPrim& p = hd_ctx_->prims[hd_prim_count_++];
+        p = HdQueuedPrim{};
         p.kind = 2u;
         p.min_x = static_cast<int16_t>(x0);
         p.max_x = static_cast<int16_t>(x1 - 1);
@@ -4512,6 +4671,7 @@ bool PspGe::enqueue_hd_sprite(core::PspMemory& mem,
         return true;
     }
 
+    ensure_vram_texture_resolved(mem);
     const bool use_tex = texture_enable_;
     const uint16_t clut_snap = use_tex ? ensure_hd_clut_snapshot(mem) : 0u;
     HdQueuedPrim& p = hd_ctx_->prims[hd_prim_count_++];
@@ -4578,6 +4738,10 @@ bool PspGe::enqueue_hd_sprite(core::PspMemory& mem,
     p.dvw_dy = (v_bot - v_top) / dy;
     p.uw_init = u_left + ((static_cast<float>(x0) + 0.5f) - fx0) * p.duw_dx;
     p.vw_init = v_top + ((static_cast<float>(y0) + 0.5f) - fy0) * p.dvw_dy;
+    p.pmsk_rgba = (pmska_ << 24) | (pmskc_ & 0x00FFFFFFu);
+    p.stencil_test = (stencil_test_enable_ ? 0x08u : 0u) | (stencil_func_ & 7u) |
+                     ((stencil_ref_ & 0xFFu) << 8) | ((stencil_mask_ & 0xFFu) << 16);
+    p.stencil_op = (stencil_sfail_ & 7u) | ((stencil_zfail_ & 7u) << 8) | ((stencil_zpass_ & 7u) << 16);
 
     ++primitives_drawn_;
     return true;
@@ -4590,7 +4754,7 @@ bool PspGe::try_enqueue_hd_2d_quad(core::PspMemory& mem,
                                    const ScreenVertex& v1,
                                    const ScreenVertex& v2,
                                    const ScreenVertex& v3) noexcept {
-    if (!hd_ctx_ || color_test_enable_ || pmskc_ != 0u || pmska_ != 0u || (clear_mode_ & 1u) != 0u) {
+    if (!hd_ctx_ || color_test_enable_ || (clear_mode_ & 1u) != 0u) {
         return false;
     }
     if (v0.r != v1.r || v1.r != v2.r || v2.r != v3.r ||

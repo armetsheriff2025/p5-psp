@@ -8,6 +8,10 @@ dist/
 
 # Local secrets / environment
 .env
+services/.env
+services/data/
+services/hub-server/data/
+node_modules/
 
 # Build artifacts
 *.o

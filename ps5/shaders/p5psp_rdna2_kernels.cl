@@ -87,15 +87,15 @@ kernel void xmb_backdrop_1080p(global u32* dst,
     const u32 y = __builtin_amdgcn_workgroup_id_y() * 8u + __builtin_amdgcn_workitem_id_y();
     if (x >= dst_w || y >= dst_h) return;
 
-    // Custom Obsidian & Adaptive Aura backdrop gradient
+    // Sleek PS5 deep slate-charcoal fallback gradient
     const u32 ym = (y < (dst_h >> 1)) ? y : (dst_h - y);
-    const u32 grad_r = 7u + (ym * 13u) / dst_h;
-    const u32 grad_g = 8u + (ym * 14u) / dst_h;
-    const u32 grad_b = 13u + (ym * 24u) / dst_h;
+    const u32 grad_r = 9u + (ym * 10u) / dst_h;
+    const u32 grad_g = 11u + (ym * 13u) / dst_h;
+    const u32 grad_b = 16u + (ym * 22u) / dst_h;
     u32 col = 0xFF000000u | (grad_b << 16) | (grad_g << 8) | grad_r;
 
-    const u32 a1 = (accent1_rgb != 0u) ? accent1_rgb : 0x002A98F5u;  // Default liquid amber
-    const u32 a2 = (accent2_rgb != 0u) ? accent2_rgb : 0x00ECC62Au;  // Default electric cyan
+    const u32 a1 = (accent1_rgb != 0u) ? accent1_rgb : 0x00FF723Au;  // Default PS5 royal blue
+    const u32 a2 = (accent2_rgb != 0u) ? accent2_rgb : 0x00FFA882u;  // Soft PS5 atmospheric blue
     const u32 a1_r = a1 & 0xFFu;
     const u32 a1_g = (a1 >> 8) & 0xFFu;
     const u32 a1_b = (a1 >> 16) & 0xFFu;
@@ -123,7 +123,6 @@ kernel void xmb_backdrop_1080p(global u32* dst,
             const u32 fx = (u32)(nu * (float)max_fx);
             const u32 fy = (u32)(nv * (float)max_fy);
             const u32 cc = sample_bilinear_rgba(pic_curr, curr_w, curr_h, curr_w, fx, fy);
-            // Subtle unsharp detail boost so 480x272 PIC1.PNG looks razor-crisp on 4K/1080p TVs
             const u32 fx_l = (fx > 192u) ? (fx - 192u) : 0u;
             const u32 fx_r = (fx + 192u < max_fx) ? (fx + 192u) : max_fx;
             const u32 fy_u = (fy > 192u) ? (fy - 192u) : 0u;
@@ -160,41 +159,41 @@ kernel void xmb_backdrop_1080p(global u32* dst,
             col = c_curr;
         }
 
-        // Cinematic Bottom-Dock vignette: keep upper 55% PIC1 artwork vivid, fade lower stage into obsidian
+        // PS5 Hero Vignette: seamless top fade for navbar, bright center/right art, deep bottom fade for cover row & prompts
         const u32 h_den = dst_h - 1u;
         const u32 y_norm = (y * 256u) / h_den;
-        u32 vig = 234u;
-        if (y_norm < 24u) {
-            vig = 158u + (y_norm * 76u) / 24u;
-        } else if (y_norm > 134u) {
-            const u32 drop = ((y_norm - 134u) * 198u) / 122u;
-            vig = (234u > drop) ? (234u - drop) : 36u;
+        u32 vig = 244u;
+        if (y_norm < 38u) {
+            vig = 86u + (y_norm * 158u) / 38u;
+        } else if (y_norm > 148u) {
+            const u32 drop = ((y_norm - 148u) * 204u) / 108u;
+            vig = (244u > drop) ? (244u - drop) : 34u;
         }
         u32 lv = vig;
-        if (x < 720u && y > 480u) {
-            const u32 lfade = ((720u - x) * 32u) >> 9;
-            lv = (lv > lfade + 30u) ? (lv - lfade) : 30u;
+        if (x < 920u) {
+            const u32 lfade = ((920u - x) * 92u) / 920u;
+            lv = (lv > lfade + 42u) ? (lv - lfade) : 42u;
         }
         const u32 ilv = 256u - lv;
-        const u32 r = (((col & 0xFFu) * lv) + (8u * ilv)) >> 8;
-        const u32 g = ((((col >> 8) & 0xFFu) * lv) + (9u * ilv)) >> 8;
-        const u32 b = ((((col >> 16) & 0xFFu) * lv) + (15u * ilv)) >> 8;
+        const u32 r = (((col & 0xFFu) * lv) + (9u * ilv)) >> 8;
+        const u32 g = ((((col >> 8) & 0xFFu) * lv) + (11u * ilv)) >> 8;
+        const u32 b = ((((col >> 16) & 0xFFu) * lv) + (16u * ilv)) >> 8;
         col = 0xFF000000u | (b << 16) | (g << 8) | r;
     } else {
-        // Soft ambient top-horizon aura on non-PIC1 hubs (tinted by active theme accent)
-        if (y < 520u) {
-            const int dx = (int)x - 960;
-            const int dy = (int)y - 160;
-            const u32 d2 = (u32)(dx * dx) / 2200u + (u32)(dy * dy) / 480u;
+        // Soft ambient horizon glow on non-artwork hubs
+        if (y < 600u) {
+            const int dx = (int)x - (int)((dst_w * 3u) / 5u);
+            const int dy = (int)y - 180;
+            const u32 d2 = (u32)(dx * dx) / 2800u + (u32)(dy * dy) / 620u;
             if (d2 < 256u) {
-                const u32 ga = ((256u - d2) * 28u) >> 8;
+                const u32 ga = ((256u - d2) * 26u) >> 8;
                 col = add_glow_rgba(col, a1_r, a1_g, a1_b, ga);
             }
         }
     }
 
-    // Dual-tone Adaptive / Liquid Amber & Electric Cyan RDNA2 aurora ribbons
-    if ((flags & 1u) != 0u && wave_lut != 0 && x < 1920u) {
+    // Ultra-subtle ambient silk ribbons ONLY when no full-bleed hero artwork is active
+    if ((flags & 1u) != 0u && !has_curr && !has_prev && wave_lut != 0 && x < 1920u) {
         const float fy = (float)y;
         const float d1 = fy - wave_lut[x];
         const float h1 = wave_lut[1920u + x];
@@ -203,12 +202,12 @@ kernel void xmb_backdrop_1080p(global u32* dst,
             const u32 hi_g = (a1_g + 255u) >> 1;
             const u32 hi_b = (a1_b + 255u) >> 1;
             if (d1 < 0.0f) {
-                const u32 ea = (u32)((4.0f + d1) * 16.0f);
+                const u32 ea = (u32)((4.0f + d1) * 7.0f);
                 col = add_glow_rgba(col, hi_r, hi_g, hi_b, ea);
             } else {
                 const float u = 1.0f - (d1 * wave_lut[3840u + x]);
-                u32 a = (u32)((u * u) * 56.0f);
-                if (d1 < 3.5f) a += (u32)((3.5f - d1) * 18.0f);
+                u32 a = (u32)((u * u) * 24.0f);
+                if (d1 < 3.0f) a += (u32)((3.0f - d1) * 8.0f);
                 col = add_glow_rgba(col, a1_r, a1_g, a1_b, a);
             }
         }
@@ -219,12 +218,12 @@ kernel void xmb_backdrop_1080p(global u32* dst,
             const u32 hi_g = (a2_g + 255u) >> 1;
             const u32 hi_b = (a2_b + 255u) >> 1;
             if (d2 < 0.0f) {
-                const u32 ea = (u32)((4.0f + d2) * 14.0f);
+                const u32 ea = (u32)((4.0f + d2) * 5.0f);
                 col = add_glow_rgba(col, hi_r, hi_g, hi_b, ea);
             } else {
                 const float u = 1.0f - (d2 * wave_lut[9600u + x]);
-                u32 a = (u32)((u * u) * 44.0f);
-                if (d2 < 3.0f) a += (u32)((3.0f - d2) * 15.0f);
+                u32 a = (u32)((u * u) * 18.0f);
+                if (d2 < 2.5f) a += (u32)((2.5f - d2) * 6.0f);
                 col = add_glow_rgba(col, a2_r, a2_g, a2_b, a);
             }
         }
@@ -453,7 +452,9 @@ typedef struct {
     float g_init, dg_dx, dg_dy;
     float b_init, db_dx, db_dy;
     float al_init, dal_dx, dal_dy;
-    u32 pad1;
+    u32 pmsk_rgba;
+    u32 stencil_test;
+    u32 stencil_op;
 } GpuHdPrim;
 
 #define ALWAYS_INLINE __attribute__((always_inline)) inline
@@ -738,24 +739,37 @@ ALWAYS_INLINE u32 ge_blend_factor_rgb(u32 factor, int is_src, u32 sr, u32 sg, u3
     return (fb << 16) | (fg << 8) | fr;
 }
 
+ALWAYS_INLINE u32 ge_apply_stencil_op(u32 op, u32 dst_a, u32 ref) {
+    switch (op & 7u) {
+        case 0u: return dst_a;
+        case 1u: return 0u;
+        case 2u: return ref & 0xFFu;
+        case 3u: return (~dst_a) & 0xFFu;
+        case 4u: return (dst_a < 255u) ? (dst_a + 1u) : 255u;
+        case 5u: return (dst_a > 0u) ? (dst_a - 1u) : 0u;
+        default: return dst_a;
+    }
+}
+
 ALWAYS_INLINE u32 ge_apply_alpha_blend(u32 src, u32 dst, int std_blend, u32 blend_reg, u32 fix_a, u32 fix_b) {
     const u32 sa = (src >> 24) & 0xFFu;
+    const u32 da = (dst >> 24) & 0xFFu;
     if (std_blend) {
         if (sa == 0u) return dst;
-        if (sa == 255u) return src;
+        if (sa == 255u) return (da << 24) | (src & 0x00FFFFFFu);
         const u32 isa = 255u - sa;
         const u32 rr = ge_mul255(src & 0xFFu, sa) + ge_mul255(dst & 0xFFu, isa);
         const u32 rg = ge_mul255((src >> 8) & 0xFFu, sa) + ge_mul255((dst >> 8) & 0xFFu, isa);
         const u32 rb = ge_mul255((src >> 16) & 0xFFu, sa) + ge_mul255((dst >> 16) & 0xFFu, isa);
-        return (sa << 24) | ((rb > 255u ? 255u : rb) << 16) | ((rg > 255u ? 255u : rg) << 8) | (rr > 255u ? 255u : rr);
+        return (da << 24) | ((rb > 255u ? 255u : rb) << 16) | ((rg > 255u ? 255u : rg) << 8) | (rr > 255u ? 255u : rr);
     }
     const u32 sr = src & 0xFFu, sg = (src >> 8) & 0xFFu, sb = (src >> 16) & 0xFFu;
-    const u32 dr = dst & 0xFFu, dg = (dst >> 8) & 0xFFu, db = (dst >> 16) & 0xFFu, da = (dst >> 24) & 0xFFu;
+    const u32 dr = dst & 0xFFu, dg = (dst >> 8) & 0xFFu, db = (dst >> 16) & 0xFFu;
     const u32 op = (blend_reg >> 8) & 7u;
-    if (op == 3u) return (sa << 24) | ((sb < db ? sb : db) << 16) | ((sg < dg ? sg : dg) << 8) | (sr < dr ? sr : dr);
-    if (op == 4u) return (sa << 24) | ((sb > db ? sb : db) << 16) | ((sg > dg ? sg : dg) << 8) | (sr > dr ? sr : dr);
+    if (op == 3u) return (da << 24) | ((sb < db ? sb : db) << 16) | ((sg < dg ? sg : dg) << 8) | (sr < dr ? sr : dr);
+    if (op == 4u) return (da << 24) | ((sb > db ? sb : db) << 16) | ((sg > dg ? sg : dg) << 8) | (sr > dr ? sr : dr);
     if (op == 5u) {
-        return (sa << 24) | ((sb >= db ? (sb - db) : (db - sb)) << 16) |
+        return (da << 24) | ((sb >= db ? (sb - db) : (db - sb)) << 16) |
                ((sg >= dg ? (sg - dg) : (dg - sg)) << 8) | (sr >= dr ? (sr - dr) : (dr - sr));
     }
     const u32 sf = ge_blend_factor_rgb(blend_reg & 0xFu, 1, sr, sg, sb, sa, dr, dg, db, da, fix_a);
@@ -770,7 +784,7 @@ ALWAYS_INLINE u32 ge_apply_alpha_blend(u32 src, u32 dst, int std_blend, u32 blen
     if (op == 1u) { rr = tsr - tdr; rg = tsg - tdg; rb = tsb - tdb; }
     else if (op == 2u) { rr = tdr - tsr; rg = tdg - tsg; rb = tdb - tsb; }
     else { rr = tsr + tdr; rg = tsg + tdg; rb = tsb + tdb; }
-    return (sa << 24) | (ge_clamp_u8_i(rb) << 16) | (ge_clamp_u8_i(rg) << 8) | ge_clamp_u8_i(rr);
+    return (da << 24) | (ge_clamp_u8_i(rb) << 16) | (ge_clamp_u8_i(rg) << 8) | ge_clamp_u8_i(rr);
 }
 
 __attribute__((reqd_work_group_size(8, 8, 1)))
@@ -877,6 +891,9 @@ kernel void ge_rasterize_hd_tiles(global u32* fb,
                 const int atest = (fl & 0x40u) != 0u;
                 const int ablend = (fl & 0x80u) != 0u;
                 const int std_blend = (f2 & 0x01u) != 0u;
+                const u32 st_test = p->stencil_test;
+                const int stencil_en = (st_test & 0x08u) != 0u;
+                const u32 pmsk = p->pmsk_rgba;
 
                 const float dx = (float)(ipx - (int)p->min_x);
                 const float dy = (float)(ipy - (int)p->min_y);
@@ -888,7 +905,7 @@ kernel void ge_rasterize_hd_tiles(global u32* fb,
 
                 if (kind == 1u) {
                     z16 = cz_tl & 0xFFFFu;
-                    if (ztest && !atest && !ge_compare_func(ztest_func, z16, cur_z)) {
+                    if (ztest && !atest && !stencil_en && !ge_compare_func(ztest_func, z16, cur_z)) {
                         continue;
                     }
                     vert_abgr = p->const_abgr;
@@ -910,7 +927,7 @@ kernel void ge_rasterize_hd_tiles(global u32* fb,
                     if (zf < 0.0f) zf = 0.0f;
                     if (zf > 65535.0f) zf = 65535.0f;
                     z16 = (u32)(int)zf;
-                    if (ztest && !atest && !ge_compare_func(ztest_func, z16, cur_z)) {
+                    if (ztest && !atest && !stencil_en && !ge_compare_func(ztest_func, z16, cur_z)) {
                         continue;
                     }
                     if ((fl & 0x04u) != 0u) {
@@ -952,16 +969,46 @@ kernel void ge_rasterize_hd_tiles(global u32* fb,
                     if (!ge_compare_func(atest_func, fa, ref)) {
                         continue;
                     }
-                    if (ztest && !ge_compare_func(ztest_func, z16, cur_z)) {
+                }
+
+                if (stencil_en) {
+                    const u32 sfunc = st_test & 7u;
+                    const u32 sref = (st_test >> 8) & 0xFFu;
+                    const u32 smask = (st_test >> 16) & 0xFFu;
+                    const u32 sop = p->stencil_op;
+                    const u32 dst_a = (cur_col >> 24) & 0xFFu;
+                    const u32 amask_keep = pmsk & 0xFF000000u;
+                    if (!ge_compare_func(sfunc, sref & smask, dst_a & smask)) {
+                        const u32 na = ge_apply_stencil_op(sop & 7u, dst_a, sref);
+                        cur_col = (cur_col & (0x00FFFFFFu | amask_keep)) | ((na << 24) & ~amask_keep);
                         continue;
                     }
+                    if (ztest && !ge_compare_func(ztest_func, z16, cur_z)) {
+                        const u32 na = ge_apply_stencil_op((sop >> 8) & 7u, dst_a, sref);
+                        cur_col = (cur_col & (0x00FFFFFFu | amask_keep)) | ((na << 24) & ~amask_keep);
+                        continue;
+                    }
+                    if (ztest && !zmask) {
+                        cur_z = z16;
+                    }
+                    u32 out_col = ablend ? ge_apply_alpha_blend(frag, cur_col, std_blend, p->alpha_blend, p->blend_fix_a, p->blend_fix_b)
+                                         : frag;
+                    const u32 na = ge_apply_stencil_op((sop >> 16) & 7u, dst_a, sref);
+                    out_col = (out_col & 0x00FFFFFFu) | (na << 24);
+                    cur_col = (pmsk == 0u) ? out_col : ((cur_col & pmsk) | (out_col & ~pmsk));
+                    continue;
+                }
+
+                if (ztest && atest && !ge_compare_func(ztest_func, z16, cur_z)) {
+                    continue;
                 }
 
                 if (ztest && !zmask) {
                     cur_z = z16;
                 }
-                cur_col = ablend ? ge_apply_alpha_blend(frag, cur_col, std_blend, p->alpha_blend, p->blend_fix_a, p->blend_fix_b)
-                                 : frag;
+                const u32 out_col = ablend ? ge_apply_alpha_blend(frag, cur_col, std_blend, p->alpha_blend, p->blend_fix_a, p->blend_fix_b)
+                                           : frag;
+                cur_col = (pmsk == 0u) ? out_col : ((cur_col & pmsk) | (out_col & ~pmsk));
             }
         }
     }

@@ -334,6 +334,14 @@ void PspHleKernel::set_log_callback(HleLogFn fn, void* user_data) noexcept {
     log_user_ = user_data;
 }
 
+void PspHleKernel::set_system_nickname(const char* nick) noexcept {
+    if (!nick || nick[0] == '\0') {
+        std::snprintf(system_nickname_, sizeof(system_nickname_), "PLAYER_PS5");
+        return;
+    }
+    std::snprintf(system_nickname_, sizeof(system_nickname_), "%s", nick);
+}
+
 void PspHleKernel::log_line(const char* msg) const noexcept {
     if (log_fn_ && msg) {
         log_fn_(msg, log_user_);
@@ -3154,7 +3162,8 @@ bool PspHleKernel::dispatch_nid(core::AllegrexState& st,
             }
             case 0x34B78343u: {  // sceUtilityGetSystemParamString(id, char* str, int len)
                 if (a1 != 0u && a2 > 0u) {
-                    write_guest_cstr(mem, a1, (a0 == 1u) ? "P5PSP" : "", a2);
+                    const char* nick = system_nickname_[0] ? system_nickname_ : "PLAYER_PS5";
+                    write_guest_cstr(mem, a1, (a0 == 1u) ? nick : "", a2);
                 }
                 st.set_reg(2u, 0u);
                 return true;
@@ -3222,34 +3231,68 @@ bool PspHleKernel::dispatch_nid(core::AllegrexState& st,
                         mem.write32(util_osk_param_ + 0x2Cu, 0u);  // base.result = 0
                         const uint32_t datacount = std::min(mem.read32(util_osk_param_ + 0x30u), 8u);
                         const uint32_t data_ptr = mem.read32(util_osk_param_ + 0x34u);
-                        static constexpr char kDefaultName[] = "P5PSP";
+                        const char* fallback_nick = system_nickname_[0] ? system_nickname_ : "PLAYER_PS5";
                         for (uint32_t di = 0u; di < datacount; ++di) {
                             const uint32_t item = data_ptr + di * 0x34u;
                             if (!mem.is_valid_range(item, 0x34u)) break;
+                            const uint32_t desc_va = mem.read32(item + 0x1Cu);
                             const uint32_t intext = mem.read32(item + 0x20u);
                             const uint32_t outlen = mem.read32(item + 0x24u);
                             const uint32_t outtext = mem.read32(item + 0x28u);
                             const uint32_t outlimit = mem.read32(item + 0x30u);
                             uint32_t max_chars = (outlen > 1u) ? (outlen - 1u) : 0u;
                             if (outlimit > 0u && outlimit < max_chars) max_chars = outlimit;
-                            if (outtext != 0u && max_chars > 0u) {
-                                uint32_t written = 0u;
-                                if (intext != 0u && mem.is_valid_range(intext, 2u) && mem.read16(intext) != 0u) {
-                                    while (written < max_chars) {
-                                        const uint16_t ch = mem.read16(intext + written * 2u);
-                                        if (ch == 0u) break;
-                                        mem.write16(outtext + written * 2u, ch);
-                                        ++written;
-                                    }
-                                } else {
-                                    while (written < max_chars && kDefaultName[written] != '\0') {
-                                        mem.write16(outtext + written * 2u, static_cast<uint8_t>(kDefaultName[written]));
-                                        ++written;
-                                    }
+
+                            char prompt_title[64]{};
+                            if (desc_va != 0u && mem.is_valid_range(desc_va, 2u)) {
+                                size_t o = 0u;
+                                while (o + 1u < sizeof(prompt_title)) {
+                                    const uint16_t ch = mem.read16(desc_va + static_cast<uint32_t>(o) * 2u);
+                                    if (ch == 0u) break;
+                                    prompt_title[o++] = (ch >= 32u && ch <= 126u) ? static_cast<char>(ch) : ' ';
                                 }
-                                mem.write16(outtext + written * 2u, 0u);
+                                prompt_title[o] = '\0';
                             }
-                            mem.write32(item + 0x2Cu, 2u);  // PSP_UTILITY_OSK_RESULT_CHANGED
+                            if (prompt_title[0] == '\0') {
+                                std::snprintf(prompt_title, sizeof(prompt_title), "Enter Player Name");
+                            }
+
+                            char init_ascii[32]{};
+                            if (intext != 0u && mem.is_valid_range(intext, 2u) && mem.read16(intext) != 0u) {
+                                size_t o = 0u;
+                                while (o + 1u < sizeof(init_ascii)) {
+                                    const uint16_t ch = mem.read16(intext + static_cast<uint32_t>(o) * 2u);
+                                    if (ch == 0u) break;
+                                    init_ascii[o++] = (ch >= 32u && ch <= 126u) ? static_cast<char>(ch) : ' ';
+                                }
+                                init_ascii[o] = '\0';
+                            } else {
+                                std::snprintf(init_ascii, sizeof(init_ascii), "%s", fallback_nick);
+                            }
+
+                            char entered[32]{};
+                            std::snprintf(entered, sizeof(entered), "%s", init_ascii);
+                            bool accepted = true;
+                            if (osk_prompt_fn_) {
+                                accepted = osk_prompt_fn_(prompt_title, init_ascii, entered, sizeof(entered), osk_prompt_user_);
+                                if (accepted && entered[0] != '\0') {
+                                    set_system_nickname(entered);
+                                }
+                            }
+
+                            if (!accepted) {
+                                mem.write32(item + 0x2Cu, 1u);  // PSP_UTILITY_OSK_RESULT_CANCELLED
+                            } else {
+                                if (outtext != 0u && max_chars > 0u) {
+                                    uint32_t written = 0u;
+                                    while (written < max_chars && entered[written] != '\0') {
+                                        mem.write16(outtext + written * 2u, static_cast<uint8_t>(entered[written]));
+                                        ++written;
+                                    }
+                                    mem.write16(outtext + written * 2u, 0u);
+                                }
+                                mem.write32(item + 0x2Cu, 2u);  // PSP_UTILITY_OSK_RESULT_CHANGED
+                            }
                         }
                     }
                     util_osk_status_ = 3;
@@ -3338,9 +3381,133 @@ bool PspHleKernel::dispatch_nid(core::AllegrexState& st,
 
     if (std::strcmp(lib, "sceNet") == 0 || std::strcmp(lib, "sceNetAdhoc") == 0 ||
         std::strcmp(lib, "sceNetAdhocctl") == 0 || std::strcmp(lib, "sceNetAdhocMatching") == 0) {
-        if (std::strcmp(lib, "sceNetAdhocctl") == 0 && nid == 0x20B317A0u) {  // AddHandler
-            st.set_reg(2u, static_cast<uint32_t>(next_uid_++));
+        if (std::strcmp(lib, "sceNet") == 0 && nid == 0x0BF0A3AEu) {  // sceNetGetLocalEtherAddr(uint8_t* mac)
+            uint8_t mac[6]{0x02u, 0x50u, 0x55u, 0x13u, 0x60u, 0x01u};
+            if (adhoc_hub_) {
+                std::memcpy(mac, adhoc_hub_->local_mac(), 6u);
+            }
+            for (uint32_t i = 0u; i < 6u; ++i) {
+                (void)mem.write8(a0 + i, mac[i]);
+            }
+            st.set_reg(2u, 0u);
             return true;
+        }
+        if (std::strcmp(lib, "sceNetAdhoc") == 0) {
+            if (nid == 0x6F92741Bu) {  // sceNetAdhocPdpCreate(mac, port, bufsize, unk)
+                for (uint32_t i = 0u; i < 8u; ++i) {
+                    if (adhoc_pdp_ports_[i] == 0u) {
+                        adhoc_pdp_ports_[i] = (a1 != 0u) ? static_cast<uint16_t>(a1 & 0xFFFFu) : static_cast<uint16_t>(0x3000u + i);
+                        st.set_reg(2u, i + 1u);
+                        return true;
+                    }
+                }
+                st.set_reg(2u, 0x80410701u);
+                return true;
+            }
+            if (nid == 0x7F27BB5Eu) {  // sceNetAdhocPdpDelete(id, unk)
+                if (a0 >= 1u && a0 <= 8u) adhoc_pdp_ports_[a0 - 1u] = 0u;
+                st.set_reg(2u, 0u);
+                return true;
+            }
+            if (nid == 0xABED3790u) {  // sceNetAdhocPdpSend(id, dstMacAddr, dport, dataAddr, len, timeout, flag)
+                if (adhoc_hub_ && a0 >= 1u && a0 <= 8u && adhoc_pdp_ports_[a0 - 1u] != 0u &&
+                    t0 > 0u && t0 <= core::AdhocPacket::kMaxPayload) {
+                    uint8_t dst_mac[6]{};
+                    for (uint32_t i = 0u; i < 6u; ++i) {
+                        dst_mac[i] = mem.read8(a1 + i);
+                    }
+                    uint8_t payload[core::AdhocPacket::kMaxPayload];
+                    for (uint32_t i = 0u; i < t0; ++i) {
+                        payload[i] = mem.read8(a3 + i);
+                    }
+                    (void)adhoc_hub_->send_adhoc_packet(dst_mac,
+                                                        adhoc_pdp_ports_[a0 - 1u],
+                                                        static_cast<uint16_t>(a2 & 0xFFFFu),
+                                                        payload,
+                                                        t0);
+                }
+                st.set_reg(2u, 0u);
+                return true;
+            }
+            if (nid == 0xDFE53E03u) {  // sceNetAdhocPdpRecv(id, srcMacAddr, portAddr, dataAddr, lenAddr, timeout, flag)
+                core::AdhocPacket pkt{};
+                if (adhoc_hub_ && adhoc_hub_->pop_adhoc_packet(pkt)) {
+                    uint32_t cap = pkt.len;
+                    if (t0 != 0u) {
+                        const uint32_t guest_cap = mem.read32(t0);
+                        if (guest_cap < cap) cap = guest_cap;
+                    }
+                    if (a1 != 0u) {
+                        for (uint32_t i = 0u; i < 6u; ++i) (void)mem.write8(a1 + i, pkt.src_mac[i]);
+                    }
+                    if (a2 != 0u) (void)mem.write16(a2, pkt.sport);
+                    if (a3 != 0u) {
+                        for (uint32_t i = 0u; i < cap; ++i) (void)mem.write8(a3 + i, pkt.data[i]);
+                    }
+                    if (t0 != 0u) (void)mem.write32(t0, cap);
+                    st.set_reg(2u, 0u);
+                } else {
+                    st.set_reg(2u, 0x80410709u);  // SCE_NET_ADHOC_NO_DATA_AVAILABLE
+                }
+                return true;
+            }
+        }
+        if (std::strcmp(lib, "sceNetAdhocctl") == 0) {
+            if (nid == 0x20B317A0u) {  // AddHandler
+                st.set_reg(2u, static_cast<uint32_t>(next_uid_++));
+                return true;
+            }
+            if (nid == 0x0AD043EDu || nid == 0xEC0635C1u) {  // Connect / Create
+                if (adhoc_hub_) {
+                    const char* did = adhoc_hub_->current_room_disc_id()[0] ? adhoc_hub_->current_room_disc_id() : "P5BREW";
+                    const char* ttl = adhoc_hub_->current_room_title()[0] ? adhoc_hub_->current_room_title() : did;
+                    if (adhoc_hub_->current_room_id() == 0u) {
+                        adhoc_hub_->host_or_join_room(did, ttl, 0u, 4u);
+                    }
+                }
+                st.set_reg(2u, 0u);
+                return true;
+            }
+            if (nid == 0x34401D65u) {  // Disconnect
+                if (adhoc_hub_) adhoc_hub_->leave_room();
+                st.set_reg(2u, 0u);
+                return true;
+            }
+            if (nid == 0x75ECD386u) {  // GetState(int* state)
+                const uint32_t state = (adhoc_hub_ && adhoc_hub_->current_room_id() != 0u) ? 1u : 0u;
+                if (a0 != 0u) (void)mem.write32(a0, state);
+                st.set_reg(2u, 0u);
+                return true;
+            }
+            if (nid == 0xE162CB14u) {  // GetPeerList(int* buflen, void* buf)
+                const size_t n_peers = adhoc_hub_ ? adhoc_hub_->peer_count() : 0u;
+                constexpr uint32_t kPeerStructSize = 152u;
+                const uint32_t total_bytes = static_cast<uint32_t>(n_peers) * kPeerStructSize;
+                if (a1 == 0u) {
+                    if (a0 != 0u) (void)mem.write32(a0, total_bytes);
+                    st.set_reg(2u, 0u);
+                    return true;
+                }
+                uint32_t avail = total_bytes;
+                if (a0 != 0u) avail = mem.read32(a0);
+                const uint32_t write_n = (avail / kPeerStructSize < n_peers) ? (avail / kPeerStructSize) : static_cast<uint32_t>(n_peers);
+                const auto* peers = adhoc_hub_ ? adhoc_hub_->peers() : nullptr;
+                for (uint32_t i = 0u; i < write_n && peers; ++i) {
+                    const uint32_t base = a1 + i * kPeerStructSize;
+                    for (uint32_t z = 0u; z < kPeerStructSize; z += 4u) (void)mem.write32(base + z, 0u);
+                    const uint32_t next_ptr = (i + 1u < write_n) ? (base + kPeerStructSize) : 0u;
+                    (void)mem.write32(base + 0u, next_ptr);
+                    for (uint32_t c = 0u; c < 24u && peers[i].nickname[c] != '\0'; ++c) {
+                        (void)mem.write8(base + 4u + c, static_cast<uint8_t>(peers[i].nickname[c]));
+                    }
+                    for (uint32_t m = 0u; m < 6u; ++m) {
+                        (void)mem.write8(base + 132u + m, peers[i].mac[m]);
+                    }
+                }
+                if (a0 != 0u) (void)mem.write32(a0, write_n * kPeerStructSize);
+                st.set_reg(2u, 0u);
+                return true;
+            }
         }
         st.set_reg(2u, 0u);
         return true;
@@ -3693,8 +3860,118 @@ void PspHleKernel::handle_savedata_update(core::PspMemory& mem) noexcept {
     const bool is_load_mode = (mode == 0u || mode == 2u || mode == 4u || mode == 15u || mode == 16u);
     const bool is_save_mode = (mode == 1u || mode == 3u || mode == 5u || mode == 13u || mode == 14u || mode == 17u || mode == 18u);
     const bool is_delete_mode = (mode == 6u || mode == 7u || mode == 9u || mode == 10u || mode == 19u || mode == 20u || mode == 21u);
+    // Interactive UI modes on PSP (excludes AUTOLOAD=4, AUTOSAVE=5, AUTODELETE=9, and silent query modes)
+    const bool is_interactive_ui = (mode == 0u || mode == 1u || mode == 2u || mode == 3u ||
+                                    mode == 6u || mode == 7u || mode == 15u);
 
-    // Resolve empty / wildcard "<>" saveName from saveNameList when provided.
+    auto populate_slot_meta = [&](HleSaveSlotOption& opt, const char* slot_token) noexcept {
+        std::snprintf(opt.save_name, sizeof(opt.save_name), "%s", slot_token);
+        char d[256]{}, f[256]{}, m[256]{};
+        build_slot_paths(slot_token, d, sizeof(d), f, sizeof(f), m, sizeof(m));
+        uint64_t fsz = 0u;
+        bool is_dir = false;
+        opt.exists = platform::file_stat(f, &fsz, &is_dir) && !is_dir;
+        opt.size_bytes = opt.exists ? fsz : 0u;
+        opt.savedata_title[0] = '\0';
+        opt.detail[0] = '\0';
+        if (opt.exists) {
+            uint8_t meta_buf[0x504]{};
+            const size_t mr = platform::read_file_bytes(m, meta_buf, sizeof(meta_buf), nullptr);
+            if (mr >= 0x180u) {
+                // PARAM.SFO.meta: +0x00 title[128], +0x80 savedataTitle[128], +0x100 detail[1024]
+                auto copy_ascii = [](const uint8_t* src, size_t max_in, char* dst, size_t cap) noexcept {
+                    size_t o = 0u;
+                    for (size_t i = 0u; i < max_in && src[i] != 0u && o + 1u < cap; ++i) {
+                        const uint8_t c = src[i];
+                        dst[o++] = (c >= 32u && c <= 126u) ? static_cast<char>(c) : ' ';
+                    }
+                    dst[o] = '\0';
+                };
+                copy_ascii(meta_buf + 0x80u, 128u, opt.savedata_title, sizeof(opt.savedata_title));
+                if (opt.savedata_title[0] == '\0') {
+                    copy_ascii(meta_buf + 0x00u, 128u, opt.savedata_title, sizeof(opt.savedata_title));
+                }
+                copy_ascii(meta_buf + 0x100u, 256u, opt.detail, sizeof(opt.detail));
+            }
+        }
+    };
+
+    // Interactive Save Data Slot Picker (when PS5 overlay callback is attached!)
+    if (is_interactive_ui && save_picker_fn_ != nullptr) {
+        HleSaveSlotOption options[16]{};
+        size_t opt_count = 0u;
+
+        if (save_list_va != 0u) {
+            for (uint32_t idx = 0u; idx < 16u; ++idx) {
+                const uint32_t ent_va = save_list_va + idx * 20u;
+                if (!mem.is_valid_range(ent_va, 20u)) break;
+                char raw_ent[21]{};
+                read_guest_cstr(mem, ent_va, raw_ent, sizeof(raw_ent));
+                if (raw_ent[0] == '\0') break;
+                char clean_ent[24]{};
+                sanitize_token(raw_ent, clean_ent, sizeof(clean_ent));
+                if (clean_ent[0] == '\0') continue;
+                populate_slot_meta(options[opt_count++], clean_ent);
+            }
+        }
+        if (opt_count == 0u) {
+            // Scan existing SAVEDATA directories matching game_name*
+            platform::FileEntry dirs[32];
+            const size_t found = platform::list_directory(savedata_root, dirs, 32u);
+            const size_t glen = std::strlen(game_name);
+            for (size_t i = 0u; i < found && opt_count < 16u; ++i) {
+                if (!dirs[i].is_dir || std::strncmp(dirs[i].name, game_name, glen) != 0) continue;
+                populate_slot_meta(options[opt_count++], dirs[i].name + glen);
+            }
+            if (save_name[0] != '\0') {
+                bool already = false;
+                for (size_t i = 0u; i < opt_count; ++i) {
+                    if (std::strcmp(options[i].save_name, save_name) == 0) { already = true; break; }
+                }
+                if (!already && opt_count < 16u) {
+                    populate_slot_meta(options[opt_count++], save_name);
+                }
+            } else if (opt_count == 0u && is_save_mode) {
+                populate_slot_meta(options[opt_count++], "0000");
+            }
+        }
+
+        // For LISTLOAD / LOAD / DELETE, only show slots that actually exist if any exist
+        if (is_load_mode || is_delete_mode) {
+            size_t write_i = 0u;
+            for (size_t i = 0u; i < opt_count; ++i) {
+                if (options[i].exists) {
+                    if (write_i != i) options[write_i] = options[i];
+                    ++write_i;
+                }
+            }
+            if (write_i > 0u) opt_count = write_i;
+        }
+
+        if (opt_count > 0u) {
+            size_t selected = 0u;
+            if (save_name[0] != '\0') {
+                for (size_t i = 0u; i < opt_count; ++i) {
+                    if (std::strcmp(options[i].save_name, save_name) == 0) { selected = i; break; }
+                }
+            }
+            const HleSavePickerKind pkind =
+                is_save_mode ? HleSavePickerKind::Save : (is_delete_mode ? HleSavePickerKind::Delete : HleSavePickerKind::Load);
+            const bool picked = save_picker_fn_(pkind, game_name, options, opt_count, selected, save_picker_user_);
+            if (!picked) {
+                // User cancelled dialog -> return PSP_UTILITY_DIALOG_RESULT_CANCEL (1) cleanly!
+                if (mem.is_valid_range(p + 0x2Cu, 4u)) {
+                    mem.write32(p + 0x2Cu, 1u);
+                }
+                return;
+            }
+            if (selected < opt_count) {
+                std::snprintf(save_name, sizeof(save_name), "%s", options[selected].save_name);
+            }
+        }
+    }
+
+    // Resolve empty / wildcard "<>" saveName from saveNameList when provided (non-interactive / fallback).
     if (save_name[0] == '\0' && save_list_va != 0u) {
         char first_candidate[24]{};
         for (uint32_t idx = 0u; idx < 32u; ++idx) {
@@ -3958,6 +4235,82 @@ void PspHleKernel::handle_savedata_update(core::PspMemory& mem) noexcept {
     }
 
     mem.write32(p + 0x1Cu, result);  // pspUtilityDialogCommon::result
+}
+
+bool PspHleKernel::capture_snapshot(core::AllegrexCpu& cpu, void* out_bytes, size_t out_cap) noexcept {
+    if (!out_bytes || out_cap < sizeof(PspHleKernel)) {
+        return false;
+    }
+    ge_.wait_hd_idle();
+    save_current_thread(cpu.state());
+
+    std::memcpy(out_bytes, static_cast<const void*>(this), sizeof(PspHleKernel));
+    auto* snap = static_cast<PspHleKernel*>(out_bytes);
+    snap->log_fn_ = nullptr;
+    snap->log_user_ = nullptr;
+    snap->disc_iso_ = nullptr;
+    snap->active_cpu_ = nullptr;
+    snap->ge_.clear_runtime_bindings();
+    for (auto& f : snap->files_) {
+        f.host_fs.handle = -1;
+    }
+    return true;
+}
+
+bool PspHleKernel::restore_snapshot(core::PspMemory& mem,
+                                    core::AllegrexCpu& cpu,
+                                    const void* in_bytes,
+                                    size_t in_size) noexcept {
+    if (!in_bytes || in_size != sizeof(PspHleKernel)) {
+        return false;
+    }
+    ge_.wait_hd_idle();
+
+    const HleLogFn saved_log_fn = log_fn_;
+    void* const saved_log_user = log_user_;
+    core::IsoImage* const saved_iso = disc_iso_;
+    core::AdhocHubClient* const saved_hub = adhoc_hub_;
+    const HleOskPromptFn saved_osk_fn = osk_prompt_fn_;
+    void* const saved_osk_user = osk_prompt_user_;
+    const HleSavePickerFn saved_save_fn = save_picker_fn_;
+    void* const saved_save_user = save_picker_user_;
+    char saved_nick[24]{};
+    std::memcpy(saved_nick, system_nickname_, sizeof(saved_nick));
+    const AudioFilterMode saved_audio_filter = audio_filter_mode_;
+    const auto saved_ge = ge_.get_runtime_bindings();
+
+    for (auto& f : files_) {
+        if (f.used && f.is_host_file && f.host_fs.handle >= 0) {
+            platform::close_file_stream(f.host_fs);
+        }
+    }
+
+    std::memcpy(static_cast<void*>(this), in_bytes, sizeof(PspHleKernel));
+
+    log_fn_ = saved_log_fn;
+    log_user_ = saved_log_user;
+    disc_iso_ = saved_iso;
+    adhoc_hub_ = saved_hub;
+    osk_prompt_fn_ = saved_osk_fn;
+    osk_prompt_user_ = saved_osk_user;
+    save_picker_fn_ = saved_save_fn;
+    save_picker_user_ = saved_save_user;
+    std::memcpy(system_nickname_, saved_nick, sizeof(saved_nick));
+    audio_filter_mode_ = saved_audio_filter;
+    active_cpu_ = &cpu;
+    ge_.restore_runtime_bindings(saved_ge);
+
+    for (auto& f : files_) {
+        f.host_fs.handle = -1;
+        if (f.used && f.is_host_file && f.host_path[0] != '\0') {
+            f.host_fs = platform::open_rw_file_stream(f.host_path, f.host_open_flags);
+        }
+    }
+
+    (void)mem;
+    cpu.invalidate_code_cache();
+    platform::clear_audio_queue();
+    return true;
 }
 
 }  // namespace p5psp::hle

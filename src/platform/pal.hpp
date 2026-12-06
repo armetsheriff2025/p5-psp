@@ -50,6 +50,15 @@ struct PadState {
     uint8_t ry = 128u;
     uint8_t l2 = 0u;
     uint8_t r2 = 0u;
+    uint8_t battery_bars = 3u;  // 0..3 bars (live DualSense status)
+    bool is_charging = false;   // true when USB wired / charging
+};
+
+struct NetworkStatus {
+    bool connected = false;
+    bool is_wifi = true;
+    uint8_t signal_percent = 100u;  // 0..100 Wi-Fi RSSI (100 when Ethernet wired)
+    char ip_address[24]{};
 };
 
 struct FileEntry {
@@ -137,6 +146,75 @@ void shutdown_audio() noexcept;
 
 /// Monotonic high-resolution timestamp in microseconds for frame/CPU profiling.
 [[nodiscard]] uint64_t monotonic_time_us() noexcept;
+
+/// Return current local wall-clock hour (0..23) and minute (0..59) for Console OS status bar.
+bool get_local_time_hm(uint32_t& out_hour24, uint32_t& out_minute) noexcept;
+
+/// Fetch the signed-in PS5 user profile name (sceUserServiceGetUserName) or host username.
+bool get_system_user_name(char* out_name, size_t cap) noexcept;
+
+/// Query live PS5 network link state, connection type (Wi-Fi/LAN), RSSI %, and IP address (rate-limited).
+[[nodiscard]] NetworkStatus query_network_status() noexcept;
+
+struct NetSocket {
+    int32_t fd = -1;
+    [[nodiscard]] bool valid() const noexcept { return fd >= 0; }
+};
+
+enum class NetIoResult : uint8_t {
+    Ok = 0,
+    WouldBlock = 1,
+    Closed = 2,
+    Error = 3,
+};
+
+/// Initialize platform socket stack (libSceNet on PS5; no-op on POSIX host).
+bool net_init() noexcept;
+
+/// Parse dotted-quad IPv4 string ("192.168.12.157") into network-byte-order uint32_t.
+[[nodiscard]] bool net_parse_ipv4(const char* ipv4_str, uint32_t& out_ip_be) noexcept;
+
+/// Format network-byte-order IPv4 uint32_t into dotted-quad ASCII string.
+void net_format_ipv4(uint32_t ip_be, char* out_str, size_t cap) noexcept;
+
+/// Open a non-blocking TCP socket and initiate connection to (ip_be, port_host).
+[[nodiscard]] NetSocket net_tcp_connect_nb(uint32_t ip_be, uint16_t port_host) noexcept;
+
+/// Poll non-blocking TCP connect state: Ok=connected, WouldBlock=still connecting, Error=failed.
+[[nodiscard]] NetIoResult net_tcp_poll_connect(NetSocket sock, uint32_t ip_be, uint16_t port_host) noexcept;
+
+/// Non-blocking TCP send; writes bytes sent into out_sent.
+[[nodiscard]] NetIoResult net_tcp_send(NetSocket sock,
+                                       const uint8_t* data,
+                                       size_t len,
+                                       size_t& out_sent) noexcept;
+
+/// Non-blocking TCP recv; writes bytes received into out_recv.
+[[nodiscard]] NetIoResult net_tcp_recv(NetSocket sock,
+                                       uint8_t* dst,
+                                       size_t cap,
+                                       size_t& out_recv) noexcept;
+
+/// Open a non-blocking UDP socket, optionally bound to bind_port_host (0 = ephemeral).
+[[nodiscard]] NetSocket net_udp_open_nb(uint16_t bind_port_host, bool enable_broadcast) noexcept;
+
+/// Non-blocking UDP sendto (ip_be in network byte order, port_host in host byte order).
+[[nodiscard]] NetIoResult net_udp_send_to(NetSocket sock,
+                                          uint32_t ip_be,
+                                          uint16_t port_host,
+                                          const uint8_t* data,
+                                          size_t len) noexcept;
+
+/// Non-blocking UDP recvfrom; outputs sender IP (network byte order), port (host byte order), and bytes read.
+[[nodiscard]] NetIoResult net_udp_recv_from(NetSocket sock,
+                                            uint8_t* dst,
+                                            size_t cap,
+                                            size_t& out_recv,
+                                            uint32_t& out_src_ip_be,
+                                            uint16_t& out_src_port_host) noexcept;
+
+/// Close a TCP or UDP socket opened by PAL networking functions.
+void net_close(NetSocket& sock) noexcept;
 
 /// Callback invoked for each item [0..count-1] in parallel_for().
 using ParallelJobFn = void (*)(uint32_t item_index, void* ctx) noexcept;
@@ -233,7 +311,16 @@ size_t copy_directory_tree(const char* src_dir, const char* dst_dir, uint32_t ma
 /// Check whether a filename ends with a PSP runnable/disc extension (.iso/.cso/.pbp/.elf/.prx).
 [[nodiscard]] bool is_psp_game_filename(const char* name) noexcept;
 
-/// Log an informational line to stdout (host) and kernel debug output / klog (PS5).
+/// Log an informational line to stdout (host) and kernel debug output / klog (PS5),
+/// and record it into the in-memory circular debug log buffer for the Emulator Debug Panel.
 void log_info(const char* message) noexcept;
+
+/// Copy up to max_lines most-recent [P5PSP] log entries (oldest -> newest) into out_lines.
+/// Returns number of lines written; optionally reports total log count since boot.
+static constexpr size_t kDebugLogLineCap = 160u;
+static constexpr size_t kDebugLogMaxEntries = 64u;
+[[nodiscard]] size_t get_recent_logs(char (*out_lines)[kDebugLogLineCap],
+                                     size_t max_lines,
+                                     uint64_t* out_total_count = nullptr) noexcept;
 
 }  // namespace p5psp::platform
