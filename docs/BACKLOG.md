@@ -1,33 +1,64 @@
 # P5PSP Tracked Engineering Backlog
 
-Active status and completed milestones from live PS5 FW 13.60 testing and backend infrastructure builds.
+Current status, production-verified milestones, and prioritized next steps for **P5PSP** (native PS5 FW 13.60 PSP Emulator + Public Online Hub).
 
-## 1. Completed Milestones (Implemented, Tested & Deployed)
+---
 
-### A. Global 2D/UI, Library & Framebuffer Fixes
-- **Library Cap Bumped (`kMaxGames 16 -> 64`)** — All 16 retail PSP ISOs + `P5BREW` (and up to 64 total titles) now appear cleanly in *My games* and *Library*.
-- **2D Text & UI Texture Atlas UV Bleed Fix** — Clamped bilinear UVs for 2D sprites/quads strictly inside `[u_lo + 0.5, u_hi - 0.5] x [v_lo + 0.5, v_hi - 0.5]` on both CPU and RDNA2 (`gfx1013`), plus 2-triangle 2D quad detection in `PRIM_TRIANGLES`. Eliminates dotted marks around `"hest"`, vertical glyph seams in `"'t find an"`, and the blue-and-white dashed atlas edge line under `"Now Loading..."`.
+## 1. Completed & Production-Verified Milestones
 
-### B. Naruto Shippuden: Ultimate Ninja Impact (`ULUS10582`)
-- **Missing `Executor` Character Portrait Fix** — Fixed `PspGe::is_hd_target()` so sub-viewport (`REGION1/REGION2 < 240x136`) draws targeting an active HD display framebuffer stay in `hd_ctx_->color[slot]` instead of disappearing into 1× VRAM; added PSP GE vertex `MORPH` weights (`0x2C..0x33`) and `color_test` HD guard.
-- **In-Game Load Game Menu & Save Picker Fix** — Narrowed `is_interactive_ui` so single-slot boot checks run silently without popping up the picker unexpectedly; fixed `pspUtilityDialogCommon::result` offset (`0x1Cu` vs `0x2Cu`); populated valid `ScePspDateTime` timestamps in `LIST` (`mode == 11`) and `FILES` (`mode == 12`) entries so Naruto's own Load Game menu displays every save slot.
+### A. Public \$0/Month Infrastructure & Hardened Backend (LIVE)
+- **Official Public Website:** `https://p5psp.dpdns.org` (and `www.p5psp.dpdns.org`) via Cloudflare Universal SSL (`Always Use HTTPS`) + `p5psp-cloudflared` tunnel -> Ubuntu 26.04 LTS (`192.168.12.171`) Caddy 2 -> `p5psp-hub`.
+  - Real emulator favicon & hero icon (`services/website/icon.png` synced from `ps5/sce_sys/icon0.png`).
+  - Zero website accounts/login (`POST /api/auth/login` -> `403`), zero global chat (`GET /api/chat?channel=global` -> `403`), zero exposed server IPs, download counters, console link forms, or peer MACs on public endpoints.
+  - Serves `PPSA99201.ffpfsc` directly (`/downloads/PPSA99201.ffpfsc`) and auto-merges verified compatibility titles & `v0.9.5-ps5` release notes on startup.
+- **Public Ad-Hoc Multiplayer Relay (Playit.gg Free UDP):** `play.p5psp.dpdns.org:46999` (`147.185.221.218:46999`) -> Ubuntu `playitd` -> `p5psp-hub:27312`.
+  - Full `P5NH` v1 Hub protocol (auth, live Discord link push, rooms, peer lists, friends, Room Chat, Friend DMs, and low-latency Ad-Hoc relay) works natively over a single UDP socket alongside LAN TCP.
+  - Stale duplicate MAC sessions automatically evicted on `HELLO` reconnect; SSE `/api/events` timeout disabled with 25s keepalive heartbeats.
+- **Discord Server Membership Gate & Bot (`P5PSP#2203`):**
+  - All online rooms, friend requests, and chat require a linked account verified as a current member of the official P5PSP Discord server (`REQUIRE_DISCORD_LINK=true`).
+  - `/link-ps5` supports platform selection (`PS5`, `Linux`, `Windows`, `macOS`) and pushes live `AUTH_RESULT` straight to connected consoles; 5-minute guild sync + `guildMemberRemove` immediately revokes access on server leave.
+- **Private LAN Ubuntu Server Management Dashboard:** `http://192.168.12.171:9090` (`p5psp-admin`, HTTP Basic Auth, UFW-restricted to `192.168.0.0/16`, never routed via Cloudflare Tunnel). Live host CPU/RAM/NVMe telemetry, Docker container restart & log viewer, account verify/kick/ban, and active room management.
 
-### C. God of War: Ghost of Sparta (`UCUS98737`)
-- **Boot & FMV Verification** — Verified booting cleanly through *Sony Computer Entertainment Presents* and *Ready At Dawn Studios* to the full 3D Kratos Title Screen (`unresolved=0, faults=0, halted=0`). Fixed `sceMpegMallocAvcEsBuf` (`0xA780CF7E` returning valid non-zero handle), `sceMpegFreeAvcEsBuf`, and `sceMpegQueryStreamOffset`/`Size` PMF header parsing.
+### B. Real In-Game PSP Multiplayer on PS5 (VERIFIED LIVE)
+- **Full `sceNetAdhocMatching` + `sceNetAdhocctl` + `sceNetAdhocPdp` HLE Engine** (`src/core/hle/psp_hle.cpp`):
+  - Implemented `Create`, `Start`, `Stop`, `Delete`, `SelectTarget`, `CancelTarget`, `SendData`, `SetHelloOpt`, `GetHelloOpt`, `GetMembers`, periodic `HELLO` broadcasts, deferred callback dispatch (`HELLO=1`, `JOIN=2`, `LEFT=3`, `REJECT=4`, `ACCEPT=6`, `COMPLETE=7`, `DATA=11`, `DATA_CONFIRM=12`), and `sceNetAdhocctl` state handlers (`AddHandler`, `DelHandler`, `Connect`/`Create`, `Disconnect`, `GetState`, `GetPeerList`, `GetNameByAddr`, `GetParameter`).
+  - **Live Hardware Proof:** Verified end-to-end on PS5 FW 13.60 in **Naruto Shippuden: Ultimate Ninja Impact (`ULUS10582`)** over Playit.gg Free UDP (`147.185.221.218:46999`): Room Chat both ways, full `HELLO -> JOIN -> ACCEPT ("AAAAAAAA") -> COMPLETE (7)` handshake, and **8,817 bidirectional in-game `sceNetAdhocPdp` port `777` packets** relayed cleanly.
 
-### D. Native 4K (3840×2160) PS5 VideoOut + 8K-Class On-Chip RDNA2 Supersampling
-- **Native 4K VideoOut (`3840×2160`)** — Auto-negotiated via `sceVideoOutRegisterBuffers2` with 64 MiB WC_GARLIC double-buffered 30×17 macro-tile surfaces (and automatic 1080p fallback on 1080p displays).
-- **8× PSP Internal Resolution (`3840×2176`) + 8K-Class On-Chip 2×2 RGSS** — Evaluates 4 rotated-grid sub-pixel coverage samples (`7680×4352` effective geometric edge resolution) inside Oberon RDNA2 (`gfx1013`) Wave32 VGPRs with zero extra 8K VRAM allocation.
+### C. PS5 Console OS UI, Cheats & Display Pipeline
+- Native 4K (`3840×2160`) VideoOut + 8K-class on-chip Oberon RDNA2 (`gfx1013`) 2×2 RGSS supersampling, 64-game library cap, Library-only filter, delete-game confirmation, CWCheats persistence & multiplayer cheat room flag, built-in `P5BREW` demo removed, Global Chat removed (Room Chat + Friend DMs only), and default public Hub endpoint set to `147.185.221.218:46999`.
 
-### E. Dedicated Ubuntu Backend Server Stack (`services/ubuntu/`)
-- Production `docker-compose.prod.yml` (Caddy 2 HTTPS + P5PSP Website + Binary `P5NH` v1 Ad-Hoc Relay `27312 TCP/UDP` + Discord Bot), `Caddyfile` (unbuffered SSE + auto Let's Encrypt), `p5psp-server.service` (`systemd` 24/7 auto-start), and 1-command `services/ubuntu/install.sh` with UFW firewall & Docker log rotation — verified in OrbStack Ubuntu + Docker.
+### D. Retail Media & Compatibility Harness + Core HLE Fixes (57/57 C++ Tests Passing)
+- Added parallel headless harness (`tools/retail_compat_harness.py`) and 48-entry HLE syscall trace ring (`--diag`).
+- Fixed 6 major retail HLE bugs (with regression tests in `tests/test_hle.cpp`):
+  - `sceRtcConvertUtcToLocalTime` (`0x42842C77`) 16-byte stack overwrite -> **Prince of Persia: The Forgotten Sands** fixed (0 faults, rendering).
+  - `sceMpegQueryAtracEsSize` & `sceMpegAvcQueryYCbCrSize` -> **Manhunt 2** launch exit fixed (0 faults, rendering).
+  - `sceKernelAllocMemoryBlock`/`GetMemoryBlockAddr`/`FreeMemoryBlock`, `sceCtrl` VBlank pacing, `sceUmdGetDiscInfo`/`ReplaceProhibit`, `sceMp3`, `sceHprm` -> **Gran Turismo** fixed (0 unresolved, 0 faults, rendering).
+  - `sceKernelReferEventFlagStatus`, `sceKernelSysClock2USec`, `sceKernelSuspendThread`/`ResumeThread`, `sceKernelSetAlarm`, and case-insensitive UMD path normalization.
+- **Current 16-ISO Retail Harness Baseline (240 frames):**
+  - **16/16 titles:** `0` unresolved NIDs.
+  - **11/16 `RENDERING` (`0` faults):** Dead to Rights: Reckoning, Ghost Rider, God of War: Chains of Olympus, God of War: Ghost of Sparta, Gran Turismo, Manhunt 2, Mortal Kombat: Unchained, Naruto Shippuden: Ultimate Ninja Impact, Prince of Persia: The Forgotten Sands, Spider-Man: Web of Shadows, Spider-Man 3.
 
-### F. Official Discord Server (`P5PSP`)
-- Live server provisioned via `services/discord-bot/src/provision_rest.js`: 7 roles, 5 categories, 18 text/voice channels, `#welcome` & `#rules` embeds, 17 guild slash commands, permanent invite, and live `#live-lobbies` webhook.
+---
 
-## 2. Next Verification Items (Live PS5 Hardware Check)
-- Relaunch `P5PSP` on PS5 (`192.168.12.173`) and confirm:
-  1. All 17 titles appear in the launcher and Native 4K (`3840×2160`) + 8K-Class RGSS engages on your 4K TV (check `klog:3232` for `VideoOut: Native 4K (3840x2160) LIVE`).
-  2. Naruto `Now Loading...` dashed line & text seams are gone, `Executor` character portrait renders on Mission View (`2/3`), and in-game Load Game menu works smoothly.
-  3. God of War: Ghost of Sparta progresses cleanly to the 3D Kratos title screen and gameplay on PS5.
-- Deploy `services/ubuntu/install.sh` on your dedicated 8-core / 8 GB / 246 GB Ubuntu Server PC for 24/7 public Ad-Hoc multiplayer + Website + Discord Bot.
+## 2. Active Next-Up Engineering Backlog (Prioritized)
+
+### P0 — Speed & 60 FPS Performance on PS5 (Mortal Kombat, God of War: Ghost of Sparta & Chains of Olympus)
+- [ ] **Live PS5 Frame Profiler (`klogsrv:3232`):** Measure per-frame time split (`Allegrex CPU` vs `GE list/software` vs `RDNA2 compute dispatch` vs `tiled VideoOut upload`) while running *Mortal Kombat: Unchained* and *God of War: Ghost of Sparta* on PS5 FW 13.60.
+- [ ] **Allegrex CPU Acceleration:** Optimize hot interpreter/block-cache loops, add Zen 2 x86-64 SIMD/AVX2 acceleration for VFPU vector/matrix ops, and evaluate an x86-64 JIT backend for PS5 Prospero.
+- [ ] **RDNA2 Compute GE Batching & Frame Pacing:** Reduce redundant CPU<->GPU stalls, coalesce draw batches, and verify smooth 30/60 FPS pacing on heavy 3D titles.
+
+### P1 — Push Retail Compatibility from 11/16 -> 16/16 Games
+- [ ] **Dragon Ball Z: Shin Budokai 2 (`ULES00789`)** — `0` faults, `0` unresolved; fix `CRI Wave out` (prio 16) audio spin loop starving `user_main` (prio 42).
+- [ ] **Call of Duty: Roads to Victory (`ULUS10218`)** — `0` faults, `0` unresolved; cleanly advance past its async `sceMpegRingbufferPut` intro PMF loop (and/or decode FMV).
+- [ ] **Grand Theft Auto: Vice City Stories (`ULUS10160`)** — `0` unresolved; trace first bus-fault PC (`last_fault=0x0000000C`) to fix NULL pointer dereference after UMD path fix.
+- [ ] **Dante's Inferno (`ULUS10469`)** — `0` unresolved; trace first bus-fault PC (`last_fault=0x002FFFDC`, 1,192 faults) while engine & FMOD threads run cleanly.
+- [ ] **Assassin's Creed: Bloodlines (`ULUS10455`)** — `0` unresolved; renders initial pixels, trace first bus-fault PC (`last_fault=0x0`) to eliminate memory faults.
+
+### P2 — FMV Cutscenes & In-Game Graphics/Audio Accuracy
+- [ ] **M7.2 PMF / H.264 & ATRAC3+ Cutscene Decoder:** Real intro movie and story cutscene video+audio playback instead of EOF skip.
+- [ ] **GE 3D Hardware Accuracy Pass:** Audit shadow/stencil, mipmaps, morph/skinning, and VRAM-to-VRAM framebuffer transfer edge cases across *Naruto*, *God of War*, *Gran Turismo*, *Mortal Kombat*, and *Manhunt 2*.
+
+### P3 — Cross-Platform Desktop Builds & Hub Polish
+- [ ] **Windowed Desktop P5PSP Releases (macOS / Linux / Windows):** Add SDL2/windowed presentation + gamepad input so PC/Mac players can download from `https://p5psp.dpdns.org` and play cross-platform with PS5 players over `play.p5psp.dpdns.org:46999`.
+- [ ] **PS5 In-App Update Checker:** Query `https://p5psp.dpdns.org/api/releases` on boot to notify players when a newer `.ffpfsc` build is available.
+- [ ] **Minor Hub Telemetry Polish:** Increment per-account `stats.packetsRelayed` on relayed Ad-Hoc packets, expand `playingGame` buffer beyond 48 chars so long titles don't clip `[DISC_ID]`, and add optional custom `ADMIN_DASHBOARD_PASSWORD` helper in Ubuntu docs.
