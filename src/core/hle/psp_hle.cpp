@@ -11,11 +11,11 @@ namespace {
 constexpr uint32_t kPspErrNoFreeMem = 0x800200D9u;
 constexpr uint32_t kPspErrInvalidUid = 0x800200CBu;
 constexpr uint32_t kPspErrFileNotFound = 0x80010002u;
-constexpr uint32_t kPspErrWaitTimeout = 0x800201A8u;
-constexpr uint32_t kPspErrSemaZero = 0x800201A9u;
-constexpr uint32_t kPspErrEvfCond = 0x800201B0u;
-constexpr uint32_t kPspErrMboxNoMsg = 0x800201B4u;
-constexpr uint32_t kPspErrLwMutexLockFail = 0x800201B8u;
+constexpr uint32_t kPspErrWaitTimeout = 0x800201A8u;      // SCE_KERNEL_ERROR_WAIT_TIMEOUT
+constexpr uint32_t kPspErrSemaZero = 0x800201ADu;         // SCE_KERNEL_ERROR_SEMA_ZERO
+constexpr uint32_t kPspErrEvfCond = 0x800201AEu;          // SCE_KERNEL_ERROR_EVF_COND
+constexpr uint32_t kPspErrMboxNoMsg = 0x800201B0u;        // SCE_KERNEL_ERROR_MBOX_NOMSG
+constexpr uint32_t kPspErrLwMutexLockFail = 0x800201C6u;  // SCE_KERNEL_ERROR_LWMUTEX_LOCKED
 
 [[nodiscard]] constexpr uint32_t align_up_u32(uint32_t v, uint32_t align) noexcept {
     return ((v + align - 1u) / align) * align;
@@ -530,6 +530,11 @@ void PspHleKernel::wake_sema_waiters(int32_t sema_uid) noexcept {
                 th.saved_state.set_reg(2u, 0u);
                 th.status = ThreadStatus::Ready;
                 th.wait_uid = 0;
+                if (th.priority < threads_[current_thread_idx_].priority &&
+                    threads_[current_thread_idx_].status == ThreadStatus::Running) {
+                    threads_[current_thread_idx_].status = ThreadStatus::Ready;
+                    yield_requested_ = true;
+                }
             }
         }
     }
@@ -564,6 +569,11 @@ void PspHleKernel::wake_evf_waiters(core::PspMemory& mem, int32_t evf_uid) noexc
                 th.saved_state.set_reg(2u, 0u);
                 th.status = ThreadStatus::Ready;
                 th.wait_uid = 0;
+                if (th.priority < threads_[current_thread_idx_].priority &&
+                    threads_[current_thread_idx_].status == ThreadStatus::Running) {
+                    threads_[current_thread_idx_].status = ThreadStatus::Ready;
+                    yield_requested_ = true;
+                }
             }
         }
     }
@@ -641,19 +651,20 @@ bool PspHleKernel::run_frame(core::PspMemory& mem,
         }
     }
 
-    // Resume an available Ready/Running thread if current thread is waiting.
-    if (threads_[current_thread_idx_].status != ThreadStatus::Running &&
-        threads_[current_thread_idx_].status != ThreadStatus::Ready) {
-        if (!switch_to_next_ready_thread(cpu.state())) {
-            last_frame_cycles_ = 0u;
-            flush_audio_frame();
-            return true;  // All threads sleeping cleanly until next VBlank/exit.
-        }
-    } else if (threads_[current_thread_idx_].status == ThreadStatus::Ready) {
-        restore_thread(cpu.state(), current_thread_idx_);
+    // Always reschedule at the start of each VBlank tick so newly woken higher-priority threads
+    // preempt lower-priority running/polling threads (matches PSP ThreadMan priority semantics).
+    if (threads_[current_thread_idx_].status == ThreadStatus::Running) {
+        save_current_thread(cpu.state());
+        threads_[current_thread_idx_].status = ThreadStatus::Ready;
+    }
+    if (!switch_to_next_ready_thread(cpu.state())) {
+        last_frame_cycles_ = 0u;
+        flush_audio_frame();
+        return true;  // All threads sleeping cleanly until next VBlank/exit.
     }
 
     uint32_t executed = 0u;
+    frame_start_cycles_ = cpu.state().cycles;
     yield_requested_ = false;
     active_cpu_ = &cpu;
     while (executed < max_cycles_per_frame && !exit_requested_) {
@@ -1007,15 +1018,29 @@ bool PspHleKernel::dispatch_nid(core::AllegrexState& st,
                 display_.height = a2 != 0u ? a2 : 272u;
                 st.set_reg(2u, 0u);
                 return true;
-            case 0x289D82FEu:  // sceDisplaySetFrameBuf
+            case 0x289D82FEu: {  // sceDisplaySetFrameBuf
                 if (a0 != 0u) {
                     display_.framebuf_addr = a0;
                 }
                 display_.buffer_width = a1 != 0u ? a1 : 512u;
                 display_.pixel_format = a2 & 3u;
                 display_.sync = a3;
+                // Pace uncapped sceDisplaySetFrameBuf loops (e.g. Ready At Dawn / God of War, which
+                // flip framebuffers with sync=0 without calling sceDisplayWaitVblankStart) to 1 game
+                // frame per host VBlank. Games that call sceDisplayWaitVblank* set waited_vblank_since_setbuf
+                // to true before flipping, so they never double-wait.
+                if (a0 != 0u) {
+                    auto& cur = threads_[current_thread_idx_];
+                    if (cur.waited_vblank_since_setbuf) {
+                        cur.waited_vblank_since_setbuf = false;
+                    } else {
+                        cur.status = ThreadStatus::WaitingVblank;
+                        yield_requested_ = true;
+                    }
+                }
                 st.set_reg(2u, 0u);
                 return true;
+            }
             case 0xEEDA2E54u:  // sceDisplayGetFrameBuf
                 if (mem.is_valid_range(a0, 4u)) mem.write32(a0, display_.framebuf_addr);
                 if (mem.is_valid_range(a1, 4u)) mem.write32(a1, display_.buffer_width);
@@ -1026,6 +1051,7 @@ bool PspHleKernel::dispatch_nid(core::AllegrexState& st,
             case 0x46F186C3u:  // sceDisplayWaitVblankStartCB
             case 0x36CDFADEu:  // sceDisplayWaitVblank
             case 0x8EB9EC49u:  // sceDisplayWaitVblankCB
+                threads_[current_thread_idx_].waited_vblank_since_setbuf = true;
                 threads_[current_thread_idx_].status = ThreadStatus::WaitingVblank;
                 yield_requested_ = true;
                 st.set_reg(2u, 0u);
@@ -1035,6 +1061,9 @@ bool PspHleKernel::dispatch_nid(core::AllegrexState& st,
                 return true;
             case 0x4D4E10ECu:  // sceDisplayIsVblank
                 st.set_reg(2u, 0u);
+                return true;
+            case 0xDBA6C4C4u:  // sceDisplayGetFramePerSec (returns float in $f0)
+                st.set_fpr_f(0u, 59.94006f);
                 return true;
         }
     }
@@ -1340,13 +1369,30 @@ bool PspHleKernel::dispatch_nid(core::AllegrexState& st,
                             for (uint32_t off = 0u; off < 0x6Cu; off += 4u) mem.write32(a1 + off, 0u);
                             mem.write32(a1 + 0x00u, 0x6Cu);
                             write_guest_cstr(mem, a1 + 0x04u, th.name, 32u);
-                            mem.write32(a1 + 0x28u, th.status == ThreadStatus::Running ? 1u : (th.status == ThreadStatus::Ready ? 2u : 4u));
+                            const uint32_t psp_st =
+                                (th.status == ThreadStatus::Running)  ? 0x01u :
+                                (th.status == ThreadStatus::Ready)    ? 0x02u :
+                                (th.status == ThreadStatus::Finished) ? 0x10u :
+                                                                        0x04u;
+                            uint32_t wait_type = 0u;
+                            switch (th.status) {
+                                case ThreadStatus::Sleeping:         wait_type = 1u; break;
+                                case ThreadStatus::WaitingDelay:     wait_type = 2u; break;
+                                case ThreadStatus::WaitingSema:      wait_type = 3u; break;
+                                case ThreadStatus::WaitingEventFlag: wait_type = 4u; break;
+                                case ThreadStatus::WaitingMbx:       wait_type = 5u; break;
+                                case ThreadStatus::WaitingThreadEnd: wait_type = 9u; break;
+                                default:                             wait_type = 0u; break;
+                            }
+                            mem.write32(a1 + 0x28u, psp_st);
                             mem.write32(a1 + 0x2Cu, th.entry_pc);
                             mem.write32(a1 + 0x30u, th.stack_bottom);
                             mem.write32(a1 + 0x34u, th.stack_size);
                             mem.write32(a1 + 0x38u, th.gp);
                             mem.write32(a1 + 0x3Cu, static_cast<uint32_t>(th.priority));
                             mem.write32(a1 + 0x40u, static_cast<uint32_t>(th.priority));
+                            mem.write32(a1 + 0x44u, wait_type);
+                            mem.write32(a1 + 0x48u, wait_type != 0u ? static_cast<uint32_t>(th.wait_uid) : 0u);
                         }
                         st.set_reg(2u, 0u);
                         return true;
@@ -1811,17 +1857,27 @@ bool PspHleKernel::dispatch_nid(core::AllegrexState& st,
             case 0x27E22EC2u:  // sceKernelResumeDispatchThread
                 st.set_reg(2u, 0u);
                 return true;
-            case 0x369ED59Du:  // sceKernelGetSystemTimeLow
-                st.set_reg(2u, static_cast<uint32_t>(display_.vblank_count * 16667u));
+            case 0x369ED59Du: {  // sceKernelGetSystemTimeLow
+                const uint64_t intra = (st.cycles >= frame_start_cycles_)
+                    ? std::min<uint64_t>(16600ULL, (st.cycles - frame_start_cycles_) / 222ULL)
+                    : 0ULL;
+                st.set_reg(2u, static_cast<uint32_t>(display_.vblank_count * 16667ULL + intra));
                 return true;
+            }
             case 0x82BC5777u: {  // sceKernelGetSystemTimeWide
-                const uint64_t us = display_.vblank_count * 16667ULL + (total_cycles_ & 0xFFFu);
+                const uint64_t intra = (st.cycles >= frame_start_cycles_)
+                    ? std::min<uint64_t>(16600ULL, (st.cycles - frame_start_cycles_) / 222ULL)
+                    : 0ULL;
+                const uint64_t us = display_.vblank_count * 16667ULL + intra;
                 st.set_reg(2u, static_cast<uint32_t>(us & 0xFFFFFFFFULL));
                 st.set_reg(3u, static_cast<uint32_t>(us >> 32));
                 return true;
             }
             case 0xDB738F35u: {  // sceKernelGetSystemTime
-                const uint64_t us = display_.vblank_count * 16667ULL;
+                const uint64_t intra = (st.cycles >= frame_start_cycles_)
+                    ? std::min<uint64_t>(16600ULL, (st.cycles - frame_start_cycles_) / 222ULL)
+                    : 0ULL;
+                const uint64_t us = display_.vblank_count * 16667ULL + intra;
                 if (mem.is_valid_range(a0, 8u)) {
                     mem.write32(a0 + 0u, static_cast<uint32_t>(us & 0xFFFFFFFFULL));
                     mem.write32(a0 + 4u, static_cast<uint32_t>(us >> 32));

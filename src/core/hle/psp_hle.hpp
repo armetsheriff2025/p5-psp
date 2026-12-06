@@ -45,6 +45,7 @@ struct HleThread {
     uint32_t wait_param1 = 0u;
     uint32_t wait_out_ptr = 0u;
     uint32_t wait_timeout_ptr = 0u;
+    bool waited_vblank_since_setbuf = true;
     core::AllegrexState saved_state{};
     char name[32]{};
 };
@@ -365,6 +366,7 @@ private:
     bool stop_slice_ = false;
     core::AllegrexCpu* active_cpu_ = nullptr;
     uint32_t last_frame_cycles_ = 0u;
+    uint64_t frame_start_cycles_ = 0u;
     uint64_t total_cycles_ = 0u;
 };
 

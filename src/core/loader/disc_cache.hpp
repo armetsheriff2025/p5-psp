@@ -33,7 +33,7 @@ public:
     static constexpr uint32_t kMaxLruSets = 256u;                    // 256 * 4 * 64 KiB = 64 MiB max
     static constexpr uint32_t kMaxLruBlocks = kMaxLruSets * kLruWays;
 
-    static constexpr size_t kDefaultFullRamLimit = size_t{1536u} * 1024u * 1024u;  // 1.5 GiB
+    static constexpr size_t kDefaultFullRamLimit = size_t{2048u} * 1024u * 1024u;  // 2.0 GiB (covers full 1.8 GB UMDs)
     static constexpr size_t kDefaultLruBudget = size_t{64u} * 1024u * 1024u;       // 64 MiB
 
     DiscCache() noexcept = default;

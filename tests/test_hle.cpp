@@ -673,7 +673,7 @@ P5_TEST(hle_retail_ge_callback_sema_pgd_and_umd0_sectors) {
 
     // 2. Build a minimal PSP ELF that imports ThreadManForUser, sceGe_user, IoFileMgrForUser, LoadExecForUser:
     //    - Verifies $k0 != 0 by storing/loading 0($k0) -> result[0]
-    //    - Creates sema (init=0, max=4), polls it -> result[1] (must be 0x800201A9 SEMA_ZERO)
+    //    - Creates sema (init=0, max=4), polls it -> result[1] (must be 0x800201AD SEMA_ZERO)
     //    - Registers GE finish callback that calls sceKernelSignalSema(sema_uid, 1) and writes finish_id -> result[2]
     //    - Enqueues GE list with FRAMEBUF_PTR=0x000000 (VRAM-relative!) + FINISH(0x42) + END
     //    - Polls sema again -> result[3] (must be 0 because finish_func fired!)
@@ -769,7 +769,7 @@ P5_TEST(hle_retail_ge_callback_sema_pgd_and_umd0_sectors) {
     emit(jal_to(st_create_sema));
     emit(0x24070004u);               // addiu $a3, $zero, 4
     emit(0x00408825u);               // move  $s1, $v0
-    // PollSema($s1, 1) -> result[1] = 0x800201A9
+    // PollSema($s1, 1) -> result[1] = 0x800201AD
     emit(0x02202025u);               // move  $a0, $s1
     emit(jal_to(st_poll_sema));
     emit(0x24050001u);               // addiu $a1, $zero, 1
@@ -864,7 +864,7 @@ P5_TEST(hle_retail_ge_callback_sema_pgd_and_umd0_sectors) {
     P5_EXPECT_EQ(hle.ge().framebuf_ptr(), 0x04000000u);
 
     P5_EXPECT_EQ(mem.read32(kResAddr + 0x00u), 0x1234u);       // $k0 TLS verified
-    P5_EXPECT_EQ(mem.read32(kResAddr + 0x04u), 0x800201A9u);   // PollSema -> SEMA_ZERO before GE finish
+    P5_EXPECT_EQ(mem.read32(kResAddr + 0x04u), 0x800201ADu);   // PollSema -> SEMA_ZERO before GE finish
     P5_EXPECT_EQ(mem.read32(kResAddr + 0x08u), 0x42u);         // GE finish_func received exact finish_id 0x42
     P5_EXPECT_EQ(mem.read32(kResAddr + 0x0Cu), 0u);            // PollSema -> 0 after finish_func signaled!
     P5_EXPECT_EQ(mem.read32(kResAddr + 0x10u), kSector22Word); // umd0: sector 22 read
