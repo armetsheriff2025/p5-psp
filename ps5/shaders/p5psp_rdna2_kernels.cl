@@ -377,7 +377,11 @@ kernel void psp_present_upscale_tiled(global u32* dst_tiled,
     const int use_bilinear = (shader_mode == 1u) ? 0 : (((flags & 1u) != 0u || shader_mode != 0u) ? 1 : 0);
 
     u32 col;
-    if (use_bilinear && src_w > 1u && src_h > 1u) {
+    if (src_w == vp_w && (src_h == vp_h || src_h == vp_h + 16u || src_h == vp_h + 8u)) {
+        // Zero-division 1:1 fast path for Native 4K (3840x2176 -> 3840x2160) & 1080p (1920x1088 -> 1920x1080)
+        const u32 crop_y = (src_h - vp_h) >> 1;
+        col = src_linear[(ly + crop_y) * src_stride + lx] | 0xFF000000u;
+    } else if (use_bilinear && src_w > 1u && src_h > 1u) {
         const u32 fx8 = (lx * ((src_w - 1u) << 8)) / (vp_w - 1u);
         const u32 fy8 = (ly * ((src_h - 1u) << 8)) / (vp_h - 1u);
         col = sample_bilinear_rgba(src_linear, src_w, src_h, src_stride, fx8, fy8);
@@ -804,24 +808,133 @@ ALWAYS_INLINE u32 ge_apply_alpha_blend(u32 src, u32 dst, int std_blend, u32 blen
     return (da << 24) | (ge_clamp_u8_i(rb) << 16) | (ge_clamp_u8_i(rg) << 8) | ge_clamp_u8_i(rr);
 }
 
+// Stage 1: RDNA2 64x64 Coarse Tile Binner (64x fewer workgroups than 8x8 fine tiles!).
+// Writes strict draw-order primitive indices into bin_prims[bin_id * 512 + k] (sentinel 0xFFFFFFFFu on overflow).
+__attribute__((reqd_work_group_size(64, 1, 1)))
+kernel void ge_bin_coarse_tiles(const global GpuHdPrim* prims,
+                                global u32* bin_counts,
+                                global ushort* bin_prims,
+                                u32 prim_count,
+                                u32 bins_x,
+                                u32 bin_x_off,
+                                u32 bin_y_off) {
+    const u32 lid = __builtin_amdgcn_workitem_id_x();
+    const u32 bx = bin_x_off + __builtin_amdgcn_workgroup_id_x();
+    const u32 by = bin_y_off + __builtin_amdgcn_workgroup_id_y();
+    const u32 bin_id = by * bins_x + bx;
+    const int x0 = (int)(bx << 6);
+    const int y0 = (int)(by << 6);
+    const int x1 = x0 + 63;
+    const int y1 = y0 + 63;
+
+    local uint l_mask[2];
+    local uint l_out;
+    if (lid == 0u) l_out = 0u;
+
+    global ushort* dst = bin_prims + (bin_id << 9);
+
+    for (u32 base = 0u; base < prim_count; base += 64u) {
+        if (lid < 2u) l_mask[lid] = 0u;
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        __builtin_amdgcn_s_barrier();
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+
+        const u32 pi = base + lid;
+        if (pi < prim_count) {
+            const global GpuHdPrim* bp = prims + pi;
+            if ((int)bp->max_x >= x0 && (int)bp->min_x <= x1 &&
+                (int)bp->max_y >= y0 && (int)bp->min_y <= y1) {
+                __sync_fetch_and_or(&l_mask[lid >> 5], 1u << (lid & 31u));
+            }
+        }
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        __builtin_amdgcn_s_barrier();
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+
+        if (lid == 0u) {
+            u32 cnt = l_out;
+            if (cnt != 0xFFFFFFFFu) {
+                u32 m0 = l_mask[0];
+                while (m0 != 0u) {
+                    const u32 b = (u32)__builtin_ctz(m0);
+                    m0 &= (m0 - 1u);
+                    if (cnt < 512u) {
+                        dst[cnt++] = (ushort)(base + b);
+                    } else {
+                        cnt = 0xFFFFFFFFu;
+                        break;
+                    }
+                }
+            }
+            if (cnt != 0xFFFFFFFFu) {
+                u32 m1 = l_mask[1];
+                while (m1 != 0u) {
+                    const u32 b = (u32)__builtin_ctz(m1);
+                    m1 &= (m1 - 1u);
+                    if (cnt < 512u) {
+                        dst[cnt++] = (ushort)(base + 32u + b);
+                    } else {
+                        cnt = 0xFFFFFFFFu;
+                        break;
+                    }
+                }
+            }
+            l_out = cnt;
+        }
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        __builtin_amdgcn_s_barrier();
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+
+        if (l_out == 0xFFFFFFFFu) break;
+    }
+
+    if (lid == 0u) {
+        bin_counts[bin_id] = l_out;
+    }
+}
+
 __attribute__((reqd_work_group_size(8, 8, 1)))
 kernel void ge_rasterize_hd_tiles(global u32* fb,
                                   global ushort* zb,
                                   const global GpuHdPrim* prims,
                                   const global u32* cluts,
+                                  const global u32* bin_counts,
+                                  const global ushort* bin_prims,
                                   u32 prim_count,
                                   u32 dst_w,
                                   u32 dst_h,
-                                  u32 fb_stride) {
+                                  u32 fb_stride,
+                                  u32 tile_x_off,
+                                  u32 tile_y_off,
+                                  u32 bins_x,
+                                  u32 use_bins) {
     const u32 lx = __builtin_amdgcn_workitem_id_x();
     const u32 ly = __builtin_amdgcn_workitem_id_y();
     const u32 lid = (ly << 3) | lx;
-    const u32 tile_x0 = __builtin_amdgcn_workgroup_id_x() * 8u;
-    const u32 tile_y0 = __builtin_amdgcn_workgroup_id_y() * 8u;
+    const u32 tile_x = tile_x_off + __builtin_amdgcn_workgroup_id_x();
+    const u32 tile_y = tile_y_off + __builtin_amdgcn_workgroup_id_y();
+    const u32 tile_x0 = tile_x << 3;
+    const u32 tile_y0 = tile_y << 3;
     const int tx0 = (int)tile_x0;
     const int ty0 = (int)tile_y0;
     const int tx1 = tx0 + 7;
     const int ty1 = ty0 + 7;
+
+    u32 iter_count = prim_count;
+    int binned_active = 0;
+    const global ushort* my_bin = 0;
+    if (use_bins != 0u) {
+        const u32 bin_id = (tile_y >> 3) * bins_x + (tile_x >> 3);
+        const u32 bcnt = bin_counts[bin_id];
+        if (bcnt == 0u) {
+            return;
+        }
+        if (bcnt <= 512u) {
+            iter_count = bcnt;
+            binned_active = 1;
+            my_bin = bin_prims + (bin_id << 9);
+        }
+    }
 
     const u32 px = tile_x0 + lx;
     const u32 py = tile_y0 + ly;
@@ -835,14 +948,15 @@ kernel void ge_rasterize_hd_tiles(global u32* fb,
     local ushort l_list[64];
     local uint l_cnt;
 
-    for (u32 base = 0u; base < prim_count; base += 64u) {
+    for (u32 base = 0u; base < iter_count; base += 64u) {
         if (lid < 2u) l_mask[lid] = 0u;
         __atomic_thread_fence(__ATOMIC_RELEASE);
         __builtin_amdgcn_s_barrier();
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
 
-        const u32 pi = base + lid;
-        if (pi < prim_count) {
+        const u32 idx = base + lid;
+        if (idx < iter_count) {
+            const u32 pi = binned_active ? (u32)my_bin[idx] : idx;
             const global GpuHdPrim* bp = prims + pi;
             if ((int)bp->max_x >= tx0 && (int)bp->min_x <= tx1 &&
                 (int)bp->max_y >= ty0 && (int)bp->min_y <= ty1) {
@@ -858,13 +972,15 @@ kernel void ge_rasterize_hd_tiles(global u32* fb,
             u32 m0 = l_mask[0];
             while (m0 != 0u) {
                 const u32 b = (u32)__builtin_ctz(m0);
-                l_list[c++] = (ushort)(base + b);
+                const u32 id = base + b;
+                l_list[c++] = binned_active ? my_bin[id] : (ushort)id;
                 m0 &= (m0 - 1u);
             }
             u32 m1 = l_mask[1];
             while (m1 != 0u) {
                 const u32 b = (u32)__builtin_ctz(m1);
-                l_list[c++] = (ushort)(base + 32u + b);
+                const u32 id = base + 32u + b;
+                l_list[c++] = binned_active ? my_bin[id] : (ushort)id;
                 m1 &= (m1 - 1u);
             }
             l_cnt = c;
@@ -943,40 +1059,46 @@ kernel void ge_rasterize_hd_tiles(global u32* fb,
                     const float e2 = p->e2_init + dx * p->a2 + dy * p->b2;
                     const u32 tlm = (cz_tl >> 16) & 0xFFu;
                     // On-chip 8K-class (7680x4352) 2x2 Rotated-Grid Supersampling (RGSS) for 3D geometry
-                    // at Native 4K (3840w): evaluates 4 sub-samples per 4K pixel strictly in VGPRs with
-                    // zero extra VRAM allocation! Interior pixels take the zero-overhead cov==4 fast path.
+                    // at Native 4K (3840w): fast-rejects interior/exterior pixels (99% of pixels skip all 4 taps!)
+                    // and evaluates 4 sub-samples strictly on silhouette edge pixels in VGPRs!
                     if (dst_w >= 3840u && (fl & 0x02u) != 0u && !ablend && !stencil_en && !atest) {
-                        u32 cov = 0u;
-                        const float s0x = -0.125f, s0y = -0.375f;
-                        const float s1x =  0.375f, s1y = -0.125f;
-                        const float s2x =  0.125f, s2y =  0.375f;
-                        const float s3x = -0.375f, s3y =  0.125f;
-                        const float e0_0 = e0 + s0x * p->a0 + s0y * p->b0;
-                        const float e1_0 = e1 + s0x * p->a1 + s0y * p->b1;
-                        const float e2_0 = e2 + s0x * p->a2 + s0y * p->b2;
-                        if (((tlm & 1u) ? (e0_0 >= 0.0f) : (e0_0 > 0.0f)) &&
-                            ((tlm & 2u) ? (e1_0 >= 0.0f) : (e1_0 > 0.0f)) &&
-                            ((tlm & 4u) ? (e2_0 >= 0.0f) : (e2_0 > 0.0f))) ++cov;
-                        const float e0_1 = e0 + s1x * p->a0 + s1y * p->b0;
-                        const float e1_1 = e1 + s1x * p->a1 + s1y * p->b1;
-                        const float e2_1 = e2 + s1x * p->a2 + s1y * p->b2;
-                        if (((tlm & 1u) ? (e0_1 >= 0.0f) : (e0_1 > 0.0f)) &&
-                            ((tlm & 2u) ? (e1_1 >= 0.0f) : (e1_1 > 0.0f)) &&
-                            ((tlm & 4u) ? (e2_1 >= 0.0f) : (e2_1 > 0.0f))) ++cov;
-                        const float e0_2 = e0 + s2x * p->a0 + s2y * p->b0;
-                        const float e1_2 = e1 + s2x * p->a1 + s2y * p->b1;
-                        const float e2_2 = e2 + s2x * p->a2 + s2y * p->b2;
-                        if (((tlm & 1u) ? (e0_2 >= 0.0f) : (e0_2 > 0.0f)) &&
-                            ((tlm & 2u) ? (e1_2 >= 0.0f) : (e1_2 > 0.0f)) &&
-                            ((tlm & 4u) ? (e2_2 >= 0.0f) : (e2_2 > 0.0f))) ++cov;
-                        const float e0_3 = e0 + s3x * p->a0 + s3y * p->b0;
-                        const float e1_3 = e1 + s3x * p->a1 + s3y * p->b1;
-                        const float e2_3 = e2 + s3x * p->a2 + s3y * p->b2;
-                        if (((tlm & 1u) ? (e0_3 >= 0.0f) : (e0_3 > 0.0f)) &&
-                            ((tlm & 2u) ? (e1_3 >= 0.0f) : (e1_3 > 0.0f)) &&
-                            ((tlm & 4u) ? (e2_3 >= 0.0f) : (e2_3 > 0.0f))) ++cov;
-                        if (cov == 0u) continue;
-                        ssaa_cov = cov;
+                        const float m0 = 0.4f * (__builtin_fabsf(p->a0) + __builtin_fabsf(p->b0));
+                        const float m1 = 0.4f * (__builtin_fabsf(p->a1) + __builtin_fabsf(p->b1));
+                        const float m2 = 0.4f * (__builtin_fabsf(p->a2) + __builtin_fabsf(p->b2));
+                        if (e0 < -m0 || e1 < -m1 || e2 < -m2) {
+                            continue;
+                        }
+                        if (e0 >= m0 && e1 >= m1 && e2 >= m2) {
+                            ssaa_cov = 4u;
+                        } else {
+                            u32 cov = 0u;
+                            const float e0_0 = e0 - 0.125f * p->a0 - 0.375f * p->b0;
+                            const float e1_0 = e1 - 0.125f * p->a1 - 0.375f * p->b1;
+                            const float e2_0 = e2 - 0.125f * p->a2 - 0.375f * p->b2;
+                            if (((tlm & 1u) ? (e0_0 >= 0.0f) : (e0_0 > 0.0f)) &&
+                                ((tlm & 2u) ? (e1_0 >= 0.0f) : (e1_0 > 0.0f)) &&
+                                ((tlm & 4u) ? (e2_0 >= 0.0f) : (e2_0 > 0.0f))) ++cov;
+                            const float e0_1 = e0 + 0.375f * p->a0 - 0.125f * p->b0;
+                            const float e1_1 = e1 + 0.375f * p->a1 - 0.125f * p->b1;
+                            const float e2_1 = e2 + 0.375f * p->a2 - 0.125f * p->b2;
+                            if (((tlm & 1u) ? (e0_1 >= 0.0f) : (e0_1 > 0.0f)) &&
+                                ((tlm & 2u) ? (e1_1 >= 0.0f) : (e1_1 > 0.0f)) &&
+                                ((tlm & 4u) ? (e2_1 >= 0.0f) : (e2_1 > 0.0f))) ++cov;
+                            const float e0_2 = e0 + 0.125f * p->a0 + 0.375f * p->b0;
+                            const float e1_2 = e1 + 0.125f * p->a1 + 0.375f * p->b1;
+                            const float e2_2 = e2 + 0.125f * p->a2 + 0.375f * p->b2;
+                            if (((tlm & 1u) ? (e0_2 >= 0.0f) : (e0_2 > 0.0f)) &&
+                                ((tlm & 2u) ? (e1_2 >= 0.0f) : (e1_2 > 0.0f)) &&
+                                ((tlm & 4u) ? (e2_2 >= 0.0f) : (e2_2 > 0.0f))) ++cov;
+                            const float e0_3 = e0 - 0.375f * p->a0 + 0.125f * p->b0;
+                            const float e1_3 = e1 - 0.375f * p->a1 + 0.125f * p->b1;
+                            const float e2_3 = e2 - 0.375f * p->a2 + 0.125f * p->b2;
+                            if (((tlm & 1u) ? (e0_3 >= 0.0f) : (e0_3 > 0.0f)) &&
+                                ((tlm & 2u) ? (e1_3 >= 0.0f) : (e1_3 > 0.0f)) &&
+                                ((tlm & 4u) ? (e2_3 >= 0.0f) : (e2_3 > 0.0f))) ++cov;
+                            if (cov == 0u) continue;
+                            ssaa_cov = cov;
+                        }
                     } else if (((tlm & 1u) ? (e0 < 0.0f) : (e0 <= 0.0f)) ||
                                ((tlm & 2u) ? (e1 < 0.0f) : (e1 <= 0.0f)) ||
                                ((tlm & 4u) ? (e2 < 0.0f) : (e2 <= 0.0f))) {

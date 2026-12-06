@@ -73,8 +73,9 @@ enum KernelSlot : uint32_t {
     kKernelUiBlurV = 2u,
     kKernelBlitLinearToTiled = 3u,
     kKernelPspPresentUpscale = 4u,
-    kKernelGeRasterizeHd = 5u,
-    kKernelCount = 6u,
+    kKernelGeBinCoarse = 5u,
+    kKernelGeRasterizeHd = 6u,
+    kKernelCount = 7u,
 };
 
 struct alignas(16) XmbBackdropKernarg {
@@ -141,24 +142,45 @@ struct alignas(8) PspPresentKernarg {
 };
 static_assert(sizeof(PspPresentKernarg) == 56u, "PspPresentKernarg ABI mismatch");
 
+struct alignas(8) GeBinKernarg {
+    uint64_t prims;
+    uint64_t bin_counts;
+    uint64_t bin_prims;
+    uint32_t prim_count;
+    uint32_t bins_x;
+    uint32_t bin_x_off;
+    uint32_t bin_y_off;
+};
+static_assert(sizeof(GeBinKernarg) == 40u, "GeBinKernarg ABI mismatch");
+
 struct alignas(8) GeRasterKernarg {
     uint64_t fb;
     uint64_t zb;
     uint64_t prims;
     uint64_t cluts;
+    uint64_t bin_counts;
+    uint64_t bin_prims;
     uint32_t prim_count;
     uint32_t dst_w;
     uint32_t dst_h;
     uint32_t fb_stride;
+    uint32_t tile_x_off;
+    uint32_t tile_y_off;
+    uint32_t bins_x;
+    uint32_t use_bins;
 };
-static_assert(sizeof(GeRasterKernarg) == 48u, "GeRasterKernarg ABI mismatch");
+static_assert(sizeof(GeRasterKernarg) == 80u, "GeRasterKernarg ABI mismatch");
 
 struct GePrimHeaderView {
     uint8_t kind;
     uint8_t flags;
     uint8_t flags2;
     uint8_t tex_fmt;
-    uint8_t pad_a[12];
+    uint8_t pad_a[4];
+    int16_t min_x;
+    int16_t max_x;
+    int16_t min_y;
+    int16_t max_y;
     uint16_t tw;
     uint16_t th;
     uint16_t bufw;
@@ -169,6 +191,8 @@ struct GePrimHeaderView {
 };
 static_assert(sizeof(GePrimHeaderView) == 40u, "GePrimHeaderView layout mismatch");
 constexpr size_t kGpuHdPrimStrideBytes = 216u;
+constexpr uint32_t kMaxCoarseBins = 2048u;
+constexpr uint32_t kMaxPrimsPerBin = 512u;
 
 struct Rdna2Arena {
     alignas(256) uint32_t dcb[2][512];
@@ -182,6 +206,8 @@ struct Rdna2Arena {
     alignas(4096) uint32_t ui_blur_tmp[Ps5Rdna2Gpu::kBlurWidth * Ps5Rdna2Gpu::kBlurHeight];
     alignas(4096) uint32_t ui_blur_fb[Ps5Rdna2Gpu::kBlurWidth * Ps5Rdna2Gpu::kBlurHeight];
     alignas(4096) uint32_t psp_fb_staging[Ps5Rdna2Gpu::kPspMaxSrcWidth * Ps5Rdna2Gpu::kPspMaxSrcHeight];
+    alignas(4096) uint32_t ge_bin_counts[kMaxCoarseBins];
+    alignas(4096) uint16_t ge_bin_prims[kMaxCoarseBins * kMaxPrimsPerBin];
 };
 
 [[nodiscard]] constexpr size_t round_up_2m(size_t bytes) noexcept {
@@ -284,6 +310,8 @@ void invalidate_line(const volatile void* ptr) noexcept {
             return rdna2_shaders::kKernel_ui_blur_v;
         case kKernelBlitLinearToTiled:
             return rdna2_shaders::kKernel_blit_linear_to_ps5_tiled;
+        case kKernelGeBinCoarse:
+            return rdna2_shaders::kKernel_ge_bin_coarse_tiles;
         case kKernelGeRasterizeHd:
             return rdna2_shaders::kKernel_ge_rasterize_hd_tiles;
         case kKernelPspPresentUpscale:
@@ -373,8 +401,8 @@ bool submit_compute_2d_sync(Rdna2Arena* arena,
     }
     (void)sceAgcSuspendPoint();
 
-    // Tight spin first (~1 ms at 2230 MHz GPU finishes in 100-300 us!), then short sleep fallback.
-    for (uint32_t spin = 0u; spin < 4000u; ++spin) {
+    // Tight spin first (~2-3 ms at 2230 MHz GPU finishes in 100-1500 us without OS timer quantization!), then short sleep fallback.
+    for (uint32_t spin = 0u; spin < 32000u; ++spin) {
         invalidate_line(&arena->fence[s][0]);
         if (arena->fence[s][0] == target_fence) {
             out_elapsed_us = monotonic_time_us() - t0;
@@ -853,7 +881,12 @@ bool Ps5Rdna2Gpu::rasterize_ge_hd_batch(uint32_t* dst_fb,
         flush_range_parallel_gpu(cluts, static_cast<size_t>(clut_count) * 512u * sizeof(uint32_t));
     }
 
-    // 2. Deduplicate and flush guest PSP texture footprints referenced by this batch.
+    // 2. Compute batch dirty bounding box + deduplicate/flush guest PSP texture footprints.
+    int32_t bmin_x = static_cast<int32_t>(dst_w);
+    int32_t bmax_x = -1;
+    int32_t bmin_y = static_cast<int32_t>(dst_h);
+    int32_t bmax_y = -1;
+
     struct TexFlushEntry {
         const uint8_t* ptr;
         size_t bytes;
@@ -864,6 +897,10 @@ bool Ps5Rdna2Gpu::rasterize_ge_hd_batch(uint32_t* dst_fb,
     for (uint32_t i = 0u; i < prim_count; ++i) {
         GePrimHeaderView h{};
         std::memcpy(&h, prim_bytes + static_cast<size_t>(i) * kGpuHdPrimStrideBytes, sizeof(h));
+        if (h.min_x < bmin_x) bmin_x = h.min_x;
+        if (h.max_x > bmax_x) bmax_x = h.max_x;
+        if (h.min_y < bmin_y) bmin_y = h.min_y;
+        if (h.max_y > bmax_y) bmax_y = h.max_y;
         if (h.kind == 2u || (h.flags & 0x01u) == 0u || h.tex_ptr == nullptr || h.tex_limit == 0u) {
             continue;
         }
@@ -903,8 +940,56 @@ bool Ps5Rdna2Gpu::rasterize_ge_hd_batch(uint32_t* dst_fb,
             }
         }
     }
+
+    bmin_x = std::max<int32_t>(0, bmin_x);
+    bmin_y = std::max<int32_t>(0, bmin_y);
+    bmax_x = std::min<int32_t>(static_cast<int32_t>(dst_w) - 1, bmax_x);
+    bmax_y = std::min<int32_t>(static_cast<int32_t>(dst_h) - 1, bmax_y);
+    if (bmin_x > bmax_x || bmin_y > bmax_y) {
+        return true;
+    }
+
     for (uint32_t t = 0u; t < tex_count; ++t) {
-        flush_range(tex_list[t].ptr, tex_list[t].bytes);
+        flush_range_parallel_gpu(tex_list[t].ptr, tex_list[t].bytes);
+    }
+
+    const uint32_t tile_x0 = static_cast<uint32_t>(bmin_x) >> 3;
+    const uint32_t tile_x1 = static_cast<uint32_t>(bmax_x) >> 3;
+    const uint32_t tile_y0 = static_cast<uint32_t>(bmin_y) >> 3;
+    const uint32_t tile_y1 = static_cast<uint32_t>(bmax_y) >> 3;
+    const uint32_t tiles_w = tile_x1 - tile_x0 + 1u;
+    const uint32_t tiles_h = tile_y1 - tile_y0 + 1u;
+
+    const uint32_t bins_x = (dst_w + 63u) >> 6;
+    const uint32_t bins_y = (dst_h + 63u) >> 6;
+    const bool use_bins = (prim_count > 64u) && (bins_x * bins_y <= kMaxCoarseBins);
+
+    uint64_t bin_us = 0u;
+    if (use_bins) {
+        const uint32_t bin_x0 = static_cast<uint32_t>(bmin_x) >> 6;
+        const uint32_t bin_x1 = static_cast<uint32_t>(bmax_x) >> 6;
+        const uint32_t bin_y0 = static_cast<uint32_t>(bmin_y) >> 6;
+        const uint32_t bin_y1 = static_cast<uint32_t>(bmax_y) >> 6;
+        GeBinKernarg bka{};
+        bka.prims = reinterpret_cast<uint64_t>(prims);
+        bka.bin_counts = reinterpret_cast<uint64_t>(arena->ge_bin_counts);
+        bka.bin_prims = reinterpret_cast<uint64_t>(arena->ge_bin_prims);
+        bka.prim_count = prim_count;
+        bka.bins_x = bins_x;
+        bka.bin_x_off = bin_x0;
+        bka.bin_y_off = bin_y0;
+        if (!submit_compute_2d_sync(arena,
+                                    slot_idx_,
+                                    fence_seq_,
+                                    kKernelGeBinCoarse,
+                                    bin_x1 - bin_x0 + 1u,
+                                    bin_y1 - bin_y0 + 1u,
+                                    &bka,
+                                    sizeof(bka),
+                                    bin_us)) {
+            return false;
+        }
+        ++total_dispatches_;
     }
 
     GeRasterKernarg ka{};
@@ -912,21 +997,29 @@ bool Ps5Rdna2Gpu::rasterize_ge_hd_batch(uint32_t* dst_fb,
     ka.zb = reinterpret_cast<uint64_t>(dst_zb);
     ka.prims = reinterpret_cast<uint64_t>(prims);
     ka.cluts = reinterpret_cast<uint64_t>(cluts);
+    ka.bin_counts = reinterpret_cast<uint64_t>(arena->ge_bin_counts);
+    ka.bin_prims = reinterpret_cast<uint64_t>(arena->ge_bin_prims);
     ka.prim_count = prim_count;
     ka.dst_w = dst_w;
     ka.dst_h = dst_h;
     ka.fb_stride = fb_stride;
+    ka.tile_x_off = tile_x0;
+    ka.tile_y_off = tile_y0;
+    ka.bins_x = bins_x;
+    ka.use_bins = use_bins ? 1u : 0u;
 
+    uint64_t rast_us = 0u;
     const bool ok = submit_compute_2d_sync(arena,
                                            slot_idx_,
                                            fence_seq_,
                                            kKernelGeRasterizeHd,
-                                           (dst_w + 7u) / 8u,
-                                           (dst_h + 7u) / 8u,
+                                           tiles_w,
+                                           tiles_h,
                                            &ka,
                                            sizeof(ka),
-                                           last_ge_us_);
+                                           rast_us);
     if (ok) {
+        last_ge_us_ = bin_us + rast_us;
         last_dispatch_us_ = last_ge_us_;
         ++total_dispatches_;
         ++ge_dispatches_;

@@ -807,21 +807,21 @@ void PspGe::resolve_hd_slot_to_vram(core::PspMemory& mem, uint32_t slot) noexcep
         hd_slot_dirty_for_vram_[slot] = false;
         return;
     }
-    if (hd_gpu_sync_fn_) {
-        // Invalidate/flush CPU cache lines before reading GPU-rendered HD color buffer back to 1X VRAM.
-        hd_gpu_sync_fn_(hd_ctx_->color[slot], sizeof(hd_ctx_->color[0]), hd_gpu_user_);
-    }
     const uint32_t fb_off = hd_slot_fb_off_[slot] & 0x001FFFFFu;
     const uint32_t stride = (hd_slot_fb_stride_[slot] >= kScreenWidth) ? hd_slot_fb_stride_[slot] : 512u;
     const uint32_t fmt = hd_slot_pixel_mode_[slot] & 3u;
     const uint32_t bpp = (fmt == 3u) ? 4u : 2u;
-    const uint32_t* const hd_src = hd_ctx_->color[slot];
+    uint32_t* const hd_src = hd_ctx_->color[slot];
 
     for (uint32_t y = 0u; y < kScreenHeight; ++y) {
         const uint32_t hy = std::min<uint32_t>(hd_h_ - 1u, static_cast<uint32_t>(hd_y_edge(static_cast<int32_t>(y))));
         const uint32_t row_off = fb_off + y * stride * bpp;
         if (row_off + kScreenWidth * bpp > core::psp_mem::kVramSize) break;
-        const uint32_t* const src_row = hd_src + hy * kHdWidth;
+        uint32_t* const src_row = hd_src + hy * kHdWidth;
+        if (hd_gpu_sync_fn_) {
+            // Only invalidate the 272 specific sampled rows (~8x less flushing than 33.4 MiB full buffer!).
+            hd_gpu_sync_fn_(src_row, static_cast<size_t>(hd_w_) * sizeof(uint32_t), hd_gpu_user_);
+        }
         uint8_t* const dst_row = vram + row_off;
         if (fmt == 3u) {
             for (uint32_t x = 0u; x < kScreenWidth; ++x) {
@@ -920,13 +920,10 @@ void PspGe::execute_trx_kick(core::PspMemory& mem, uint32_t arg) noexcept {
     }
 
     if (src_hd_slot >= 0) {
-        if (hd_gpu_sync_fn_) {
-            hd_gpu_sync_fn_(hd_ctx_->color[src_hd_slot], sizeof(hd_ctx_->color[0]), hd_gpu_user_);
-        }
         // Source is an active HD framebuffer: box-downsample the HD pixels covering each PSP pixel into guest
         // destination memory (so games doing FB-to-RAM bloom/save copies read the real rendered scene instead of
         // black VRAM!). Exact 2x2 average at 2x; 1x1/1x2/2x2 footprints at 1.5x; passthrough at 1x.
-        const uint32_t* const hd_src = hd_ctx_->color[src_hd_slot];
+        uint32_t* const hd_src = hd_ctx_->color[src_hd_slot];
         const uint32_t fmt = (bpp == 4u) ? 3u : (pixel_mode_ & 3u);
         const uint32_t copy_w = std::min(trx_w_, (trx_src_x_ < kScreenWidth) ? (kScreenWidth - trx_src_x_) : 0u);
         const uint32_t copy_h = std::min(trx_h_, (trx_src_y_ < kScreenHeight) ? (kScreenHeight - trx_src_y_) : 0u);
@@ -936,6 +933,10 @@ void PspGe::execute_trx_kick(core::PspMemory& mem, uint32_t arg) noexcept {
         const uint32_t hsy0 = static_cast<uint32_t>(hd_y_edge(sy0));
         const uint32_t hsw = static_cast<uint32_t>(hd_x_edge(sx0 + static_cast<int32_t>(copy_w))) - hsx0;
         const uint32_t hsh = static_cast<uint32_t>(hd_y_edge(sy0 + static_cast<int32_t>(copy_h))) - hsy0;
+        if (hd_gpu_sync_fn_ && hsh > 0u) {
+            // Only flush the exact TRXKICK source row band instead of the entire 33.4 MiB 4K buffer!
+            hd_gpu_sync_fn_(hd_src + hsy0 * kHdWidth, static_cast<size_t>(hsh) * kHdWidth * sizeof(uint32_t), hd_gpu_user_);
+        }
 
         // Lossless HD save cache for small FB-to-RAM save/restore blocks (e.g., 64x64 bloom scratch save).
         if (dst_hd_slot < 0 && trx_dst_x_ == 0u && trx_dst_y_ == 0u &&
@@ -1009,8 +1010,8 @@ void PspGe::execute_trx_kick(core::PspMemory& mem, uint32_t arg) noexcept {
                 std::memmove(d, hd_src + (hsy0 + sr) * kHdWidth + hsx0, cw * sizeof(uint32_t));
                 for (uint32_t x = cw; x < hdw; ++x) d[x] = d[cw - 1u];
             }
-            if (hd_gpu_sync_fn_) {
-                hd_gpu_sync_fn_(hd_ctx_->color[dst_hd_slot], sizeof(hd_ctx_->color[0]), hd_gpu_user_);
+            if (hd_gpu_sync_fn_ && hdh > 0u) {
+                hd_gpu_sync_fn_(hd_dst + hdy0 * kHdWidth, static_cast<size_t>(hdh) * kHdWidth * sizeof(uint32_t), hd_gpu_user_);
             }
         }
         return;
@@ -1073,7 +1074,11 @@ void PspGe::execute_trx_kick(core::PspMemory& mem, uint32_t arg) noexcept {
             }
         }
         if (hd_gpu_sync_fn_) {
-            hd_gpu_sync_fn_(hd_ctx_->color[dst_hd_slot], sizeof(hd_ctx_->color[0]), hd_gpu_user_);
+            const uint32_t hdy0 = static_cast<uint32_t>(hd_y_edge(static_cast<int32_t>(trx_dst_y_)));
+            const uint32_t hdh = static_cast<uint32_t>(hd_y_edge(static_cast<int32_t>(y_end))) - hdy0;
+            if (hdh > 0u) {
+                hd_gpu_sync_fn_(hd_col + hdy0 * kHdWidth, static_cast<size_t>(hdh) * kHdWidth * sizeof(uint32_t), hd_gpu_user_);
+            }
         }
     }
 }

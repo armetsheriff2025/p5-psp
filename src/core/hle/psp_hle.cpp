@@ -673,6 +673,7 @@ bool PspHleKernel::run_frame(core::PspMemory& mem,
 
     uint32_t executed = 0u;
     frame_start_cycles_ = cpu.state().cycles;
+    vblank_waited_this_frame_ = false;
     yield_requested_ = false;
     active_cpu_ = &cpu;
     while (executed < max_cycles_per_frame && !exit_requested_) {
@@ -855,7 +856,7 @@ uint32_t PspHleKernel::submit_audio_channel(core::PspMemory& mem,
         threads_[current_thread_idx_].wakeup_vblank = display_.vblank_count + sleep_vblanks;
         yield_requested_ = true;
     }
-    return 0u;
+    return n;
 }
 
 void PspHleKernel::flush_audio_frame() noexcept {
@@ -1039,9 +1040,10 @@ bool PspHleKernel::dispatch_nid(core::AllegrexState& st,
                 // to true before flipping, so they never double-wait.
                 if (a0 != 0u) {
                     auto& cur = threads_[current_thread_idx_];
-                    if (cur.waited_vblank_since_setbuf) {
+                    if (cur.waited_vblank_since_setbuf || vblank_waited_this_frame_) {
                         cur.waited_vblank_since_setbuf = false;
                     } else {
+                        vblank_waited_this_frame_ = true;
                         cur.status = ThreadStatus::WaitingVblank;
                         yield_requested_ = true;
                     }
@@ -1059,6 +1061,7 @@ bool PspHleKernel::dispatch_nid(core::AllegrexState& st,
             case 0x46F186C3u:  // sceDisplayWaitVblankStartCB
             case 0x36CDFADEu:  // sceDisplayWaitVblank
             case 0x8EB9EC49u:  // sceDisplayWaitVblankCB
+                vblank_waited_this_frame_ = true;
                 threads_[current_thread_idx_].waited_vblank_since_setbuf = true;
                 threads_[current_thread_idx_].status = ThreadStatus::WaitingVblank;
                 yield_requested_ = true;
@@ -1326,10 +1329,46 @@ bool PspHleKernel::dispatch_nid(core::AllegrexState& st,
                 return true;
             case 0xCEADEB47u:  // sceKernelDelayThread(usec)
             case 0x68DA9E36u: {  // sceKernelDelayThreadCB(usec)
-                const uint64_t frames = (static_cast<uint64_t>(a0) + 16666u) / 16667u;
-                threads_[current_thread_idx_].status = ThreadStatus::WaitingDelay;
-                threads_[current_thread_idx_].wakeup_vblank = display_.vblank_count + (frames > 0u ? frames : 1u);
-                yield_requested_ = true;
+                if (a0 < 8000u) {
+                    // Sub-half-frame micro-sleep (e.g. 100-5000 us in streaming/loading loops):
+                    // never burn a full 16.67 ms VBlank! Yield cleanly to other Ready threads or
+                    // advance intra-frame cycle clock so sceKernelGetSystemTimeLow progresses smoothly.
+                    bool other_ready = false;
+                    for (size_t i = 0u; i < kMaxThreads; ++i) {
+                        if (i != current_thread_idx_ && threads_[i].status == ThreadStatus::Ready) {
+                            other_ready = true;
+                            break;
+                        }
+                    }
+                    st.cycles += std::max<uint64_t>(static_cast<uint64_t>(a0) * 222ULL, 2000ULL);
+                    if (other_ready) {
+                        threads_[current_thread_idx_].status = ThreadStatus::Ready;
+                        yield_requested_ = true;
+                    }
+                } else {
+                    const uint64_t frames = (static_cast<uint64_t>(a0) + 8333u) / 16667u;
+                    threads_[current_thread_idx_].status = ThreadStatus::WaitingDelay;
+                    threads_[current_thread_idx_].wakeup_vblank = display_.vblank_count + (frames > 0u ? frames : 1u);
+                    yield_requested_ = true;
+                }
+                st.set_reg(2u, 0u);
+                return true;
+            }
+            case 0xFCCFAD26u:  // sceKernelCancelWakeupThread(thid)
+                st.set_reg(2u, 0u);
+                return true;
+            case 0x110DEC9Au: {  // sceKernelUSec2SysClock(usec, SceKernelSysClock* clock)
+                if (a1 != 0u && mem.is_valid_range(a1, 8u)) {
+                    mem.write32(a1 + 0u, a0);
+                    mem.write32(a1 + 4u, 0u);
+                }
+                st.set_reg(2u, 0u);
+                return true;
+            }
+            case 0xE1619D7Cu: {  // sceKernelSysClock2USecWide(clock_lo, clock_hi, sec_out, usec_out)
+                const uint64_t us = static_cast<uint64_t>(a0) | (static_cast<uint64_t>(a1) << 32);
+                if (a2 != 0u && mem.is_valid_range(a2, 4u)) mem.write32(a2, static_cast<uint32_t>(us / 1000000ULL));
+                if (a3 != 0u && mem.is_valid_range(a3, 4u)) mem.write32(a3, static_cast<uint32_t>(us % 1000000ULL));
                 st.set_reg(2u, 0u);
                 return true;
             }
@@ -2707,6 +2746,21 @@ bool PspHleKernel::dispatch_nid(core::AllegrexState& st,
                 st.set_reg(2u, x);
                 return true;
             }
+            case 0x37FB5C42u:  // sceKernelGetGPI
+            case 0x6AD345D7u:  // sceKernelSetGPO
+                st.set_reg(2u, 0u);
+                return true;
+        }
+    }
+
+    if (std::strcmp(lib, "InterruptManager") == 0) {
+        switch (nid) {
+            case 0xCA04A2B9u:  // sceKernelRegisterSubIntrHandler
+            case 0xD61E6961u:  // sceKernelReleaseSubIntrHandler
+            case 0xFB8E22ECu:  // sceKernelEnableSubIntr
+            case 0x8A389411u:  // sceKernelDisableSubIntr
+                st.set_reg(2u, 0u);
+                return true;
         }
     }
 
@@ -2886,6 +2940,7 @@ bool PspHleKernel::dispatch_nid(core::AllegrexState& st,
             case 0x843FBF43u:  // scePowerSetCpuClockFrequency
             case 0xB8D7B3FBu:  // scePowerSetBusClockFrequency
             case 0x469989ADu:  // scePower_469989ad (clock/power config)
+            case 0x1E490401u:  // scePowerIsBatteryCharging / low-battery query
                 st.set_reg(2u, 0u);
                 return true;
             case 0x2085D15Du:  // scePowerGetBatteryLifePercent

@@ -422,6 +422,7 @@ private:
     uint16_t adhoc_pdp_ports_[8]{};
     uint32_t last_frame_cycles_ = 0u;
     uint64_t frame_start_cycles_ = 0u;
+    bool vblank_waited_this_frame_ = false;
     uint64_t total_cycles_ = 0u;
 };
 

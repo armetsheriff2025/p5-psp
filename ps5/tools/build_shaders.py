@@ -17,6 +17,7 @@ KERNELS = [
     ("ui_blur_v", 8, 8, 1),
     ("blit_linear_to_ps5_tiled", 8, 8, 1),
     ("psp_present_upscale_tiled", 8, 8, 1),
+    ("ge_bin_coarse_tiles", 64, 1, 1),
     ("ge_rasterize_hd_tiles", 8, 8, 1),
 ]
 

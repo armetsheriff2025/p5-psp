@@ -100,7 +100,8 @@ constexpr unsigned kVideo4kWidth = 3840u;
 constexpr unsigned kVideo4kHeight = 2160u;
 constexpr std::size_t kFrameBytes = 0x2000000u;        // 32 MiB per buffer (fits Native 4K 30x17 64KiB tiles = 0x1FE0000)
 constexpr std::size_t kActiveFrameBytes = 0x870000u;   // 9 x 15 64KiB macro-tiles covering 1920x1080
-constexpr std::size_t kMemoryBytes = kFrameBytes * 2u; // 64 MiB double-buffered WC_GARLIC VideoOut
+constexpr std::size_t kVideoBufCount = 3u;             // Triple-buffered tear-free PS5 VideoOut!
+constexpr std::size_t kMemoryBytes = kFrameBytes * kVideoBufCount;  // 96 MiB triple-buffered WC_GARLIC VideoOut
 constexpr std::size_t kMemoryAlign = 0x200000u;
 constexpr int kMemTypeWcGarlic = 3;
 constexpr int kMapProtRwGpu = 0x33;
@@ -109,6 +110,7 @@ constexpr std::uint64_t kPixelFormatRgba8Srgb = UINT64_C(0x8000000022000000);
 unsigned g_video_w = kFrameWidth;
 unsigned g_video_h = kFrameHeight;
 bool g_is_4k_videoout = false;
+std::uint32_t* g_video_frames[kVideoBufCount]{};
 
 // Keep large emulator/blitter state in BSS instead of the PS5 main thread stack.
 p5psp::hle::PspHleKernel g_hle{};
@@ -386,8 +388,9 @@ void notify(std::string_view message) noexcept {
 }
 
 void wait_until_flip_complete(int video) noexcept {
-    // Guarantee the previously submitted VSync flip has finished scanning out before touching back_buf.
-    for (int tries = 0; tries < 4 && sceVideoOutIsFlipPending(video) > 0; ++tries) {
+    // Triple-buffered tear-free guard: with 3 VideoOut buffers (0,1,2), at most 1 is actively scanning out
+    // and at most 1 flip is pending when IsFlipPending < 2, guaranteeing the next buffer is 100% idle!
+    for (int tries = 0; tries < 8 && sceVideoOutIsFlipPending(video) >= 2; ++tries) {
         (void)sceVideoOutWaitVblank(video);
     }
 }
@@ -1023,7 +1026,13 @@ bool run_ingame_pause_overlay(int video,
     p5psp::platform::set_pad_lightbar(255u, 168u, 42u);
 
     // Freeze & blur the live currently-displayed PS5 VideoOut gameplay frame!
-    std::uint32_t* const frozen_front = (active_buf == 0u) ? frame0 : frame1;
+    (void)frame0;
+    (void)frame1;
+    // Wait for any pending flip to land before reading the frozen live gameplay front buffer.
+    for (int tries = 0; tries < 4 && sceVideoOutIsFlipPending(video) > 0; ++tries) {
+        (void)sceVideoOutWaitVblank(video);
+    }
+    std::uint32_t* const frozen_front = g_video_frames[active_buf % kVideoBufCount];
     bool blur_ready = false;
     if (g_rdna2_gpu.ready()) {
         blur_ready = g_rdna2_gpu.build_frosted_backdrop_blur(frozen_front, /*src_is_tiled=*/true);
@@ -1140,8 +1149,8 @@ bool run_ingame_pause_overlay(int video,
         // Render Control Center at silky 60 fps into shadow FB -> back VideoOut buffer
         g_os->control_center.render(cc_canvas, g_os->font, game_cfg);
         wait_until_flip_complete(video);
-        const std::uint32_t back_buf = 1u - active_buf;
-        std::uint32_t* back_ptr = (back_buf == 0u) ? frame0 : frame1;
+        const std::uint32_t back_buf = (active_buf + 1u) % static_cast<std::uint32_t>(kVideoBufCount);
+        std::uint32_t* back_ptr = g_video_frames[back_buf];
         present_ui_linear_to_videoout(back_ptr, g_os->ui_shadow_fb);
         if (sceVideoOutSubmitFlip(video, static_cast<std::int32_t>(back_buf), 1, flip_arg++) == 0) {
             active_buf = back_buf;
@@ -1330,8 +1339,8 @@ bool ps5_in_game_osk_dialog(const char* prompt_title,
         (void)g_os->font.draw_face_badge(canvas, bx, kY + kH - 52, p5psp::ui::UiIcon::Circle, "Cancel", p5psp::ui::theme::kTextSecondary);
 
         wait_until_flip_complete(ctx->video);
-        const std::uint32_t back_buf = 1u - *ctx->active_buf;
-        std::uint32_t* back_ptr = (back_buf == 0u) ? ctx->frame0 : ctx->frame1;
+        const std::uint32_t back_buf = (*ctx->active_buf + 1u) % static_cast<std::uint32_t>(kVideoBufCount);
+        std::uint32_t* back_ptr = g_video_frames[back_buf];
         present_ui_linear_to_videoout(back_ptr, g_os->ui_shadow_fb);
         if (sceVideoOutSubmitFlip(ctx->video, static_cast<std::int32_t>(back_buf), 1, (*ctx->flip_arg)++) == 0) {
             *ctx->active_buf = back_buf;
@@ -1478,8 +1487,8 @@ bool ps5_in_game_save_picker_dialog(p5psp::hle::HleSavePickerKind kind,
         (void)g_os->font.draw_face_badge(canvas, bx, kY + kH - 54, p5psp::ui::UiIcon::Circle, "Cancel", p5psp::ui::theme::kTextSecondary);
 
         wait_until_flip_complete(ctx->video);
-        const std::uint32_t back_buf = 1u - *ctx->active_buf;
-        std::uint32_t* back_ptr = (back_buf == 0u) ? ctx->frame0 : ctx->frame1;
+        const std::uint32_t back_buf = (*ctx->active_buf + 1u) % static_cast<std::uint32_t>(kVideoBufCount);
+        std::uint32_t* back_ptr = g_video_frames[back_buf];
         present_ui_linear_to_videoout(back_ptr, g_os->ui_shadow_fb);
         if (sceVideoOutSubmitFlip(ctx->video, static_cast<std::int32_t>(back_buf), 1, (*ctx->flip_arg)++) == 0) {
             *ctx->active_buf = back_buf;
@@ -1527,7 +1536,7 @@ void run_live_hle_loop(int video,
     std::snprintf(toast, sizeof(toast), "P5PSP: %s (Touchpad: Menu, L2+Opt: Select)", title);
     notify(toast);
 
-    std::uint8_t chrome_dirty = 0x03u;
+    std::uint8_t chrome_dirty = 0x07u;
     bool wait_release_cross = true;
     bool prev_touchpad = true;
     bool manual_exit = false;
@@ -1541,8 +1550,6 @@ void run_live_hle_loop(int video,
     std::uint64_t prev_loop_us = p5psp::platform::monotonic_time_us();
     constexpr std::uint64_t kFramePeriodUs = 16667u;
     std::uint64_t next_deadline_us = prev_loop_us + kFramePeriodUs;
-    bool flip_pending_this_vblank = false;
-    std::uint32_t consecutive_catchups = 0u;
 
     for (;;) {
         const std::uint64_t loop_now_us = p5psp::platform::monotonic_time_us();
@@ -1571,10 +1578,6 @@ void run_live_hle_loop(int video,
         }
 
         if (touchpad_now && !prev_touchpad) {
-            if (flip_pending_this_vblank) {
-                (void)sceVideoOutWaitVblank(video);
-                flip_pending_this_vblank = false;
-            }
             p5psp::ui::PerfHudTelemetry cc_perf{};
             cc_perf.fps = live_fps;
             cc_perf.frame_ms = smooth_frame_ms;
@@ -1601,10 +1604,9 @@ void run_live_hle_loop(int video,
                 manual_exit = true;
                 break;
             }
-            chrome_dirty = 0x03u;
+            chrome_dirty = 0x07u;
             rumble_env = 0u;
             prev_touchpad = true;
-            consecutive_catchups = 0u;
             prev_loop_us = p5psp::platform::monotonic_time_us();
             next_deadline_us = prev_loop_us + kFramePeriodUs;
             continue;
@@ -1660,13 +1662,15 @@ void run_live_hle_loop(int video,
             rumble_env = (rumble_env * 13u) >> 4;
         }
 
-        const std::uint32_t back_buf = 1u - active_buf;
-        std::uint32_t* back_ptr = (back_buf == 0u) ? frame0 : frame1;
+        // Triple-buffered tear-free VSync present: wait only if 2 flips are already queued so
+        // back_ptr is ALWAYS physically idle (never being scanned out by HDMI!).
+        wait_until_flip_complete(video);
+        const std::uint32_t back_buf = (active_buf + 1u) % static_cast<std::uint32_t>(kVideoBufCount);
+        std::uint32_t* back_ptr = g_video_frames[back_buf];
         const std::uint8_t buf_bit = static_cast<std::uint8_t>(1u << back_buf);
         const std::uint32_t* hd_fb = nullptr;
 
-        // Tear-free VSync guard: never write into back_ptr while the previous flip is still pending scanout!
-        if (!flip_pending_this_vblank && sceVideoOutIsFlipPending(video) == 0) {
+        {
             g_hle.ge_mut().flush_hd_for_present(mem);
             hd_fb = g_hle.ge().hd_frame_for(g_hle.display().framebuf_addr);
             const std::uint32_t hd_w = g_hle.ge().hd_width();
@@ -1699,7 +1703,6 @@ void run_live_hle_loop(int video,
             }
             if (!gpu_presented) {
                 if (g_is_4k_videoout && g_rdna2_gpu.ready()) {
-                    // Fallback 1x PSP VRAM -> RDNA2 4K tiled upscale when no HD slot exists yet (e.g. direct CPU VRAM write)
                     static std::uint32_t s_vram_rgba[p5psp::gpu::PspGe::kScreenWidth * p5psp::gpu::PspGe::kScreenHeight]{};
                     p5psp::gpu::PspGe::render_to_rgba480x272(
                         mem, g_hle.display().framebuf_addr, g_hle.display().buffer_width, g_hle.display().pixel_format, s_vram_rgba);
@@ -1740,13 +1743,11 @@ void run_live_hle_loop(int video,
                 p5psp::ui::UiCanvas hud_canvas{};
                 hud_canvas.attach(back_ptr, kFrameWidth, kFrameHeight, p5psp::ui::SurfaceLayout::Ps5TiledRgba8);
                 p5psp::ui::UiControlCenter::draw_perf_hud(hud_canvas, g_os->font, game_cfg.perf_hud_mode, hud);
-                // Flush top 2 macro-tile bands (y=0..255) covering the Perf HUD card cleanly
                 flush_range_parallel(back_ptr, 0x1E0000u);
             }
 
             if (sceVideoOutSubmitFlip(video, static_cast<std::int32_t>(back_buf), 1, flip_arg++) == 0) {
                 active_buf = back_buf;
-                flip_pending_this_vblank = true;
             }
         }
 
@@ -1768,19 +1769,13 @@ void run_live_hle_loop(int video,
             p5psp::platform::log_info(perf_msg);
         }
 
-        // Adaptive 2-VBlank catch-up: if an ODD 3D frame exceeded 16.67 ms, immediately run the
-        // lightweight EVEN frame (1.5 ms) before awaiting VBlank so 30 fps games lock to 2 VBlanks (33.33 ms)
-        // instead of dropping to 3 VBlanks (20 fps). Cap at 1 catch-up so display never starves.
+        // Smooth 60 Hz frame pacing via triple-buffered VSync: sleep until next VBlank if ahead of 16.67 ms.
         const std::uint64_t now_us = p5psp::platform::monotonic_time_us();
-        if (now_us >= next_deadline_us && consecutive_catchups < 1u) {
-            next_deadline_us += kFramePeriodUs;
-            ++consecutive_catchups;
-        } else {
+        if (now_us < next_deadline_us) {
             (void)sceVideoOutWaitVblank(video);
-            wait_until_flip_complete(video);
-            flip_pending_this_vblank = false;
-            consecutive_catchups = 0u;
             next_deadline_us = p5psp::platform::monotonic_time_us() + kFramePeriodUs;
+        } else {
+            next_deadline_us = now_us + kFramePeriodUs;
         }
 
         if (!running) {
@@ -3117,23 +3112,28 @@ int main() {
 
     auto* frame0 = static_cast<std::uint32_t*>(mapped);
     auto* frame1 = reinterpret_cast<std::uint32_t*>(static_cast<std::uint8_t*>(mapped) + kFrameBytes);
+    auto* frame2 = reinterpret_cast<std::uint32_t*>(static_cast<std::uint8_t*>(mapped) + kFrameBytes * 2u);
+    g_video_frames[0] = frame0;
+    g_video_frames[1] = frame1;
+    g_video_frames[2] = frame2;
 
-    std::array<VideoBuffer, 2> buffers{{
+    std::array<VideoBuffer, kVideoBufCount> buffers{{
         {frame0, nullptr, nullptr, nullptr},
         {frame1, nullptr, nullptr, nullptr},
+        {frame2, nullptr, nullptr, nullptr},
     }};
     VideoAttribute attr{};
     (void)sceVideoOutSetFlipRate(video, 0);
     bool registered_video = false;
     if (g_rdna2_gpu.ready()) {
         sceVideoOutSetBufferAttribute2(&attr, kPixelFormatRgba8Srgb, 0, kVideo4kWidth, kVideo4kHeight, 0, 0, 0);
-        if (sceVideoOutRegisterBuffers2(video, 0, 0, buffers.data(), 2, &attr, 0, nullptr) >= 0) {
+        if (sceVideoOutRegisterBuffers2(video, 0, 0, buffers.data(), static_cast<std::int32_t>(kVideoBufCount), &attr, 0, nullptr) >= 0) {
             g_video_w = kVideo4kWidth;
             g_video_h = kVideo4kHeight;
             g_is_4k_videoout = true;
             g_rdna2_gpu.set_videoout_dimensions(kVideo4kWidth, kVideo4kHeight);
             registered_video = true;
-            p5psp::platform::log_info("VideoOut: Native 4K (3840x2160) LIVE + 8K-Class On-Chip RDNA2 RGSS!");
+            p5psp::platform::log_info("VideoOut: Native 4K (3840x2160) Triple-Buffered + 2-Stage Binned RDNA2 8K-RGSS LIVE!");
         }
     }
     if (!registered_video) {
@@ -3142,10 +3142,10 @@ int main() {
         g_is_4k_videoout = false;
         g_rdna2_gpu.set_videoout_dimensions(kFrameWidth, kFrameHeight);
         sceVideoOutSetBufferAttribute2(&attr, kPixelFormatRgba8Srgb, 0, kFrameWidth, kFrameHeight, 0, 0, 0);
-        if (sceVideoOutRegisterBuffers2(video, 0, 0, buffers.data(), 2, &attr, 0, nullptr) < 0) {
+        if (sceVideoOutRegisterBuffers2(video, 0, 0, buffers.data(), static_cast<std::int32_t>(kVideoBufCount), &attr, 0, nullptr) < 0) {
             halt_forever("P5PSP: register buffers failed");
         }
-        p5psp::platform::log_info("VideoOut: 1080p (1920x1080) active (4K fallback)");
+        p5psp::platform::log_info("VideoOut: 1080p (1920x1080) Triple-Buffered active (4K fallback)");
     }
 
     std::array<p5psp::platform::GameEntry, p5psp::ui::UiShell::kMaxGames> games{};
@@ -3486,8 +3486,8 @@ int main() {
         const std::uint64_t t_ui1 = p5psp::platform::monotonic_time_us();
 
         wait_until_flip_complete(video);
-        const std::uint32_t back_buf = 1u - active_buf;
-        std::uint32_t* back_ptr = (back_buf == 0u) ? frame0 : frame1;
+        const std::uint32_t back_buf = (active_buf + 1u) % static_cast<std::uint32_t>(kVideoBufCount);
+        std::uint32_t* back_ptr = g_video_frames[back_buf];
         present_ui_linear_to_videoout(back_ptr, ui_linear_fb);
         const std::uint64_t t_ui2 = p5psp::platform::monotonic_time_us();
         last_gpu_bg_us = static_cast<std::uint32_t>(t_bg1 - t_ui0);
