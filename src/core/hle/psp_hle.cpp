@@ -267,6 +267,7 @@ void PspHleKernel::reset(core::PspMemory& mem) noexcept {
     threads_.fill(HleThread{});
     syncs_.fill(SyncObject{});
     fpls_.fill(FplPool{});
+    vpls_.fill(VplPool{});
     io_cwd_[0] = '\0';
     for (auto& f : files_) {
         if (f.used && f.is_host_file) {
@@ -282,6 +283,7 @@ void PspHleKernel::reset(core::PspMemory& mem) noexcept {
     audio_frames_emitted_ = 0u;
     current_thread_idx_ = 0u;
     next_uid_ = 0x100;
+    heap_base_ = 0x08A00000u;
     heap_cursor_ = 0x08A00000u;
     const uint32_t ram_top = 0x08000000u + mem.main_ram_size();
     heap_limit_ = ram_top - 0x00400000u;
@@ -308,6 +310,7 @@ void PspHleKernel::reset(core::PspMemory& mem) noexcept {
     ge_active_cbid_ = -1;
     ge_active_open_ = false;
     ge_callbacks_.fill(GeCallbackEntry{});
+    sub_intrs_.fill(SubIntrHandler{});
     in_callback_ = false;
     callback_done_ = false;
     std::memset(npdrm_licensee_key_, 0, sizeof(npdrm_licensee_key_));
@@ -402,12 +405,34 @@ uint32_t PspHleKernel::alloc_user_mem(const core::PspMemory& mem, uint32_t size,
     if (size == 0u) {
         size = 16u;
     }
-    const uint32_t aligned = align_up_u32(heap_cursor_, align);
-    if (aligned > heap_limit_ || size > heap_limit_ - aligned) {
-        return 0u;
+    if (align < 64u) {
+        align = 64u;
     }
-    heap_cursor_ = aligned + align_up_u32(size, 64u);
-    return aligned;
+    const uint32_t aligned = align_up_u32(heap_cursor_, align);
+    if (aligned <= heap_limit_ && size <= heap_limit_ - aligned) {
+        heap_cursor_ = aligned + align_up_u32(size, 64u);
+        return aligned;
+    }
+    // Fallback: first-fit scan across gaps left by freed partition blocks.
+    const uint32_t req = align_up_u32(size, 64u);
+    uint32_t cand = align_up_u32(heap_base_, align);
+    for (uint32_t tries = 0u; tries <= kMaxMemBlocks && cand <= heap_limit_ && req <= heap_limit_ - cand; ++tries) {
+        bool overlap = false;
+        uint32_t next_cand = cand;
+        for (const auto& blk : mem_blocks_) {
+            if (!blk.used) continue;
+            const uint32_t bend = blk.addr + align_up_u32(blk.size, 64u);
+            if (cand < bend && cand + req > blk.addr) {
+                overlap = true;
+                if (bend > next_cand) next_cand = bend;
+            }
+        }
+        if (!overlap) {
+            return cand;
+        }
+        cand = align_up_u32(next_cand, align);
+    }
+    return 0u;
 }
 
 bool PspHleKernel::start_program(core::PspMemory& mem,
@@ -423,6 +448,7 @@ bool PspHleKernel::start_program(core::PspMemory& mem,
     if (min_heap > heap_cursor_ && min_heap < heap_limit_) {
         heap_cursor_ = min_heap;
     }
+    heap_base_ = heap_cursor_;
 
     // Bind every imported (library, nid) slot and write `[jr $ra; syscall (kSyscallBase + slot)]`.
     for (uint32_t li = 0u; li < elf_info.library_count; ++li) {
@@ -619,6 +645,35 @@ void PspHleKernel::wake_mbx_waiters(core::PspMemory& mem, int32_t mbx_uid) noexc
     }
 }
 
+void PspHleKernel::wake_mutex_waiters(int32_t mutex_uid) noexcept {
+    SyncObject* mtx = nullptr;
+    for (auto& s : syncs_) {
+        if (s.used && s.uid == mutex_uid) {
+            mtx = &s;
+            break;
+        }
+    }
+    if (!mtx || mtx->count > 0) {
+        return;
+    }
+    for (auto& th : threads_) {
+        if (th.status == ThreadStatus::WaitingMutex && th.wait_uid == mutex_uid) {
+            const int32_t need = static_cast<int32_t>(th.wait_param0);
+            mtx->count = (need > 0) ? need : 1;
+            mtx->max_count = th.uid;  // owner thread UID
+            th.saved_state.set_reg(2u, 0u);
+            th.status = ThreadStatus::Ready;
+            th.wait_uid = 0;
+            if (th.priority < threads_[current_thread_idx_].priority &&
+                threads_[current_thread_idx_].status == ThreadStatus::Running) {
+                threads_[current_thread_idx_].status = ThreadStatus::Ready;
+                yield_requested_ = true;
+            }
+            break;
+        }
+    }
+}
+
 void PspHleKernel::wake_thread_end_waiters(int32_t finished_uid) noexcept {
     for (auto& th : threads_) {
         if (th.status == ThreadStatus::WaitingThreadEnd && th.wait_uid == finished_uid) {
@@ -647,6 +702,7 @@ bool PspHleKernel::run_frame(core::PspMemory& mem,
         } else if ((t.status == ThreadStatus::WaitingSema ||
                     t.status == ThreadStatus::WaitingEventFlag ||
                     t.status == ThreadStatus::WaitingMbx ||
+                    t.status == ThreadStatus::WaitingMutex ||
                     t.status == ThreadStatus::WaitingThreadEnd) &&
                    t.wakeup_vblank != 0u && display_.vblank_count >= t.wakeup_vblank) {
             if (t.wait_timeout_ptr != 0u && mem.is_valid_range(t.wait_timeout_ptr, 4u)) {
@@ -665,6 +721,21 @@ bool PspHleKernel::run_frame(core::PspMemory& mem,
         save_current_thread(cpu.state());
         threads_[current_thread_idx_].status = ThreadStatus::Ready;
     }
+
+    // Fire registered & enabled PSP_VBLANK_INT (30) sub-interrupt handlers before selecting the Ready thread,
+    // using a dedicated top-of-RAM interrupt stack and each handler's captured $gp so worker stacks never overflow!
+    active_cpu_ = &cpu;
+    for (const auto& h : sub_intrs_) {
+        if (h.used && h.enabled && h.intrno == 30 && h.handler_pc != 0u) {
+            const core::AllegrexState orig_st = cpu.state();
+            cpu.state().set_reg(28u, h.gp);
+            cpu.state().set_reg(29u, 0x08000000u + mem.main_ram_size() - 0x400u);
+            invoke_guest_callback(cpu.state(), mem, h.handler_pc, static_cast<uint32_t>(h.subno), h.arg);
+            cpu.state() = orig_st;
+        }
+    }
+    active_cpu_ = nullptr;
+
     if (!switch_to_next_ready_thread(cpu.state())) {
         last_frame_cycles_ = 0u;
         flush_audio_frame();
@@ -1190,7 +1261,11 @@ bool PspHleKernel::dispatch_nid(core::AllegrexState& st,
             case 0xB6D61D02u: {  // sceKernelFreePartitionMemory(uid)
                 for (auto& blk : mem_blocks_) {
                     if (blk.used && blk.uid == static_cast<int32_t>(a0)) {
+                        const uint32_t blk_end = blk.addr + align_up_u32(blk.size, 64u);
                         blk.used = false;
+                        if (blk_end == heap_cursor_) {
+                            heap_cursor_ = blk.addr;
+                        }
                         st.set_reg(2u, 0u);
                         return true;
                     }
@@ -1329,29 +1404,16 @@ bool PspHleKernel::dispatch_nid(core::AllegrexState& st,
                 return true;
             case 0xCEADEB47u:  // sceKernelDelayThread(usec)
             case 0x68DA9E36u: {  // sceKernelDelayThreadCB(usec)
-                if (a0 < 8000u) {
-                    // Sub-half-frame micro-sleep (e.g. 100-5000 us in streaming/loading loops):
-                    // never burn a full 16.67 ms VBlank! Yield cleanly to other Ready threads or
-                    // advance intra-frame cycle clock so sceKernelGetSystemTimeLow progresses smoothly.
-                    bool other_ready = false;
-                    for (size_t i = 0u; i < kMaxThreads; ++i) {
-                        if (i != current_thread_idx_ && threads_[i].status == ThreadStatus::Ready) {
-                            other_ready = true;
-                            break;
-                        }
-                    }
-                    st.cycles += std::max<uint64_t>(static_cast<uint64_t>(a0) * 222ULL, 2000ULL);
-                    if (other_ready) {
-                        threads_[current_thread_idx_].status = ThreadStatus::Ready;
-                        yield_requested_ = true;
-                    }
-                } else {
-                    const uint64_t frames = (static_cast<uint64_t>(a0) + 8333u) / 16667u;
-                    threads_[current_thread_idx_].status = ThreadStatus::WaitingDelay;
-                    threads_[current_thread_idx_].wakeup_vblank = display_.vblank_count + (frames > 0u ? frames : 1u);
-                    yield_requested_ = true;
-                }
+                const uint64_t frames = (static_cast<uint64_t>(a0) + 8333u) / 16667u;
+                threads_[current_thread_idx_].status = ThreadStatus::WaitingDelay;
+                threads_[current_thread_idx_].wakeup_vblank = display_.vblank_count + (frames > 0u ? frames : 1u);
+                yield_requested_ = true;
                 st.set_reg(2u, 0u);
+                return true;
+            }
+            case 0xC8CD158Cu: {  // sceKernelUSec2SysClockWide(usec) -> u64 (v0=lo, v1=hi)
+                st.set_reg(2u, a0);
+                st.set_reg(3u, 0u);
                 return true;
             }
             case 0xFCCFAD26u:  // sceKernelCancelWakeupThread(thid)
@@ -1767,6 +1829,270 @@ bool PspHleKernel::dispatch_nid(core::AllegrexState& st,
             case 0x60107536u: {  // sceKernelDeleteLwMutex(workarea)
                 if (a0 != 0u && mem.is_valid_range(a0, 32u)) {
                     for (uint32_t off = 0u; off < 32u; off += 4u) mem.write32(a0 + off, 0u);
+                }
+                st.set_reg(2u, 0u);
+                return true;
+            }
+            case 0xB7D098C6u: {  // sceKernelCreateMutex(name, attr, initCount, opt)
+                for (auto& s : syncs_) {
+                    if (!s.used) {
+                        s = SyncObject{};
+                        s.used = true;
+                        s.uid = next_uid_++;
+                        s.attr = a1;
+                        s.init_count = static_cast<int32_t>(a2);
+                        s.count = static_cast<int32_t>(a2);
+                        s.max_count = (s.count > 0) ? threads_[current_thread_idx_].uid : 0;
+                        read_guest_cstr(mem, a0, s.name, sizeof(s.name));
+                        st.set_reg(2u, static_cast<uint32_t>(s.uid));
+                        return true;
+                    }
+                }
+                st.set_reg(2u, kPspErrNoFreeMem);
+                return true;
+            }
+            case 0xF8170FBEu: {  // sceKernelDeleteMutex(uid)
+                for (auto& s : syncs_) {
+                    if (s.used && s.uid == static_cast<int32_t>(a0)) {
+                        s.used = false;
+                        s.count = 0;
+                        s.max_count = 0;
+                        st.set_reg(2u, 0u);
+                        return true;
+                    }
+                }
+                st.set_reg(2u, kPspErrInvalidUid);
+                return true;
+            }
+            case 0xB011B11Fu:  // sceKernelLockMutex(uid, count, timeout)
+            case 0x5BF4DD27u:  // sceKernelLockMutexCB(uid, count, timeout)
+            case 0x0DDCD2C9u: {  // sceKernelTryLockMutex(uid, count)
+                const int32_t req = (static_cast<int32_t>(a1) > 0) ? static_cast<int32_t>(a1) : 1;
+                const int32_t cur_uid = threads_[current_thread_idx_].uid;
+                for (auto& s : syncs_) {
+                    if (s.used && s.uid == static_cast<int32_t>(a0)) {
+                        if (s.count == 0) {
+                            s.count = req;
+                            s.max_count = cur_uid;
+                            st.set_reg(2u, 0u);
+                            return true;
+                        }
+                        if (s.max_count == cur_uid) {
+                            if ((s.attr & 0x200u) != 0u) {
+                                s.count += req;
+                                st.set_reg(2u, 0u);
+                                return true;
+                            }
+                            st.set_reg(2u, 0x800201C5u);  // SCE_KERNEL_ERROR_MUTEX_RECURSIVE
+                            return true;
+                        }
+                        if (nid == 0x0DDCD2C9u) {
+                            st.set_reg(2u, 0x800201C4u);  // SCE_KERNEL_ERROR_MUTEX_FAILED_TO_OWN
+                            return true;
+                        }
+                        auto& cur = threads_[current_thread_idx_];
+                        cur.status = ThreadStatus::WaitingMutex;
+                        cur.wait_uid = s.uid;
+                        cur.wait_param0 = static_cast<uint32_t>(req);
+                        cur.wait_timeout_ptr = a2;
+                        cur.wakeup_vblank = 0u;
+                        if (a2 != 0u && mem.is_valid_range(a2, 4u)) {
+                            const uint32_t usec = mem.read32(a2);
+                            const uint64_t frames = (static_cast<uint64_t>(usec) + 16666u) / 16667u;
+                            cur.wakeup_vblank = display_.vblank_count + (frames > 0u ? frames : 1u);
+                        }
+                        yield_requested_ = true;
+                        st.set_reg(2u, 0u);
+                        return true;
+                    }
+                }
+                st.set_reg(2u, kPspErrInvalidUid);
+                return true;
+            }
+            case 0x6B30100Fu: {  // sceKernelUnlockMutex(uid, count)
+                const int32_t rel = (static_cast<int32_t>(a1) > 0) ? static_cast<int32_t>(a1) : 1;
+                for (auto& s : syncs_) {
+                    if (s.used && s.uid == static_cast<int32_t>(a0)) {
+                        s.count = (s.count > rel) ? (s.count - rel) : 0;
+                        if (s.count == 0) {
+                            s.max_count = 0;
+                            wake_mutex_waiters(s.uid);
+                        }
+                        st.set_reg(2u, 0u);
+                        return true;
+                    }
+                }
+                st.set_reg(2u, kPspErrInvalidUid);
+                return true;
+            }
+            case 0x87D9223Cu: {  // sceKernelCancelMutex(uid, newCount, numWaitThreads)
+                for (auto& s : syncs_) {
+                    if (s.used && s.uid == static_cast<int32_t>(a0)) {
+                        s.count = (static_cast<int32_t>(a1) >= 0) ? static_cast<int32_t>(a1) : s.init_count;
+                        if (s.count == 0) s.max_count = 0;
+                        if (a2 != 0u && mem.is_valid_range(a2, 4u)) mem.write32(a2, 0u);
+                        st.set_reg(2u, 0u);
+                        return true;
+                    }
+                }
+                st.set_reg(2u, kPspErrInvalidUid);
+                return true;
+            }
+            case 0xA9C2CB9Au: {  // sceKernelReferMutexStatus(uid, info)
+                for (const auto& s : syncs_) {
+                    if (s.used && s.uid == static_cast<int32_t>(a0)) {
+                        if (a1 != 0u && mem.is_valid_range(a1, 0x3Cu)) {
+                            for (uint32_t off = 0u; off < 0x3Cu; off += 4u) mem.write32(a1 + off, 0u);
+                            mem.write32(a1 + 0x00u, 0x3Cu);
+                            write_guest_cstr(mem, a1 + 0x04u, s.name, 32u);
+                            mem.write32(a1 + 0x24u, s.attr);
+                            mem.write32(a1 + 0x28u, static_cast<uint32_t>(s.init_count));
+                            mem.write32(a1 + 0x2Cu, static_cast<uint32_t>(s.count));
+                            mem.write32(a1 + 0x30u, static_cast<uint32_t>(s.max_count));
+                            mem.write32(a1 + 0x34u, 0u);
+                        }
+                        st.set_reg(2u, 0u);
+                        return true;
+                    }
+                }
+                st.set_reg(2u, kPspErrInvalidUid);
+                return true;
+            }
+            case 0x56C039B5u: {  // sceKernelCreateVpl(name, part, attr, size, opt)
+                const uint32_t pool_size = align_up_u32(a3, 16u);
+                if (pool_size == 0u || pool_size > 0x03800000u) {
+                    st.set_reg(2u, 0x800201C6u);
+                    return true;
+                }
+                for (auto& vp : vpls_) {
+                    if (!vp.used) {
+                        const uint32_t base = alloc_user_mem(mem, pool_size, 64u);
+                        if (base == 0u) {
+                            st.set_reg(2u, kPspErrNoFreeMem);
+                            return true;
+                        }
+                        vp = VplPool{};
+                        vp.used = true;
+                        vp.uid = next_uid_++;
+                        vp.attr = a2;
+                        vp.base_addr = base;
+                        vp.total_size = pool_size;
+                        vp.free_size = pool_size;
+                        read_guest_cstr(mem, a0, vp.name, sizeof(vp.name));
+                        st.set_reg(2u, static_cast<uint32_t>(vp.uid));
+                        return true;
+                    }
+                }
+                st.set_reg(2u, kPspErrNoFreeMem);
+                return true;
+            }
+            case 0x89B3D48Cu: {  // sceKernelDeleteVpl(uid)
+                for (auto& vp : vpls_) {
+                    if (vp.used && vp.uid == static_cast<int32_t>(a0)) {
+                        vp.used = false;
+                        st.set_reg(2u, 0u);
+                        return true;
+                    }
+                }
+                st.set_reg(2u, kPspErrInvalidUid);
+                return true;
+            }
+            case 0xBED27435u:  // sceKernelAllocateVpl(uid, size, data_ptr, timeout)
+            case 0xEC0A693Fu:  // sceKernelAllocateVplCB
+            case 0xAF36D708u: {  // sceKernelTryAllocateVpl(uid, size, data_ptr)
+                const uint32_t req = align_up_u32(a1 == 0u ? 16u : a1, 16u);
+                for (auto& vp : vpls_) {
+                    if (vp.used && vp.uid == static_cast<int32_t>(a0)) {
+                        // First-fit scan across sorted/unsorted used intervals in [0..vp.total_size].
+                        uint32_t cand = 0u;
+                        bool placed = false;
+                        for (uint32_t tries = 0u; tries < 257u && cand + req <= vp.total_size; ++tries) {
+                            bool overlap = false;
+                            uint32_t next_cand = cand;
+                            for (const auto& b : vp.blocks) {
+                                if (!b.used) continue;
+                                if (cand < b.offset + b.size && cand + req > b.offset) {
+                                    overlap = true;
+                                    if (b.offset + b.size > next_cand) next_cand = b.offset + b.size;
+                                }
+                            }
+                            if (!overlap) {
+                                placed = true;
+                                break;
+                            }
+                            cand = align_up_u32(next_cand, 16u);
+                        }
+                        if (placed) {
+                            for (auto& b : vp.blocks) {
+                                if (!b.used) {
+                                    b.used = true;
+                                    b.offset = cand;
+                                    b.size = req;
+                                    vp.free_size = (vp.free_size >= req) ? (vp.free_size - req) : 0u;
+                                    if (a2 != 0u && mem.is_valid_range(a2, 4u)) {
+                                        mem.write32(a2, vp.base_addr + cand);
+                                    }
+                                    st.set_reg(2u, 0u);
+                                    return true;
+                                }
+                            }
+                        }
+                        st.set_reg(2u, kPspErrNoFreeMem);
+                        return true;
+                    }
+                }
+                st.set_reg(2u, kPspErrInvalidUid);
+                return true;
+            }
+            case 0xB736E9FFu: {  // sceKernelFreeVpl(uid, data)
+                for (auto& vp : vpls_) {
+                    if (vp.used && vp.uid == static_cast<int32_t>(a0)) {
+                        if (a1 >= vp.base_addr) {
+                            const uint32_t off = a1 - vp.base_addr;
+                            for (auto& b : vp.blocks) {
+                                if (b.used && b.offset == off) {
+                                    b.used = false;
+                                    vp.free_size = std::min(vp.total_size, vp.free_size + b.size);
+                                    st.set_reg(2u, 0u);
+                                    return true;
+                                }
+                            }
+                        }
+                        st.set_reg(2u, 0x800201CBu);
+                        return true;
+                    }
+                }
+                st.set_reg(2u, kPspErrInvalidUid);
+                return true;
+            }
+            case 0x39810265u: {  // sceKernelReferVplStatus(uid, info)
+                for (const auto& vp : vpls_) {
+                    if (vp.used && vp.uid == static_cast<int32_t>(a0)) {
+                        if (a1 != 0u && mem.is_valid_range(a1, 0x38u)) {
+                            for (uint32_t off = 0u; off < 0x38u; off += 4u) mem.write32(a1 + off, 0u);
+                            mem.write32(a1 + 0x00u, 0x38u);
+                            write_guest_cstr(mem, a1 + 0x04u, vp.name, 32u);
+                            mem.write32(a1 + 0x24u, vp.attr);
+                            mem.write32(a1 + 0x28u, vp.total_size);
+                            mem.write32(a1 + 0x2Cu, vp.free_size);
+                            mem.write32(a1 + 0x30u, 0u);
+                        }
+                        st.set_reg(2u, 0u);
+                        return true;
+                    }
+                }
+                st.set_reg(2u, kPspErrInvalidUid);
+                return true;
+            }
+            case 0x1D371B8Au:  // sceKernelCancelVpl(uid, numWaitThreads)
+                if (a1 != 0u && mem.is_valid_range(a1, 4u)) mem.write32(a1, 0u);
+                st.set_reg(2u, 0u);
+                return true;
+            case 0x627E6F3Au: {  // sceKernelReferSystemStatus(SceKernelSystemStatus* status)
+                if (a0 != 0u && mem.is_valid_range(a0, 36u)) {
+                    for (uint32_t off = 0u; off < 36u; off += 4u) mem.write32(a0 + off, 0u);
+                    mem.write32(a0 + 0x00u, 36u);
+                    mem.write32(a0 + 0x14u, static_cast<uint32_t>(display_.vblank_count));
                 }
                 st.set_reg(2u, 0u);
                 return true;
@@ -2755,12 +3081,67 @@ bool PspHleKernel::dispatch_nid(core::AllegrexState& st,
 
     if (std::strcmp(lib, "InterruptManager") == 0) {
         switch (nid) {
-            case 0xCA04A2B9u:  // sceKernelRegisterSubIntrHandler
-            case 0xD61E6961u:  // sceKernelReleaseSubIntrHandler
-            case 0xFB8E22ECu:  // sceKernelEnableSubIntr
-            case 0x8A389411u:  // sceKernelDisableSubIntr
+            case 0xCA04A2B9u: {  // sceKernelRegisterSubIntrHandler(intrno, subno, handler, arg)
+                const int32_t intrno = static_cast<int32_t>(a0);
+                const int32_t subno = static_cast<int32_t>(a1);
+                for (auto& h : sub_intrs_) {
+                    if (h.used && h.intrno == intrno && h.subno == subno) {
+                        h.handler_pc = a2;
+                        h.arg = a3;
+                        h.gp = st.reg(28u);
+                        st.set_reg(2u, 0u);
+                        return true;
+                    }
+                }
+                for (auto& h : sub_intrs_) {
+                    if (!h.used) {
+                        h.used = true;
+                        h.enabled = false;
+                        h.intrno = intrno;
+                        h.subno = subno;
+                        h.handler_pc = a2;
+                        h.arg = a3;
+                        h.gp = st.reg(28u);
+                        st.set_reg(2u, 0u);
+                        return true;
+                    }
+                }
                 st.set_reg(2u, 0u);
                 return true;
+            }
+            case 0xD61E6961u: {  // sceKernelReleaseSubIntrHandler(intrno, subno)
+                const int32_t intrno = static_cast<int32_t>(a0);
+                const int32_t subno = static_cast<int32_t>(a1);
+                for (auto& h : sub_intrs_) {
+                    if (h.used && h.intrno == intrno && h.subno == subno) {
+                        h = SubIntrHandler{};
+                    }
+                }
+                st.set_reg(2u, 0u);
+                return true;
+            }
+            case 0xFB8E22ECu: {  // sceKernelEnableSubIntr(intrno, subno)
+                const int32_t intrno = static_cast<int32_t>(a0);
+                const int32_t subno = static_cast<int32_t>(a1);
+                for (auto& h : sub_intrs_) {
+                    if (h.used && h.intrno == intrno && h.subno == subno) {
+                        h.enabled = true;
+                    }
+                }
+                st.set_reg(2u, 0u);
+                return true;
+            }
+            case 0x8A389411u: {  // sceKernelDisableSubIntr(intrno, subno)
+                const int32_t intrno = static_cast<int32_t>(a0);
+                const int32_t subno = static_cast<int32_t>(a1);
+                for (auto& h : sub_intrs_) {
+                    if (h.used && h.intrno == intrno && h.subno == subno) {
+                        h.enabled = false;
+                    }
+                }
+                st.set_reg(2u, 0u);
+                return true;
+            }
         }
     }
 
@@ -2865,9 +3246,14 @@ bool PspHleKernel::dispatch_nid(core::AllegrexState& st,
                 ge_active_pc_ = next_pc;
                 ge_active_cbid_ = cbid;
                 ge_active_open_ = !ended && (a1 != 0u);
-                if (ended && cbid >= 0 && static_cast<size_t>(cbid) < kMaxGeCallbacks) {
+                if (cbid >= 0 && static_cast<size_t>(cbid) < kMaxGeCallbacks) {
                     const auto& cb = ge_callbacks_[static_cast<size_t>(cbid)];
-                    if (cb.used && cb.finish_func != 0u) {
+                    if (cb.used && cb.signal_func != 0u) {
+                        for (uint32_t si = 0u; si < ge_.signal_count(); ++si) {
+                            invoke_guest_callback(st, mem, cb.signal_func, ge_.signal_arg(si), cb.signal_arg);
+                        }
+                    }
+                    if (ended && cb.used && cb.finish_func != 0u) {
                         invoke_guest_callback(st, mem, cb.finish_func, ge_.last_finish_arg(), cb.finish_arg);
                     }
                 }
@@ -2880,14 +3266,19 @@ bool PspHleKernel::dispatch_nid(core::AllegrexState& st,
                     bool ended = false;
                     (void)ge_.execute_list(mem, ge_active_pc_, a1, &next_pc, &ended);
                     ge_active_pc_ = next_pc;
-                    if (ended) {
-                        ge_active_open_ = false;
-                        if (ge_active_cbid_ >= 0 && static_cast<size_t>(ge_active_cbid_) < kMaxGeCallbacks) {
-                            const auto& cb = ge_callbacks_[static_cast<size_t>(ge_active_cbid_)];
-                            if (cb.used && cb.finish_func != 0u) {
-                                invoke_guest_callback(st, mem, cb.finish_func, ge_.last_finish_arg(), cb.finish_arg);
+                    if (ge_active_cbid_ >= 0 && static_cast<size_t>(ge_active_cbid_) < kMaxGeCallbacks) {
+                        const auto& cb = ge_callbacks_[static_cast<size_t>(ge_active_cbid_)];
+                        if (cb.used && cb.signal_func != 0u) {
+                            for (uint32_t si = 0u; si < ge_.signal_count(); ++si) {
+                                invoke_guest_callback(st, mem, cb.signal_func, ge_.signal_arg(si), cb.signal_arg);
                             }
                         }
+                        if (ended && cb.used && cb.finish_func != 0u) {
+                            invoke_guest_callback(st, mem, cb.finish_func, ge_.last_finish_arg(), cb.finish_arg);
+                        }
+                    }
+                    if (ended) {
+                        ge_active_open_ = false;
                     }
                 }
                 st.set_reg(2u, 0u);
@@ -2937,6 +3328,7 @@ bool PspHleKernel::dispatch_nid(core::AllegrexState& st,
             case 0x04B7766Eu:  // scePowerRegisterCallback
             case 0xDFA8BAF8u:  // scePowerUnregisterCallback
             case 0x737486F2u:  // scePowerSetClockFrequency
+            case 0xEBD177D6u:  // scePowerSetClockFrequency (alias)
             case 0x843FBF43u:  // scePowerSetCpuClockFrequency
             case 0xB8D7B3FBu:  // scePowerSetBusClockFrequency
             case 0x469989ADu:  // scePower_469989ad (clock/power config)
@@ -2951,8 +3343,13 @@ bool PspHleKernel::dispatch_nid(core::AllegrexState& st,
                 st.set_reg(2u, 1u);
                 return true;
             case 0xFEE03A2Fu:  // scePowerGetCpuClockFrequency
+            case 0xFDB5BFE9u:  // scePowerGetCpuClockFrequencyInt
             case 0x34F9C463u:  // scePowerGetPllClockFrequencyInt
                 st.set_reg(2u, 333u);
+                return true;
+            case 0x478FE6F5u:  // scePowerGetBusClockFrequency
+            case 0xBD681969u:  // scePowerGetBusClockFrequencyInt
+                st.set_reg(2u, 166u);
                 return true;
         }
     }
@@ -3189,16 +3586,34 @@ bool PspHleKernel::dispatch_nid(core::AllegrexState& st,
                 st.set_reg(2u, 0u);
                 return true;
             }
-            case 0xE7C27D1Bu: {  // sceRtcGetCurrentClockLocalTime(ScePspDateTime*)
+            case 0xE7C27D1Bu:  // sceRtcGetCurrentClockLocalTime(ScePspDateTime*)
+            case 0x42842C77u: {  // sceRtcGetCurrentClock(ScePspDateTime*, int tz)
                 if (a0 != 0u && mem.is_valid_range(a0, 16u)) {
                     const uint32_t sec_total = static_cast<uint32_t>(display_.vblank_count / 60u);
                     mem.write16(a0 + 0u, 2026u);
                     mem.write16(a0 + 2u, 12u);
-                    mem.write16(a0 + 4u, 2u);
+                    mem.write16(a0 + 4u, 6u);
                     mem.write16(a0 + 6u, static_cast<uint16_t>((sec_total / 3600u) % 24u));
                     mem.write16(a0 + 8u, static_cast<uint16_t>((sec_total / 60u) % 60u));
                     mem.write16(a0 + 10u, static_cast<uint16_t>(sec_total % 60u));
                     mem.write32(a0 + 12u, static_cast<uint32_t>((display_.vblank_count % 60u) * 16667u));
+                }
+                st.set_reg(2u, 0u);
+                return true;
+            }
+            case 0x27C4594Cu: {  // sceRtcGetTime_t(const ScePspDateTime*, time_t* out)
+                if (a1 != 0u && mem.is_valid_range(a1, 4u)) {
+                    const uint32_t unix_sec = 1796544000u + static_cast<uint32_t>(display_.vblank_count / 60u);
+                    mem.write32(a1, unix_sec);
+                }
+                st.set_reg(2u, 0u);
+                return true;
+            }
+            case 0xE1C93E47u: {  // sceRtcGetTime64_t(const ScePspDateTime*, u64* out)
+                if (a1 != 0u && mem.is_valid_range(a1, 8u)) {
+                    const uint64_t unix_sec = 1796544000ULL + (display_.vblank_count / 60ULL);
+                    mem.write32(a1 + 0u, static_cast<uint32_t>(unix_sec & 0xFFFFFFFFULL));
+                    mem.write32(a1 + 4u, static_cast<uint32_t>(unix_sec >> 32));
                 }
                 st.set_reg(2u, 0u);
                 return true;

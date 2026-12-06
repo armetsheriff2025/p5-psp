@@ -55,6 +55,7 @@ void PspMemory::reset() noexcept {
         std::memset(main_ram_.data, 0, main_ram_size_);
     }
     bus_faults_ = 0;
+    last_fault_addr_ = 0;
 }
 
 uint8_t* PspMemory::translate(uint32_t addr, size_t size) noexcept {
@@ -104,6 +105,7 @@ uint8_t PspMemory::read8(uint32_t addr) const noexcept {
     const uint8_t* ptr = translate(addr, sizeof(uint8_t));
     if (!ptr) {
         ++bus_faults_;
+        last_fault_addr_ = addr;
         return 0;
     }
     return *ptr;
@@ -113,6 +115,7 @@ uint16_t PspMemory::read16(uint32_t addr) const noexcept {
     const uint8_t* ptr = translate(addr, sizeof(uint16_t));
     if (!ptr) {
         ++bus_faults_;
+        last_fault_addr_ = addr;
         return 0;
     }
     uint16_t value = 0;
@@ -124,6 +127,7 @@ uint32_t PspMemory::read32(uint32_t addr) const noexcept {
     const uint8_t* ptr = translate(addr, sizeof(uint32_t));
     if (!ptr) {
         ++bus_faults_;
+        last_fault_addr_ = addr;
         return 0;
     }
     uint32_t value = 0;
@@ -135,6 +139,7 @@ uint64_t PspMemory::read64(uint32_t addr) const noexcept {
     const uint8_t* ptr = translate(addr, sizeof(uint64_t));
     if (!ptr) {
         ++bus_faults_;
+        last_fault_addr_ = addr;
         return 0;
     }
     uint64_t value = 0;
@@ -146,6 +151,7 @@ void PspMemory::write8(uint32_t addr, uint8_t value) noexcept {
     uint8_t* ptr = translate(addr, sizeof(uint8_t));
     if (!ptr) {
         ++bus_faults_;
+        last_fault_addr_ = addr;
         return;
     }
     *ptr = value;
@@ -155,6 +161,7 @@ void PspMemory::write16(uint32_t addr, uint16_t value) noexcept {
     uint8_t* ptr = translate(addr, sizeof(uint16_t));
     if (!ptr) {
         ++bus_faults_;
+        last_fault_addr_ = addr;
         return;
     }
     std::memcpy(ptr, &value, sizeof(value));
@@ -164,6 +171,7 @@ void PspMemory::write32(uint32_t addr, uint32_t value) noexcept {
     uint8_t* ptr = translate(addr, sizeof(uint32_t));
     if (!ptr) {
         ++bus_faults_;
+        last_fault_addr_ = addr;
         return;
     }
     std::memcpy(ptr, &value, sizeof(value));
@@ -173,6 +181,7 @@ void PspMemory::write64(uint32_t addr, uint64_t value) noexcept {
     uint8_t* ptr = translate(addr, sizeof(uint64_t));
     if (!ptr) {
         ++bus_faults_;
+        last_fault_addr_ = addr;
         return;
     }
     std::memcpy(ptr, &value, sizeof(value));
@@ -182,6 +191,7 @@ bool PspMemory::read_bytes(uint32_t addr, void* dst, size_t size) const noexcept
     const uint8_t* ptr = translate(addr, size);
     if (!ptr || !dst) {
         ++bus_faults_;
+        last_fault_addr_ = addr;
         return false;
     }
     std::memcpy(dst, ptr, size);
@@ -192,6 +202,7 @@ bool PspMemory::write_bytes(uint32_t addr, const void* src, size_t size) noexcep
     uint8_t* ptr = translate(addr, size);
     if (!ptr || !src) {
         ++bus_faults_;
+        last_fault_addr_ = addr;
         return false;
     }
     std::memcpy(ptr, src, size);

@@ -668,20 +668,22 @@ ALWAYS_INLINE u32 ge_sample_texture(const global GpuHdPrim* p, u32 meta0, const 
     const float fl_v = __builtin_floorf(vf);
     const int tx0 = (int)fl_u;
     const int ty0 = (int)fl_v;
-    if (!bilinear) {
-        return ge_sample_texel(p, meta0, clut, tx0, ty0);
-    }
-    int fx_i = (int)((uf - fl_u) * 256.0f);
-    int fy_i = (int)((vf - fl_v) * 256.0f);
+    int fx_i = bilinear ? (int)((uf - fl_u) * 256.0f) : 0;
+    int fy_i = bilinear ? (int)((vf - fl_v) * 256.0f) : 0;
     const u32 fx = (fx_i < 0) ? 0u : ((fx_i > 256) ? 256u : (u32)fx_i);
     const u32 fy = (fy_i < 0) ? 0u : ((fy_i > 256) ? 256u : (u32)fy_i);
     const u32 ifx = 256u - fx;
     const u32 ify = 256u - fy;
+    const u32 taps = bilinear ? 4u : 1u;
     u32 acc_r = 0u, acc_g = 0u, acc_b = 0u, acc_a = 0u;
-    for (u32 tap = 0u; tap < 4u; ++tap) {
+    #pragma clang loop unroll(disable)
+    for (u32 tap = 0u; tap < taps; ++tap) {
         const int sx = tx0 + (int)(tap & 1u);
         const int sy = ty0 + (int)(tap >> 1);
         const u32 c = ge_sample_texel(p, meta0, clut, sx, sy);
+        if (!bilinear) {
+            return c;
+        }
         const u32 w = ((tap & 1u) ? fx : ifx) * ((tap >> 1) ? fy : ify);
         acc_r += (c & 0xFFu) * w;
         acc_g += ((c >> 8) & 0xFFu) * w;
@@ -941,8 +943,9 @@ kernel void ge_rasterize_hd_tiles(global u32* fb,
     const int in_bounds = (px < dst_w && py < dst_h);
     const u32 pix_idx = py * fb_stride + px;
 
-    u32 cur_col = in_bounds ? fb[pix_idx] : 0u;
-    u32 cur_z = in_bounds ? (u32)zb[pix_idx] : 0u;
+    u32 cur_col = 0u;
+    u32 cur_z = 0u;
+    int tile_loaded = 0;
 
     local uint l_mask[2];
     local ushort l_list[64];
@@ -993,6 +996,11 @@ kernel void ge_rasterize_hd_tiles(global u32* fb,
         if (cnt == 0u) continue;
 
         if (in_bounds) {
+            if (!tile_loaded) {
+                cur_col = fb[pix_idx];
+                cur_z = (u32)zb[pix_idx];
+                tile_loaded = 1;
+            }
             const int ipx = (int)px;
             const int ipy = (int)py;
             for (u32 k = 0u; k < cnt; ++k) {
@@ -1202,7 +1210,7 @@ kernel void ge_rasterize_hd_tiles(global u32* fb,
         }
     }
 
-    if (in_bounds) {
+    if (in_bounds && tile_loaded) {
         fb[pix_idx] = cur_col;
         zb[pix_idx] = (ushort)cur_z;
     }

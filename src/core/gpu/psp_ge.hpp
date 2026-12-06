@@ -220,6 +220,8 @@ public:
     [[nodiscard]] uint64_t primitives_drawn() const noexcept { return primitives_drawn_; }
     [[nodiscard]] bool saw_finish() const noexcept { return saw_finish_; }
     [[nodiscard]] uint32_t last_finish_arg() const noexcept { return last_finish_arg_; }
+    [[nodiscard]] uint32_t signal_count() const noexcept { return signal_count_; }
+    [[nodiscard]] uint32_t signal_arg(uint32_t i) const noexcept { return (i < 8u) ? signal_args_[i] : 0u; }
 
 private:
     struct VertexLayout {
@@ -343,6 +345,8 @@ private:
     uint64_t primitives_drawn_ = 0u;
     uint32_t last_finish_arg_ = 0u;
     bool saw_finish_ = false;
+    uint32_t signal_args_[8]{};
+    uint32_t signal_count_ = 0u;
     bool bbox_result_ = true;
 
     // Framebuffer & Z-buffer

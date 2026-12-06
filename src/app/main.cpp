@@ -192,16 +192,38 @@ int run_file_headless(const char* path, int frames, const char* dump_ppm) {
         }
     }
 
-    std::printf("Ran %s (%s): frames=%d total_cycles=%llu last_cycles=%u fb=0x%08x unresolved=%u faults=%llu halted=%d\n",
+    std::printf("Ran %s (%s): frames=%d total_cycles=%llu last_cycles=%u pc=0x%08x fb=0x%08x unresolved=%u faults=%llu halted=%d\n",
                 path,
                 loaded.mod_name,
                 ran,
                 static_cast<unsigned long long>(hle.total_cycles()),
                 hle.last_frame_cycles(),
+                cpu.state().pc,
                 hle.display().framebuf_addr,
                 hle.unresolved_nid_count(),
                 static_cast<unsigned long long>(mem.bus_fault_count()),
                 hle.cpu_halted() ? 1 : 0);
+
+    if (dump_ppm && std::strcmp(dump_ppm, "--diag") == 0) {
+        const auto& st = cpu.state();
+        std::printf("  DIAG pc=0x%08X ra=0x%08X sp=0x%08X gp=0x%08X v0=0x%08X v1=0x%08X a0=0x%08X a1=0x%08X a2=0x%08X a3=0x%08X last_fault=0x%08X\n",
+                    st.pc, st.reg(31u), st.reg(29u), st.reg(28u),
+                    st.reg(2u), st.reg(3u), st.reg(4u), st.reg(5u), st.reg(6u), st.reg(7u), mem.last_fault_addr());
+        const uint32_t base = (st.pc >= 64u) ? (st.pc - 64u) : 0u;
+        for (uint32_t off = 0u; off < 96u; off += 4u) {
+            const uint32_t va = base + off;
+            const uint32_t w = mem.is_valid_range(va, 4u) ? mem.read32(va) : 0xDEADBEEFu;
+            std::printf("  %s 0x%08X: 0x%08X\n", (va == st.pc) ? "=>" : "  ", va, w);
+        }
+        if (st.reg(31u) >= 48u && mem.is_valid_range(st.reg(31u) - 48u, 64u)) {
+            std::printf("  --- CALLER around ra=0x%08X ---\n", st.reg(31u));
+            for (uint32_t off = 0u; off < 64u; off += 4u) {
+                const uint32_t va = st.reg(31u) - 48u + off;
+                std::printf("     0x%08X: 0x%08X\n", va, mem.read32(va));
+            }
+        }
+        dump_ppm = nullptr;
+    }
 
     if (dump_ppm && dump_ppm[0] != '\0') {
         std::vector<uint32_t> rgba(480u * 272u, 0u);

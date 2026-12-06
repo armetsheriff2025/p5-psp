@@ -746,12 +746,8 @@ void apply_render_mode(p5psp::gpu::PspGe& ge, RenderMode mode) noexcept {
         case RenderMode::Hd2x: (void)ge.set_hd_scale(2u, 1u); break;
         case RenderMode::Native1x: (void)ge.set_hd_scale(1u, 1u); break;
         case RenderMode::Hd4x:
-            if (g_is_4k_videoout && g_rdna2_gpu.ready()) {
-                // Native 4K (3840x2176 = 8x PSP) + On-Chip 8K-Class (7680x4352) 2x2 RGSS Supersampling!
-                (void)ge.set_hd_scale(8u, 1u);
-            } else {
-                (void)ge.set_hd_scale(4u, 1u);
-            }
+            // Locked 60 FPS 4x HD (1920x1088) internal rendering, presented natively to 4K (3840x2160) VideoOut via RDNA2.
+            (void)ge.set_hd_scale(4u, 1u);
             break;
     }
 }
@@ -761,7 +757,7 @@ const char* render_mode_tag(RenderMode mode) noexcept {
         case RenderMode::Hd15x: return "HD1.5X";
         case RenderMode::Hd2x: return "HD2X";
         case RenderMode::Native1x: return "1XPAR";
-        case RenderMode::Hd4x: return g_is_4k_videoout ? "4K/8K-SSAA" : "HD4X";
+        case RenderMode::Hd4x: return g_is_4k_videoout ? "4X->4K" : "HD4X";
     }
     return "HD4X";
 }

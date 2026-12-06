@@ -149,10 +149,12 @@ public:
 
     [[nodiscard]] uint32_t main_ram_size() const noexcept { return main_ram_size_; }
     [[nodiscard]] uint64_t bus_fault_count() const noexcept { return bus_faults_; }
+    [[nodiscard]] uint32_t last_fault_addr() const noexcept { return last_fault_addr_; }
 
 private:
     uint32_t main_ram_size_;
     mutable uint64_t bus_faults_ = 0;
+    mutable uint32_t last_fault_addr_ = 0;
 
     platform::GuestMemoryBlock scratchpad_{};
     platform::GuestMemoryBlock vram_{};

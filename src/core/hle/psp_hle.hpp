@@ -26,6 +26,7 @@ enum class ThreadStatus : uint8_t {
     WaitingSema,
     WaitingEventFlag,
     WaitingMbx,
+    WaitingMutex,
     WaitingThreadEnd,
     Sleeping,
     Finished,
@@ -267,6 +268,23 @@ private:
         char name[32]{};
     };
 
+    struct VplBlock {
+        uint32_t offset = 0u;
+        uint32_t size = 0u;
+        bool used = false;
+    };
+
+    struct VplPool {
+        bool used = false;
+        int32_t uid = 0;
+        uint32_t attr = 0u;
+        uint32_t base_addr = 0u;
+        uint32_t total_size = 0u;
+        uint32_t free_size = 0u;
+        VplBlock blocks[256]{};
+        char name[32]{};
+    };
+
     struct OpenFile {
         bool used = false;
         bool is_iso = false;
@@ -309,6 +327,16 @@ private:
         uint32_t finish_arg = 0u;
     };
 
+    struct SubIntrHandler {
+        bool used = false;
+        bool enabled = false;
+        int32_t intrno = 0;
+        int32_t subno = 0;
+        uint32_t handler_pc = 0u;
+        uint32_t arg = 0u;
+        uint32_t gp = 0u;
+    };
+
     void handle_syscall(core::AllegrexState& st, core::PspMemory& mem, uint32_t code) noexcept;
     void invoke_guest_callback(core::AllegrexState& st,
                                core::PspMemory& mem,
@@ -337,6 +365,7 @@ private:
     void wake_sema_waiters(int32_t sema_uid) noexcept;
     void wake_evf_waiters(core::PspMemory& mem, int32_t evf_uid) noexcept;
     void wake_mbx_waiters(core::PspMemory& mem, int32_t mbx_uid) noexcept;
+    void wake_mutex_waiters(int32_t mutex_uid) noexcept;
     void wake_thread_end_waiters(int32_t finished_uid) noexcept;
     bool init_pgd_on_file(OpenFile& f, const uint8_t* optional_key, uint32_t base_offset) noexcept;
     void handle_savedata_update(core::PspMemory& mem) noexcept;
@@ -358,6 +387,7 @@ private:
     uint32_t unresolved_count_ = 0u;
 
     std::array<MemBlock, kMaxMemBlocks> mem_blocks_{};
+    uint32_t heap_base_ = 0x08A00000u;
     uint32_t heap_cursor_ = 0x08A00000u;
     uint32_t heap_limit_ = 0x09E00000u;
 
@@ -368,6 +398,7 @@ private:
 
     std::array<SyncObject, kMaxSyncObjects> syncs_{};
     std::array<FplPool, 32u> fpls_{};
+    std::array<VplPool, 32u> vpls_{};
     std::array<OpenFile, kMaxOpenFiles> files_{};
     char io_cwd_[256]{};
     static constexpr size_t kAudioWideDelayFrames = 576u;  // 12 ms @ 48 kHz early reflection ring
@@ -400,6 +431,7 @@ private:
     int32_t ge_active_cbid_ = -1;
     bool ge_active_open_ = false;
     std::array<GeCallbackEntry, kMaxGeCallbacks> ge_callbacks_{};
+    std::array<SubIntrHandler, 16u> sub_intrs_{};
     bool in_callback_ = false;
     bool callback_done_ = false;
     core::KirkEngine kirk_{};

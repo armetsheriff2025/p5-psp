@@ -504,6 +504,7 @@ void PspGe::reset() noexcept {
     primitives_drawn_ = 0u;
     last_finish_arg_ = 0u;
     saw_finish_ = false;
+    signal_count_ = 0u;
     bbox_result_ = true;
 
     fb_ptr_ = core::psp_mem::kVramBase;
@@ -2920,6 +2921,11 @@ void PspGe::handle_command(core::PspMemory& mem, uint8_t cmd, uint32_t arg, uint
         case 0x0Cu:  // END
             done = true;
             break;
+        case 0x0Eu:  // SIGNAL
+            if (signal_count_ < 8u) {
+                signal_args_[signal_count_++] = arg & 0xFFFFu;
+            }
+            break;
         case 0x0Fu:  // FINISH
             saw_finish_ = true;
             last_finish_arg_ = arg & 0xFFFFu;
@@ -3225,6 +3231,7 @@ uint32_t PspGe::execute_list(core::PspMemory& mem,
     bool done = false;
     saw_finish_ = false;
     last_finish_arg_ = 0u;
+    signal_count_ = 0u;
 
     while (!done && count < kMaxCommands) {
         if (stall_addr != 0u && pc == (stall_addr & ~3u)) {

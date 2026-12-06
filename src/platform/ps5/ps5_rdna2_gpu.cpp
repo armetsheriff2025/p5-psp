@@ -962,7 +962,7 @@ bool Ps5Rdna2Gpu::rasterize_ge_hd_batch(uint32_t* dst_fb,
 
     const uint32_t bins_x = (dst_w + 63u) >> 6;
     const uint32_t bins_y = (dst_h + 63u) >> 6;
-    const bool use_bins = (prim_count > 64u) && (bins_x * bins_y <= kMaxCoarseBins);
+    const bool use_bins = (prim_count > 32u) && (bins_x * bins_y <= kMaxCoarseBins);
 
     uint64_t bin_us = 0u;
     if (use_bins) {
