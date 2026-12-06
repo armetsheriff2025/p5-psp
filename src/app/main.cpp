@@ -163,7 +163,12 @@ int run_file_headless(const char* path, int frames, const char* dump_ppm) {
     if (dump_ppm && std::strcmp(dump_ppm, "--dump-imports") == 0) {
         for (uint32_t li = 0u; li < loaded.library_count; ++li) {
             const auto& lib = loaded.libraries[li];
-            std::printf("  LIB[%02u] %-24s funcs=%u:", li, lib.name, lib.func_count);
+            std::printf("  LIB[%02u] %-24s funcs=%u nid=0x%08X fn=0x%08X:",
+                        li,
+                        lib.name,
+                        lib.func_count,
+                        lib.nid_table_addr,
+                        lib.func_table_addr);
             for (uint16_t f = 0u; f < lib.func_count; ++f) {
                 const uint32_t nid = mem.read32(lib.nid_table_addr + f * 4u);
                 std::printf(" 0x%08X", nid);

@@ -181,7 +181,7 @@ bool IsoImage::read_sector(uint32_t lba, uint8_t* dst_2048) noexcept {
 
 IsoFileLocation IsoImage::find_file(const char* path) noexcept {
     IsoFileLocation res{};
-    if (!valid_ || !path || path[0] == '\0') {
+    if (!valid_ || !path) {
         return res;
     }
 
@@ -338,6 +338,61 @@ size_t IsoImage::read_file(const IsoFileLocation& loc, uint8_t* dst, size_t cap)
         copied += chunk;
     }
     return copied;
+}
+
+bool IsoImage::read_dir_entry(const IsoFileLocation& dir_loc,
+                              uint32_t entry_index,
+                              IsoDirEntry& out) noexcept {
+    out = IsoDirEntry{};
+    if (!valid_ || !dir_loc.found || !dir_loc.is_dir || dir_loc.size == 0u) {
+        return false;
+    }
+    const uint32_t dir_sectors = (dir_loc.size + kSectorSize - 1u) / kSectorSize;
+    std::array<uint8_t, kSectorSize> sector{};
+    uint32_t cur_idx = 0u;
+    for (uint32_t s = 0u; s < dir_sectors; ++s) {
+        if (!read_sector(dir_loc.extent_lba + s, sector.data())) {
+            return false;
+        }
+        size_t pos = 0u;
+        while (pos < kSectorSize) {
+            const uint8_t rec_len = sector[pos];
+            if (rec_len == 0u || pos + rec_len > kSectorSize || rec_len < 34u) {
+                break;
+            }
+            const uint8_t name_len = sector[pos + 32u];
+            if (pos + 33u + name_len <= pos + rec_len) {
+                if (cur_idx == entry_index) {
+                    out.extent_lba = read_le32(sector.data() + pos + 2u);
+                    out.size = read_le32(sector.data() + pos + 10u);
+                    out.is_dir = (sector[pos + 25u] & 0x02u) != 0u;
+                    const uint8_t* raw = sector.data() + pos + 33u;
+                    if (name_len == 1u && raw[0] == 0x00u) {
+                        out.name[0] = '.';
+                        out.name[1] = '\0';
+                    } else if (name_len == 1u && raw[0] == 0x01u) {
+                        out.name[0] = '.';
+                        out.name[1] = '.';
+                        out.name[2] = '\0';
+                    } else {
+                        size_t n = 0u;
+                        for (size_t k = 0u; k < name_len && n + 1u < sizeof(out.name); ++k) {
+                            if (raw[k] == ';') break;
+                            out.name[n++] = static_cast<char>(raw[k]);
+                        }
+                        if (n > 0u && out.name[n - 1u] == '.') {
+                            --n;
+                        }
+                        out.name[n] = '\0';
+                    }
+                    return true;
+                }
+                ++cur_idx;
+            }
+            pos += rec_len;
+        }
+    }
+    return false;
 }
 
 }  // namespace p5psp::core

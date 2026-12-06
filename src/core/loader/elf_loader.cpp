@@ -351,14 +351,15 @@ LoadedElfInfo load_psp_elf(const uint8_t* data,
                 }
             }
         }
-        if (e_shoff > 0u && e_shentsize >= 40u &&
+        const bool had_phdr_relocs = (out.reloc_count > 0u);
+        if (!had_phdr_relocs && e_shoff > 0u && e_shentsize >= 40u &&
             static_cast<size_t>(e_shoff) + static_cast<size_t>(e_shnum) * e_shentsize <= size) {
             for (uint16_t s = 0u; s < e_shnum; ++s) {
                 const uint8_t* sh = data + e_shoff + static_cast<size_t>(s) * e_shentsize;
                 const uint32_t sh_type = read_le32(sh + 4u);
                 const uint32_t sh_offset = read_le32(sh + 16u);
                 const uint32_t sh_size = read_le32(sh + 20u);
-                if (sh_type == kShPrxReloc && out.reloc_count == 0u &&
+                if (sh_type == kShPrxReloc &&
                     static_cast<size_t>(sh_offset) + sh_size <= size) {
                     if (!apply_prx_reloc_table(data + sh_offset, sh_size, phdrs, e_phnum, base_shift, mem, out.reloc_count)) {
                         out.status = ElfLoadStatus::RelocationError;

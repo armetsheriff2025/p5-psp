@@ -21,6 +21,13 @@ struct IsoFileLocation {
     uint32_t size = 0u;
 };
 
+struct IsoDirEntry {
+    char name[128]{};
+    bool is_dir = false;
+    uint32_t extent_lba = 0u;
+    uint32_t size = 0u;
+};
+
 /// Clean-room UMD ISO9660 + CISO (.cso) reader.
 class IsoImage {
 public:
@@ -39,6 +46,11 @@ public:
 
     /// Read file contents described by loc into dst (up to cap bytes).
     [[nodiscard]] size_t read_file(const IsoFileLocation& loc, uint8_t* dst, size_t cap) noexcept;
+
+    /// Enumerate directory entry at index inside an ISO9660 directory extent (0-based, includes '.'/'..').
+    [[nodiscard]] bool read_dir_entry(const IsoFileLocation& dir_loc,
+                                      uint32_t entry_index,
+                                      IsoDirEntry& out) noexcept;
 
     [[nodiscard]] bool is_open() const noexcept { return valid_; }
     [[nodiscard]] bool is_cso() const noexcept { return cso_.enabled; }

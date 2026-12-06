@@ -205,11 +205,25 @@ private:
         char name[32]{};
     };
 
+    struct FplPool {
+        bool used = false;
+        int32_t uid = 0;
+        uint32_t attr = 0u;
+        uint32_t base_addr = 0u;
+        uint32_t block_size = 0u;
+        uint32_t aligned_stride = 0u;
+        uint32_t num_blocks = 0u;
+        uint32_t free_blocks = 0u;
+        uint64_t alloc_bits[8]{};  // 1 = allocated, up to 512 blocks
+        char name[32]{};
+    };
+
     struct OpenFile {
         bool used = false;
         bool is_iso = false;
         bool is_host_file = false;
         bool is_host_dir = false;
+        bool is_iso_dir = false;
         bool async_pending = false;
         bool async_close_on_wait = false;
         bool is_block_device = false;
@@ -304,7 +318,9 @@ private:
     uint32_t stack_cursor_ = 0x09FF0000u;
 
     std::array<SyncObject, kMaxSyncObjects> syncs_{};
+    std::array<FplPool, 32u> fpls_{};
     std::array<OpenFile, kMaxOpenFiles> files_{};
+    char io_cwd_[256]{};
     static constexpr size_t kAudioWideDelayFrames = 576u;  // 12 ms @ 48 kHz early reflection ring
     std::array<AudioChannel, kMaxAudioChannels> audio_channels_{};
     std::array<int32_t, kMaxAudioMixFrames * 2u> audio_mix_bus_{};
