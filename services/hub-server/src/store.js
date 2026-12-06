@@ -217,8 +217,23 @@ export class HubStore {
     try {
       if (!fs.existsSync(this.stateFile)) return;
       const raw = JSON.parse(fs.readFileSync(this.stateFile, 'utf8'));
-      if (Array.isArray(raw.compat) && raw.compat.length > 0) this.compat = raw.compat;
-      if (Array.isArray(raw.releases) && raw.releases.length > 0) this.releases = raw.releases;
+      if (Array.isArray(raw.compat) && raw.compat.length > 0) {
+        const merged = raw.compat.filter((g) => g && g.discId !== 'P5BREW');
+        const byId = new Map(merged.map((g) => [String(g.discId || '').toUpperCase(), g]));
+        for (const def of DEFAULT_COMPAT) {
+          const key = def.discId.toUpperCase();
+          if (!byId.has(key)) {
+            merged.push({ ...def });
+            byId.set(key, def);
+          }
+        }
+        this.compat = merged;
+      }
+      if (Array.isArray(raw.releases) && raw.releases.length > 0) {
+        const seenVer = new Set(raw.releases.map((r) => r && r.version));
+        const missing = DEFAULT_RELEASES.filter((r) => !seenVer.has(r.version));
+        this.releases = [...missing, ...raw.releases];
+      }
       if (Array.isArray(raw.modLogs)) this.modLogs = raw.modLogs.slice(-200);
       if (raw.warnings && typeof raw.warnings === 'object') this.warnings = raw.warnings;
       if (raw.linkedProfiles && typeof raw.linkedProfiles === 'object') this.linkedProfiles = raw.linkedProfiles;

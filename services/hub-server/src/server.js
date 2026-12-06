@@ -1203,6 +1203,8 @@ export function createP5PspHubServer(options = {}) {
       }
     }
     if (pathname === '/api/events' && req.method === 'GET') {
+      req.setTimeout(0);
+      res.setTimeout(0);
       res.writeHead(200, {
         'content-type': 'text/event-stream; charset=utf-8',
         'cache-control': 'no-cache',
@@ -1211,7 +1213,18 @@ export function createP5PspHubServer(options = {}) {
       });
       res.write(`event: status\ndata: ${JSON.stringify(getStatusSnapshot())}\n\n`);
       sseClients.add(res);
-      req.on('close', () => sseClients.delete(res));
+      const keepAlive = setInterval(() => {
+        if (!res.writableEnded) {
+          try {
+            res.write(': keepalive\n\n');
+          } catch {}
+        }
+      }, 25000);
+      keepAlive.unref();
+      req.on('close', () => {
+        clearInterval(keepAlive);
+        sseClients.delete(res);
+      });
       return;
     }
 
@@ -1259,6 +1272,8 @@ export function createP5PspHubServer(options = {}) {
     }
   }, 30000);
   pruneTimer.unref();
+
+  httpServer.requestTimeout = 0;
 
   return {
     store,
