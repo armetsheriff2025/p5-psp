@@ -3169,7 +3169,7 @@ int main() {
     }
     (void)p5psp::core::load_library_stats(g_os->lib_stats);
     g_os->shell.init(init_settings, true);
-    g_adhoc_hub.init(init_settings.player_nickname, "192.168.12.157");
+    g_adhoc_hub.init(init_settings.player_nickname, "192.168.12.171");
     g_hle.set_adhoc_hub(&g_adhoc_hub);
     load_custom_avatar();
     sync_shell_library_and_saves(games.data(), game_count);
@@ -3276,6 +3276,32 @@ int main() {
             hs.hub_port = g_adhoc_hub.hub_port();
             g_adhoc_hub.format_local_mac(hs.local_mac, sizeof(hs.local_mac));
             std::snprintf(hs.discord_link_code, sizeof(hs.discord_link_code), "%s", g_adhoc_hub.link_code());
+            hs.account_signed_in = g_adhoc_hub.account_signed_in();
+            hs.account_rooms_hosted = g_adhoc_hub.account_rooms_hosted();
+            hs.account_rooms_joined = g_adhoc_hub.account_rooms_joined();
+            hs.account_friends_online = g_adhoc_hub.account_friends_online();
+            std::snprintf(hs.account_username, sizeof(hs.account_username), "%s", g_adhoc_hub.account_username());
+            std::snprintf(hs.account_display_name, sizeof(hs.account_display_name), "%s", g_adhoc_hub.account_display_name());
+            std::snprintf(hs.account_status_msg, sizeof(hs.account_status_msg), "%s", g_adhoc_hub.account_status_msg());
+            static std::uint32_t s_last_acct_seq = 0u;
+            if (g_adhoc_hub.account_event_seq() != s_last_acct_seq) {
+                s_last_acct_seq = g_adhoc_hub.account_event_seq();
+                if (g_adhoc_hub.account_signed_in()) {
+                    char amsg[96];
+                    std::snprintf(amsg, sizeof(amsg), "@%s  -  %s",
+                                  g_adhoc_hub.account_username(),
+                                  g_adhoc_hub.account_status_msg()[0] ? g_adhoc_hub.account_status_msg() : "Signed in!");
+                    g_os->shell.show_toast("P5PSP ACCOUNT", amsg, p5psp::ui::theme::kAccentEmerald);
+                    g_os->sfx.play(p5psp::ui::UiSound::Toast);
+                } else if (g_adhoc_hub.account_last_error()) {
+                    g_os->shell.show_toast("ACCOUNT ERROR",
+                                           g_adhoc_hub.account_status_msg()[0] ? g_adhoc_hub.account_status_msg() : "Sign-in failed",
+                                           p5psp::ui::theme::kAccentRose);
+                    g_os->sfx.play(p5psp::ui::UiSound::Error);
+                } else {
+                    g_os->shell.show_toast("SIGNED OUT", "P5PSP Account disconnected", p5psp::ui::theme::kAccentAmber);
+                }
+            }
             hs.packets_sent = g_adhoc_hub.packets_sent();
             hs.packets_recv = g_adhoc_hub.packets_recv();
             const std::size_t rn = g_adhoc_hub.room_count() < p5psp::ui::ShellHubState::kMaxVisibleRooms
@@ -3393,9 +3419,25 @@ int main() {
                 g_os->shell.show_toast("HUB SERVER UPDATED", g_adhoc_hub.hub_host(), p5psp::ui::theme::kAccentEmerald);
                 g_os->sfx.play(p5psp::ui::UiSound::Toast);
             } else {
-                g_os->shell.show_toast("INVALID IP ADDRESS", "Use IPv4 format e.g. 192.168.12.157", p5psp::ui::theme::kAccentRose);
+                g_os->shell.show_toast("INVALID IP ADDRESS", "Use IPv4 format e.g. 192.168.12.171", p5psp::ui::theme::kAccentRose);
                 g_os->sfx.play(p5psp::ui::UiSound::Error);
             }
+        } else if (step.action == p5psp::ui::ShellActionKind::HubAuthLogin) {
+            if (g_adhoc_hub.auth_login(step.auth_username, step.auth_password)) {
+                g_os->shell.show_toast("SIGNING IN...", step.auth_username, p5psp::ui::theme::kAccentPsBlue);
+            } else {
+                g_os->shell.show_toast("HUB OFFLINE", "Cannot sign in while disconnected", p5psp::ui::theme::kAccentRose);
+                g_os->sfx.play(p5psp::ui::UiSound::Error);
+            }
+        } else if (step.action == p5psp::ui::ShellActionKind::HubAuthRegister) {
+            if (g_adhoc_hub.auth_register(step.auth_username, step.auth_password, g_os->shell.settings().player_nickname)) {
+                g_os->shell.show_toast("CREATING ACCOUNT...", step.auth_username, p5psp::ui::theme::kAccentPsBlue);
+            } else {
+                g_os->shell.show_toast("HUB OFFLINE", "Cannot create account while disconnected", p5psp::ui::theme::kAccentRose);
+                g_os->sfx.play(p5psp::ui::UiSound::Error);
+            }
+        } else if (step.action == p5psp::ui::ShellActionKind::HubAuthLogout) {
+            g_adhoc_hub.auth_logout();
         } else if (step.action == p5psp::ui::ShellActionKind::DeleteSaveState && step.game_index < game_count) {
             const char* key = (g_art_cache && step.game_index < LauncherArtCache::kMaxGames &&
                                g_art_cache->meta[step.game_index].disc_id[0] != '\0')

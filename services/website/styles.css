@@ -859,3 +859,119 @@ code {
     min-width: 100%;
   }
 }
+
+/* --- P5PSP Online Account Portal --- */
+.account-nav-pill {
+  text-decoration: none;
+  color: var(--text-primary);
+  border-color: rgba(58, 114, 255, 0.45);
+}
+.account-nav-pill:hover {
+  border-color: rgba(96, 165, 250, 0.9);
+  background: rgba(58, 114, 255, 0.18);
+}
+.account-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  gap: 20px;
+}
+.account-card {
+  padding: 24px;
+  border-radius: 18px;
+}
+.auth-tabs {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 18px;
+}
+.auth-form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.field-label {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+.inline-form {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+}
+.inline-form input {
+  flex: 1;
+}
+.auth-msg {
+  font-size: 13px;
+  min-height: 18px;
+}
+.auth-msg.error { color: #f87171; }
+.auth-msg.ok { color: #34d399; }
+.profile-head {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+.profile-avatar {
+  width: 52px;
+  height: 52px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 800;
+  font-size: 18px;
+  color: #fff;
+  box-shadow: 0 0 24px rgba(58, 114, 255, 0.35);
+}
+.profile-handle {
+  font-size: 13px;
+  color: var(--text-secondary);
+  margin-top: 3px;
+}
+.profile-stats-row {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 10px;
+  margin-top: 18px;
+}
+.mini-stat {
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 12px;
+  padding: 10px;
+  text-align: center;
+}
+.mini-stat strong {
+  display: block;
+  font-size: 20px;
+  color: #fff;
+}
+.mini-stat span {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.friends-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+}
+.friend-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  font-size: 14px;
+}
+.verified-handle {
+  color: #60a5fa;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 12px;
+}

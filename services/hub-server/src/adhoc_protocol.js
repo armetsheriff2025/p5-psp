@@ -15,6 +15,11 @@ export const Opcode = {
   LEAVE_ROOM: 0x07,
   ADHOC_DATA: 0x10,
   LAN_BEACON: 0x20,
+  AUTH_REGISTER: 0x30,
+  AUTH_LOGIN: 0x31,
+  AUTH_TOKEN: 0x32,
+  AUTH_LOGOUT: 0x33,
+  AUTH_RESULT: 0x34,
 };
 
 export function readCString(buf, offset, maxLen) {
@@ -155,4 +160,62 @@ export function decodeAdhocData(payload) {
     dataLen,
     data: payload.subarray(22, 22 + dataLen),
   };
+}
+
+// Account Auth binary wire codecs (P5NH v1)
+// AUTH_REGISTER (0x30): username[24] + password[32] + displayName[24] = 80 bytes
+export function decodeAuthRegister(payload) {
+  if (payload.length < 56) return null;
+  return {
+    username: readCString(payload, 0, 24),
+    password: readCString(payload, 24, 32),
+    displayName: payload.length >= 80 ? readCString(payload, 56, 24) : '',
+  };
+}
+
+// AUTH_LOGIN (0x31): username[24] + password[32] = 56 bytes
+export function decodeAuthLogin(payload) {
+  if (payload.length < 56) return null;
+  return {
+    username: readCString(payload, 0, 24),
+    password: readCString(payload, 24, 32),
+  };
+}
+
+// AUTH_TOKEN (0x32): token[64] = 64 bytes
+export function decodeAuthToken(payload) {
+  if (payload.length < 16) return null;
+  return {
+    token: readCString(payload, 0, Math.min(64, payload.length)),
+  };
+}
+
+// AUTH_RESULT (0x34): 168 bytes
+// [0] status (0=Guest/LoggedOut, 1=SignedIn, 2=Error)
+// [1] role (0=player, 1=mod, 2=admin)
+// [2..3] roomsHosted (u16), [4..5] roomsJoined (u16), [6..7] friendsOnline (u16)
+// [8..31] username[24], [32..55] displayName[24], [56..119] token[64], [120..167] message[48]
+export function encodeAuthResult({
+  status = 0,
+  role = 'player',
+  roomsHosted = 0,
+  roomsJoined = 0,
+  friendsOnline = 0,
+  username = '',
+  displayName = '',
+  token = '',
+  message = '',
+}) {
+  const p = Buffer.alloc(168);
+  const roleCode = role === 'admin' ? 2 : role === 'mod' ? 1 : 0;
+  p.writeUInt8(status & 0xff, 0);
+  p.writeUInt8(roleCode, 1);
+  p.writeUInt16LE(Math.min(65535, roomsHosted >>> 0), 2);
+  p.writeUInt16LE(Math.min(65535, roomsJoined >>> 0), 4);
+  p.writeUInt16LE(Math.min(65535, friendsOnline >>> 0), 6);
+  writeCString(p, 8, 24, username);
+  writeCString(p, 32, 24, displayName);
+  writeCString(p, 56, 64, token);
+  writeCString(p, 120, 48, message);
+  return encodePacket(Opcode.AUTH_RESULT, p);
 }

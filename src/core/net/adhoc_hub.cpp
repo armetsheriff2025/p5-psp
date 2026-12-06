@@ -16,6 +16,11 @@ constexpr uint8_t kOpRoomJoined = 0x06u;
 constexpr uint8_t kOpLeaveRoom = 0x07u;
 constexpr uint8_t kOpAdhocData = 0x10u;
 constexpr uint8_t kOpLanBeacon = 0x20u;
+constexpr uint8_t kOpAuthRegister = 0x30u;
+constexpr uint8_t kOpAuthLogin = 0x31u;
+constexpr uint8_t kOpAuthToken = 0x32u;
+constexpr uint8_t kOpAuthLogout = 0x33u;
+constexpr uint8_t kOpAuthResult = 0x34u;
 constexpr size_t kHeaderSize = 16u;
 
 void copy_cstr(char* dst, size_t cap, const char* src) noexcept {
@@ -78,6 +83,10 @@ void build_hub_host_path(char* out, size_t cap) noexcept {
     std::snprintf(out, cap, "%s/hub_host.txt", platform::persistent_root_dir());
 }
 
+void build_account_path(char* out, size_t cap) noexcept {
+    std::snprintf(out, cap, "%s/p5psp_account.txt", platform::persistent_root_dir());
+}
+
 }  // namespace
 
 void AdhocHubClient::init(const char* nickname, const char* default_hub_ip) noexcept {
@@ -86,10 +95,11 @@ void AdhocHubClient::init(const char* nickname, const char* default_hub_ip) noex
     (void)platform::net_init();
 
     copy_cstr(nickname_, sizeof(nickname_), (nickname && nickname[0] != '\0') ? nickname : "PLAYER_PS5");
-    copy_cstr(hub_host_, sizeof(hub_host_), (default_hub_ip && default_hub_ip[0] != '\0') ? default_hub_ip : "192.168.12.157");
+    copy_cstr(hub_host_, sizeof(hub_host_), (default_hub_ip && default_hub_ip[0] != '\0') ? default_hub_ip : "192.168.12.171");
     hub_port_ = kDefaultHubPort;
     (void)platform::net_parse_ipv4(hub_host_, hub_ip_be_);
     load_saved_endpoint();
+    load_saved_account();
 
     const platform::NetworkStatus net = platform::query_network_status();
     derive_mac_from_ip(net.ip_address, nickname_);
@@ -257,7 +267,95 @@ void AdhocHubClient::load_saved_endpoint() noexcept {
             break;
         }
     }
-    (void)set_hub_endpoint(reinterpret_cast<const char*>(buf), kDefaultHubPort, false);
+    const char* saved = reinterpret_cast<const char*>(buf);
+    if (std::strncmp(saved, "192.168.12.157", 14u) == 0) {
+        (void)set_hub_endpoint("192.168.12.171", kDefaultHubPort, true);
+        return;
+    }
+    (void)set_hub_endpoint(saved, kDefaultHubPort, false);
+}
+
+void AdhocHubClient::load_saved_account() noexcept {
+    account_signed_in_ = false;
+    account_token_[0] = '\0';
+    account_username_[0] = '\0';
+    account_display_name_[0] = '\0';
+    char path[256];
+    build_account_path(path, sizeof(path));
+    uint8_t buf[128]{};
+    const size_t n = platform::read_file_bytes(path, buf, sizeof(buf) - 1u, nullptr);
+    if (n == 0u) return;
+    buf[n] = 0u;
+    for (size_t i = 0u; i < n; ++i) {
+        if (buf[i] == '\r' || buf[i] == '\n') {
+            buf[i] = 0u;
+            break;
+        }
+    }
+    copy_cstr(account_token_, sizeof(account_token_), reinterpret_cast<const char*>(buf));
+}
+
+void AdhocHubClient::save_account_token() const noexcept {
+    if (account_token_[0] == '\0') return;
+    char path[256];
+    build_account_path(path, sizeof(path));
+    char line[80];
+    const int n = std::snprintf(line, sizeof(line), "%s\n", account_token_);
+    if (n > 0) {
+        (void)platform::write_file_atomic(path, reinterpret_cast<const uint8_t*>(line), static_cast<size_t>(n));
+    }
+}
+
+void AdhocHubClient::clear_saved_account() noexcept {
+    account_signed_in_ = false;
+    account_role_ = 0u;
+    account_rooms_hosted_ = 0u;
+    account_rooms_joined_ = 0u;
+    account_friends_online_ = 0u;
+    account_username_[0] = '\0';
+    account_display_name_[0] = '\0';
+    account_token_[0] = '\0';
+    char path[256];
+    build_account_path(path, sizeof(path));
+    (void)platform::delete_file(path);
+}
+
+void AdhocHubClient::send_auth_token() noexcept {
+    if (conn_state_ != HubConnState::Connected || account_token_[0] == '\0') return;
+    uint8_t payload[64]{};
+    write_padded_str(payload, 64u, account_token_);
+    (void)queue_tcp_packet(kOpAuthToken, payload, sizeof(payload));
+}
+
+bool AdhocHubClient::auth_register(const char* username, const char* password, const char* display_name) noexcept {
+    if (conn_state_ != HubConnState::Connected || !username || !password || username[0] == '\0' || password[0] == '\0') {
+        return false;
+    }
+    uint8_t payload[80]{};
+    write_padded_str(payload + 0u, 24u, username);
+    write_padded_str(payload + 24u, 32u, password);
+    write_padded_str(payload + 56u, 24u, (display_name && display_name[0] != '\0') ? display_name : nickname_);
+    return queue_tcp_packet(kOpAuthRegister, payload, sizeof(payload));
+}
+
+bool AdhocHubClient::auth_login(const char* username, const char* password) noexcept {
+    if (conn_state_ != HubConnState::Connected || !username || !password || username[0] == '\0' || password[0] == '\0') {
+        return false;
+    }
+    uint8_t payload[56]{};
+    write_padded_str(payload + 0u, 24u, username);
+    write_padded_str(payload + 24u, 32u, password);
+    return queue_tcp_packet(kOpAuthLogin, payload, sizeof(payload));
+}
+
+void AdhocHubClient::auth_logout() noexcept {
+    if (conn_state_ == HubConnState::Connected) {
+        (void)queue_tcp_packet(kOpAuthLogout, nullptr, 0u);
+    }
+    clear_saved_account();
+    copy_cstr(account_status_msg_, sizeof(account_status_msg_), "Signed out");
+    account_last_error_ = false;
+    ++account_event_seq_;
 }
 
 void AdhocHubClient::ensure_udp_sockets() noexcept {
@@ -466,9 +564,54 @@ void AdhocHubClient::handle_hub_packet(uint8_t opcode,
         online_players_ = read_u32_le(payload + 0u);
         active_hub_rooms_ = read_u32_le(payload + 4u);
         read_padded_str(link_code_, sizeof(link_code_), payload + 12u, 8u);
+        if (account_token_[0] != '\0' && !account_signed_in_) {
+            send_auth_token();
+        }
         // Immediately request live room list after HELLO_ACK
         request_room_list(nullptr);
         last_list_req_us_ = now_us;
+        return;
+    }
+
+    if (opcode == kOpAuthResult && payload_len >= 168u) {
+        const uint8_t st = payload[0];
+        const uint8_t role = payload[1];
+        const uint16_t hosted = read_u16_le(payload + 2u);
+        const uint16_t joined = read_u16_le(payload + 4u);
+        const uint16_t friends_on = read_u16_le(payload + 6u);
+        char uname[24]{};
+        char dname[24]{};
+        char tok[64]{};
+        char msg[48]{};
+        read_padded_str(uname, sizeof(uname), payload + 8u, 24u);
+        read_padded_str(dname, sizeof(dname), payload + 32u, 24u);
+        read_padded_str(tok, sizeof(tok), payload + 56u, 64u);
+        read_padded_str(msg, sizeof(msg), payload + 120u, 48u);
+
+        copy_cstr(account_status_msg_, sizeof(account_status_msg_), msg);
+        if (st == 1u) {
+            account_signed_in_ = true;
+            account_last_error_ = false;
+            account_role_ = role;
+            account_rooms_hosted_ = hosted;
+            account_rooms_joined_ = joined;
+            account_friends_online_ = friends_on;
+            copy_cstr(account_username_, sizeof(account_username_), uname);
+            copy_cstr(account_display_name_, sizeof(account_display_name_), dname[0] ? dname : uname);
+            if (tok[0] != '\0') {
+                copy_cstr(account_token_, sizeof(account_token_), tok);
+                save_account_token();
+            }
+            if (account_display_name_[0] != '\0') {
+                copy_cstr(nickname_, sizeof(nickname_), account_display_name_);
+            }
+        } else if (st == 0u) {
+            account_last_error_ = false;
+            clear_saved_account();
+        } else {
+            account_last_error_ = true;
+        }
+        ++account_event_seq_;
         return;
     }
 

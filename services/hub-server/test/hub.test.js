@@ -137,3 +137,98 @@ test('P5PSP Hub Server: REST API, room hosting, peer matching, Ad-Hoc relay & Di
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('P5PSP User Accounts: register, login, binary P5NH auth, web 1-click console link & friends', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'p5psp-acct-test-'));
+  const hub = createP5PspHubServer({
+    httpPort: 0,
+    hubPort: 0,
+    apiSecret: 'test-secret',
+    dataDir: tmpDir,
+  });
+  const { httpPort, hubPort } = await hub.start();
+
+  try {
+    // 1. Register account via REST API
+    const regRes = await fetch(`http://127.0.0.1:${httpPort}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ username: 'ArmetPS5', password: 'secret123', displayName: 'Armet' }),
+    });
+    assert.equal(regRes.status, 201);
+    const regJson = await regRes.json();
+    assert.equal(regJson.account.username, 'ArmetPS5');
+    assert.equal(regJson.account.role, 'admin');
+    const webToken = regJson.token;
+
+    // 2. Connect a PS5 console as guest -> get 6-char Link Code
+    const sock = net.createConnection({ port: hubPort, host: '127.0.0.1' });
+    await new Promise((r) => sock.once('connect', r));
+    const ackProm = nextPacket(sock);
+    sock.write(makeHelloPayload('02:50:55:AA:BB:CC', 'Guest_PS5', 'ULUS10582', 'Naruto'));
+    const ack = await ackProm;
+    const linkCode = ack.payload.subarray(12, 20).toString('utf8').replace(/\0.*$/, '');
+    assert.equal(linkCode.length, 6);
+
+    // 3. Claim Link Code from Website -> verify live AUTH_RESULT pushed over TCP to PS5!
+    const pushProm = nextPacket(sock);
+    const linkRes = await fetch(`http://127.0.0.1:${httpPort}/api/auth/link-console`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${webToken}` },
+      body: JSON.stringify({ code: linkCode }),
+    });
+    assert.equal(linkRes.status, 200);
+    const linkJson = await linkRes.json();
+    assert.equal(linkJson.pushedLive, true);
+
+    const authPkt = await pushProm;
+    assert.equal(authPkt.hdr.opcode, Opcode.AUTH_RESULT);
+    assert.equal(authPkt.payload.readUInt8(0), 1); // SignedIn!
+    const pushedUser = authPkt.payload.subarray(8, 32).toString('utf8').replace(/\0.*$/, '');
+    assert.equal(pushedUser, 'ArmetPS5');
+
+    // 4. Verify /api/auth/me reports PS5 online & playing Naruto!
+    const meRes = await fetch(`http://127.0.0.1:${httpPort}/api/auth/me`, {
+      headers: { authorization: `Bearer ${webToken}` },
+    });
+    assert.equal(meRes.status, 200);
+    const meJson = await meRes.json();
+    assert.equal(meJson.account.online, true);
+    assert.equal(meJson.account.playingGame, 'Naruto');
+
+    // 5. Register second player via binary P5NH AUTH_REGISTER directly from PS5!
+    const sock2 = net.createConnection({ port: hubPort, host: '127.0.0.1' });
+    await new Promise((r) => sock2.once('connect', r));
+    const ack2Prom = nextPacket(sock2);
+    sock2.write(makeHelloPayload('02:50:55:DD:EE:FF', 'Player2', 'UCUS98737', 'God of War'));
+    await ack2Prom;
+
+    const regPayload = Buffer.alloc(80);
+    writeCString(regPayload, 0, 24, 'KratosPS5');
+    writeCString(regPayload, 24, 32, 'sparta99');
+    writeCString(regPayload, 56, 24, 'Kratos');
+    const auth2Prom = nextPacket(sock2);
+    sock2.write(encodePacket(Opcode.AUTH_REGISTER, regPayload));
+    const auth2 = await auth2Prom;
+    assert.equal(auth2.hdr.opcode, Opcode.AUTH_RESULT);
+    assert.equal(auth2.payload.readUInt8(0), 1);
+
+    // 6. Add friend & verify presence!
+    const frRes = await fetch(`http://127.0.0.1:${httpPort}/api/auth/friends`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${webToken}` },
+      body: JSON.stringify({ username: 'KratosPS5' }),
+    });
+    assert.equal(frRes.status, 200);
+    const frJson = await frRes.json();
+    assert.equal(frJson.action, 'added');
+    assert.equal(frJson.friendProfiles[0].online, true);
+    assert.equal(frJson.friendProfiles[0].playingGame, 'God of War');
+
+    sock.destroy();
+    sock2.destroy();
+  } finally {
+    await hub.stop();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

@@ -176,6 +176,9 @@ enum class ShellActionKind : uint8_t {
     HubLeaveRoom,
     HubRefreshRooms,
     HubSetEndpoint,
+    HubAuthLogin,
+    HubAuthRegister,
+    HubAuthLogout,
 };
 
 struct ShellHubState {
@@ -192,6 +195,13 @@ struct ShellHubState {
     uint16_t hub_port = 27312u;
     char local_mac[24]{};
     char discord_link_code[12]{};
+    bool account_signed_in = false;
+    uint16_t account_rooms_hosted = 0u;
+    uint16_t account_rooms_joined = 0u;
+    uint16_t account_friends_online = 0u;
+    char account_username[24]{};
+    char account_display_name[24]{};
+    char account_status_msg[48]{};
     uint32_t packets_sent = 0u;
     uint32_t packets_recv = 0u;
     core::HubRoomInfo rooms[kMaxVisibleRooms]{};
@@ -205,6 +215,8 @@ struct ShellStepResult {
     uint8_t state_slot = 0u;
     uint32_t hub_room_id = 0u;
     char hub_endpoint[32]{};
+    char auth_username[24]{};
+    char auth_password[32]{};
     bool need_pic1_refresh = false;
     bool need_snd0_load = false;
     bool favorite_toggled = false;
@@ -376,8 +388,11 @@ private:
     ShellHubState hub_state_{};
     uint8_t net_menu_idx_ = 0u;      // 0=Player Profile, 1=Local LAN, 2=Online Hub
     uint8_t net_room_cursor_ = 0u;   // 0=Host New Room, 1..N=Discovered Rooms
+    uint8_t profile_btn_idx_ = 0u;   // 0..2 action buttons in Player Profile / Account
     bool osk_open_ = false;
     bool osk_hub_mode_ = false;      // true when editing Hub Server IP:Port
+    uint8_t osk_account_mode_ = 0u;  // 0=Off, 1=LoginUser, 2=LoginPass, 3=RegUser, 4=RegPass
+    char osk_auth_user_[24]{};
     uint8_t osk_row_ = 0u;           // 0..3
     uint8_t osk_col_ = 0u;           // 0..9
     bool osk_upper_ = true;

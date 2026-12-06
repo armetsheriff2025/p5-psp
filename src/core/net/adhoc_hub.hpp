@@ -60,7 +60,7 @@ public:
     static constexpr size_t kMaxPeers = 8u;
     static constexpr size_t kRxPacketCap = 32u;
 
-    void init(const char* nickname, const char* default_hub_ip = "192.168.12.157") noexcept;
+    void init(const char* nickname, const char* default_hub_ip = "192.168.12.171") noexcept;
     void shutdown() noexcept;
 
     void set_mode(HubMode mode) noexcept;
@@ -72,6 +72,11 @@ public:
 
     bool set_hub_endpoint(const char* ip_str, uint16_t port = kDefaultHubPort, bool persist = true) noexcept;
     void load_saved_endpoint() noexcept;
+
+    void load_saved_account() noexcept;
+    bool auth_register(const char* username, const char* password, const char* display_name = nullptr) noexcept;
+    bool auth_login(const char* username, const char* password) noexcept;
+    void auth_logout() noexcept;
 
     /// Drive non-blocking connect, keepalive, room discovery, and TCP/UDP packet draining.
     void poll_tick(uint64_t now_us) noexcept;
@@ -99,6 +104,16 @@ public:
     [[nodiscard]] const char* current_room_disc_id() const noexcept { return current_room_disc_; }
     [[nodiscard]] const char* current_room_title() const noexcept { return current_room_title_; }
     [[nodiscard]] const char* link_code() const noexcept { return link_code_; }
+    [[nodiscard]] bool account_signed_in() const noexcept { return account_signed_in_; }
+    [[nodiscard]] uint8_t account_role() const noexcept { return account_role_; }
+    [[nodiscard]] uint16_t account_rooms_hosted() const noexcept { return account_rooms_hosted_; }
+    [[nodiscard]] uint16_t account_rooms_joined() const noexcept { return account_rooms_joined_; }
+    [[nodiscard]] uint16_t account_friends_online() const noexcept { return account_friends_online_; }
+    [[nodiscard]] const char* account_username() const noexcept { return account_username_; }
+    [[nodiscard]] const char* account_display_name() const noexcept { return account_display_name_; }
+    [[nodiscard]] const char* account_status_msg() const noexcept { return account_status_msg_; }
+    [[nodiscard]] uint32_t account_event_seq() const noexcept { return account_event_seq_; }
+    [[nodiscard]] bool account_last_error() const noexcept { return account_last_error_; }
     [[nodiscard]] const char* hub_host() const noexcept { return hub_host_; }
     [[nodiscard]] uint16_t hub_port() const noexcept { return hub_port_; }
     [[nodiscard]] const uint8_t* local_mac() const noexcept { return local_mac_; }
@@ -121,6 +136,9 @@ private:
     void send_lan_beacon() noexcept;
     bool queue_tcp_packet(uint8_t opcode, const uint8_t* payload, uint16_t payload_len) noexcept;
     void send_hello() noexcept;
+    void send_auth_token() noexcept;
+    void save_account_token() const noexcept;
+    void clear_saved_account() noexcept;
     void handle_hub_packet(uint8_t opcode, const uint8_t* payload, uint16_t payload_len, uint64_t now_us) noexcept;
     void enqueue_rx_packet(const AdhocPacket& pkt) noexcept;
 
@@ -137,6 +155,18 @@ private:
     char disc_id_[16]{};
     char game_title_[48]{};
     char link_code_[12]{};
+
+    bool account_signed_in_ = false;
+    bool account_last_error_ = false;
+    uint8_t account_role_ = 0u;
+    uint16_t account_rooms_hosted_ = 0u;
+    uint16_t account_rooms_joined_ = 0u;
+    uint16_t account_friends_online_ = 0u;
+    uint32_t account_event_seq_ = 0u;
+    char account_username_[24]{};
+    char account_display_name_[24]{};
+    char account_token_[64]{};
+    char account_status_msg_[48]{};
 
     uint32_t online_players_ = 0u;
     uint32_t active_hub_rooms_ = 0u;

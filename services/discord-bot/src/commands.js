@@ -24,7 +24,12 @@ export const SLASH_COMMANDS = [
   new SlashCommandBuilder()
     .setName('link-ps5')
     .setDescription('Link your PS5 console using the 6-char code from Network -> Player Profile')
-    .addStringOption((opt) => opt.setName('code').setDescription('6-character Discord Link Code shown on your PS5').setRequired(true)),
+    .addStringOption((opt) => opt.setName('code').setDescription('6-character Link Code shown on your PS5').setRequired(true)),
+
+  new SlashCommandBuilder()
+    .setName('profile')
+    .setDescription('Inspect a P5PSP Online Account profile, stats, and live PS5 presence')
+    .addStringOption((opt) => opt.setName('username').setDescription('P5PSP @username (leave blank to check your linked Discord account)').setRequired(false)),
 
   new SlashCommandBuilder()
     .setName('setup-server')
@@ -217,10 +222,49 @@ export async function handleSlashCommand(interaction, { hubApi, autoMod }) {
         }
       }
       return interaction.editReply(
-        `PS5 console linked! Profile **${res.linked.nickname}** (\`${res.linked.mac}\`) is now connected to your Discord account and the **PS5 Player** role has been granted.`
+        `PS5 console linked! Profile **${res.linked.nickname}**${res.linked.username ? ` (\`@${res.linked.username}\`)` : ''} (\`${res.linked.mac}\`) is now connected to your Discord account and the **PS5 Player** role has been granted.`
       );
     } catch (err) {
       return interaction.editReply(`Link failed: ${err.message}. Check your 6-char code in **P5PSP -> Network -> Player Profile**.`);
+    }
+  }
+
+  if (commandName === 'profile') {
+    await interaction.deferReply();
+    const uname = interaction.options.getString('username')?.trim();
+    try {
+      const qs = uname
+        ? `username=${encodeURIComponent(uname.replace(/^@/, ''))}`
+        : `discordUserId=${encodeURIComponent(interaction.user.id)}`;
+      const data = await hubApi(`/api/accounts?${qs}`);
+      const acc = data.account;
+      if (!acc) {
+        const l = data.linked;
+        return interaction.editReply(
+          `Linked PS5 Console: **${l.nickname}** (\`${l.mac}\`). Create or sign in to a **P5PSP Account** on the website or PS5 to unlock full stats & friends!`
+        );
+      }
+      const embed = new EmbedBuilder()
+        .setTitle(`${acc.displayName} (@${acc.username})`)
+        .setColor(acc.online ? 0x34d399 : 0x3a72ff)
+        .setDescription(acc.bio || 'P5PSP Online Player')
+        .addFields(
+          { name: 'Status', value: acc.online ? (acc.playingGame ? `Playing **${acc.playingGame}**` : 'Online on PS5') : 'Offline', inline: true },
+          { name: 'Rooms Hosted', value: String(acc.stats?.roomsHosted ?? 0), inline: true },
+          { name: 'Rooms Joined', value: String(acc.stats?.roomsJoined ?? 0), inline: true },
+          { name: 'Linked PS5s', value: String((acc.linkedMacs || []).length), inline: true },
+          { name: 'Friends', value: String((acc.friends || []).length), inline: true },
+          { name: 'Role', value: acc.role || 'player', inline: true }
+        )
+        .setFooter({ text: 'P5PSP Online Network' })
+        .setTimestamp();
+      return interaction.editReply({ embeds: [embed] });
+    } catch {
+      return interaction.editReply(
+        uname
+          ? `No P5PSP account found for \`@${uname.replace(/^@/, '')}\`.`
+          : 'You have not linked a P5PSP account yet. Sign in on the P5PSP website or PS5, then run `/link-ps5 <code>`!'
+      );
     }
   }
 

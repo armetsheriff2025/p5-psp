@@ -26,14 +26,20 @@
 
       <nav class="nav-links" aria-label="Primary">
         <a href="#lobbies">Live Lobbies</a>
+        <a href="#account">Account</a>
         <a href="#compat">Compatibility</a>
         <a href="#downloads">Downloads</a>
         <a href="#discord">Discord</a>
       </nav>
 
-      <div class="hub-pill" id="hubStatusPill" title="Live connection to P5PSP Hub">
-        <span class="pulse-dot" id="hubPulse"></span>
-        <span id="hubPillText">Connecting to Hub...</span>
+      <div style="display:flex;align-items:center;gap:10px;">
+        <a class="hub-pill account-nav-pill" id="navAccountPill" href="#account" title="P5PSP Online Account">
+          <span id="navAccountText">Sign In</span>
+        </a>
+        <div class="hub-pill" id="hubStatusPill" title="Live connection to P5PSP Hub">
+          <span class="pulse-dot" id="hubPulse"></span>
+          <span id="hubPillText">Connecting to Hub...</span>
+        </div>
       </div>
     </div>
   </header>
@@ -126,6 +132,109 @@
 
       <div id="lobbiesGrid" class="lobbies-grid">
         <!-- Populated live via SSE -->
+      </div>
+    </section>
+
+    <!-- P5PSP Online Account Portal -->
+    <section class="section container" id="account">
+      <div class="section-head">
+        <div>
+          <span class="eyebrow">P5PSP Network Identity</span>
+          <h2>P5PSP Online Account</h2>
+        </div>
+        <div class="endpoint-box glass">
+          <span class="endpoint-label">Registered Accounts</span>
+          <code id="statAccounts">0</code>
+        </div>
+      </div>
+
+      <!-- Signed-Out Auth Card -->
+      <div id="authLoggedOut" class="account-grid">
+        <div class="account-card glass">
+          <div class="auth-tabs" role="tablist">
+            <button type="button" class="pill active" id="tabSignIn">Sign In</button>
+            <button type="button" class="pill" id="tabRegister">Create Account</button>
+          </div>
+          <form id="authForm" class="auth-form">
+            <label class="field-label">
+              <span>Username</span>
+              <input type="text" id="authUsername" class="search-input glass" placeholder="e.g. ArmetPS5" minlength="3" maxlength="20" required />
+            </label>
+            <label class="field-label" id="displayNameWrap" style="display:none;">
+              <span>Display Name (optional)</span>
+              <input type="text" id="authDisplayName" class="search-input glass" placeholder="Shown in PS5 lobbies" maxlength="23" />
+            </label>
+            <label class="field-label">
+              <span>Password</span>
+              <input type="password" id="authPassword" class="search-input glass" placeholder="At least 4 characters" minlength="4" maxlength="64" required />
+            </label>
+            <div id="authError" class="auth-msg error" style="display:none;"></div>
+            <button type="submit" class="btn btn-primary" id="authSubmitBtn">Sign In to P5PSP</button>
+          </form>
+        </div>
+
+        <div class="account-card glass">
+          <h3>Why Sign In?</h3>
+          <ul class="release-list" style="margin-top:12px;">
+            <li><strong>1-Click PS5 Console Linking:</strong> Enter your PS5&rsquo;s 6-char Link Code here and your PS5 signs in instantaneously over the Hub &mdash; zero typing on DualSense!</li>
+            <li><strong>Verified <code>@handle</code> in Lobbies:</strong> Stand out across PS5 Online Hub, this live web dashboard, and Discord <code>#live-lobbies</code>.</li>
+            <li><strong>Friends &amp; Live Presence:</strong> Add friends by <code>@username</code> and see who&rsquo;s online and what PSP game they&rsquo;re playing.</li>
+            <li><strong>Persistent Multiplayer Stats:</strong> Track rooms hosted, rooms joined, linked PS5 consoles, and Discord <code>/profile</code>.</li>
+          </ul>
+        </div>
+      </div>
+
+      <!-- Signed-In Account Dashboard -->
+      <div id="authLoggedIn" class="account-grid" style="display:none;">
+        <div class="account-card glass">
+          <div class="profile-head">
+            <div class="profile-avatar" id="profAvatar">P5</div>
+            <div>
+              <h3 id="profDisplayName">Player</h3>
+              <div class="profile-handle"><code id="profUsername">@player</code> &middot; <span id="profOnlineBadge" class="status-badge status-playable">Web Active</span></div>
+            </div>
+            <button type="button" class="btn btn-ghost" id="btnSignOut" style="margin-left:auto;padding:8px 14px;font-size:13px;">Sign Out</button>
+          </div>
+          <div class="profile-stats-row">
+            <div class="mini-stat"><strong id="profHosted">0</strong><span>Hosted</span></div>
+            <div class="mini-stat"><strong id="profJoined">0</strong><span>Joined</span></div>
+            <div class="mini-stat"><strong id="profConsoles">0</strong><span>PS5s Linked</span></div>
+          </div>
+          <form id="profileForm" class="auth-form" style="margin-top:16px;">
+            <label class="field-label">
+              <span>Display Name</span>
+              <input type="text" id="editDisplayName" class="search-input glass" maxlength="23" />
+            </label>
+            <label class="field-label">
+              <span>Bio / Status</span>
+              <input type="text" id="editBio" class="search-input glass" maxlength="120" />
+            </label>
+            <div style="display:flex;gap:10px;align-items:center;">
+              <button type="submit" class="btn btn-secondary" style="padding:10px 16px;">Save Profile</button>
+              <span id="profileMsg" class="auth-msg ok"></span>
+            </div>
+          </form>
+        </div>
+
+        <div class="account-card glass">
+          <h3>Link PS5 Console</h3>
+          <p style="color:var(--text-secondary);font-size:14px;margin:6px 0 12px;">
+            Open <strong>P5PSP &rarr; Network &rarr; Player Profile</strong> on your PS5 and enter the 6-character Link Code below to sign your PS5 in automatically:
+          </p>
+          <form id="linkConsoleForm" class="inline-form">
+            <input type="text" id="linkCodeInput" class="search-input glass" placeholder="e.g. A3F91C" maxlength="8" style="text-transform:uppercase;font-family:'JetBrains Mono',monospace;" required />
+            <button type="submit" class="btn btn-primary" style="padding:10px 18px;">Link PS5</button>
+          </form>
+          <div id="linkConsoleMsg" class="auth-msg" style="margin-top:8px;"></div>
+
+          <h3 style="margin-top:22px;">Friends &amp; Presence</h3>
+          <form id="friendForm" class="inline-form" style="margin-top:10px;">
+            <input type="text" id="friendUserInput" class="search-input glass" placeholder="Add/remove @username..." maxlength="20" required />
+            <button type="submit" class="btn btn-secondary" style="padding:10px 16px;">Add / Toggle</button>
+          </form>
+          <div id="friendMsg" class="auth-msg" style="margin-top:6px;"></div>
+          <div id="friendsList" class="friends-list"></div>
+        </div>
       </div>
     </section>
 

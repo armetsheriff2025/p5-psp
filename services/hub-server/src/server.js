@@ -10,9 +10,13 @@ import {
   HEADER_SIZE,
   Opcode,
   decodeAdhocData,
+  decodeAuthLogin,
+  decodeAuthRegister,
+  decodeAuthToken,
   decodeHeader,
   decodeHello,
   decodeJoinOrHost,
+  encodeAuthResult,
   encodeHelloAck,
   encodeRoomJoined,
   encodeRoomList,
@@ -53,26 +57,79 @@ export function createP5PspHubServer(options = {}) {
   let nextRoomId = 1;
   let totalRelayedPackets = 0;
 
+  function getOnlineAccountMap() {
+    const map = new Map();
+    for (const c of clients.values()) {
+      if (c.accountUsername) {
+        map.set(HubStore.normalizeUsername(c.accountUsername), c);
+      }
+    }
+    return map;
+  }
+
+  function countOnlineFriends(acc) {
+    if (!acc || !Array.isArray(acc.friends) || acc.friends.length === 0) return 0;
+    const onlineMap = getOnlineAccountMap();
+    let count = 0;
+    for (const f of acc.friends) {
+      if (onlineMap.has(HubStore.normalizeUsername(f))) count++;
+    }
+    return count;
+  }
+
+  function applyAccountToClient(client, acc, token, message = 'Signed in!') {
+    client.accountUsername = acc ? acc.username : null;
+    client.sessionToken = token || null;
+    if (acc && acc.displayName) {
+      client.nickname = acc.displayName;
+    }
+    if (!client.socket.destroyed) {
+      client.socket.write(encodeAuthResult({
+        status: acc ? 1 : 0,
+        role: acc?.role || 'player',
+        roomsHosted: acc?.stats?.roomsHosted || 0,
+        roomsJoined: acc?.stats?.roomsJoined || 0,
+        friendsOnline: countOnlineFriends(acc),
+        username: acc?.username || '',
+        displayName: acc?.displayName || client.nickname || '',
+        token: token || '',
+        message,
+      }));
+    }
+    broadcastSse('status', getStatusSnapshot());
+  }
+
   function publicRoomSummary(room) {
     return {
       id: room.id,
       discId: room.discId,
       gameTitle: room.gameTitle,
       hostNick: room.hostNick,
+      hostUsername: room.players[0]?.accountUsername || null,
       playerCount: room.players.length,
       maxPlayers: room.maxPlayers,
-      players: room.players.map((p) => ({ nickname: p.nickname, mac: p.mac })),
+      players: room.players.map((p) => ({
+        nickname: p.nickname,
+        mac: p.mac,
+        username: p.accountUsername || null,
+      })),
       createdAt: room.createdAt,
     };
   }
 
   function getStatusSnapshot() {
+    let signedInPlayers = 0;
+    for (const c of clients.values()) {
+      if (c.accountUsername) signedInPlayers++;
+    }
     return {
       service: 'P5PSP Online Hub',
-      version: '1.0.0',
+      version: '1.1.0',
       uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
       hubPort,
       onlinePlayers: clients.size,
+      signedInPlayers,
+      registeredAccounts: Object.keys(store.accounts).length,
       activeRooms: rooms.size,
       totalRelayedPackets,
       linkedDiscordUsers: Object.keys(store.linkedProfiles).length,
@@ -142,11 +199,13 @@ export function createP5PspHubServer(options = {}) {
       if (!hello) return;
       client.mac = hello.mac;
       client.macBytes = hello.macBytes;
-      client.nickname = hello.nickname;
+      if (!client.accountUsername) {
+        client.nickname = hello.nickname;
+      }
       client.discId = hello.discId;
       client.gameTitle = hello.gameTitle;
       if (!client.linkCode) {
-        client.linkCode = store.issueLinkCode(client.nickname, client.mac);
+        client.linkCode = store.issueLinkCode(client.nickname, client.mac, client.id);
       }
       client.socket.write(encodeHelloAck({
         onlinePlayers: clients.size,
@@ -202,6 +261,9 @@ export function createP5PspHubServer(options = {}) {
 
       room.players.push(client);
       client.roomId = room.id;
+      if (client.accountUsername) {
+        store.recordRoomStat(HubStore.normalizeUsername(client.accountUsername), created ? 'roomsHosted' : 'roomsJoined');
+      }
 
       const joinedPkt = encodeRoomJoined(room);
       for (const peer of room.players) {
@@ -222,6 +284,71 @@ export function createP5PspHubServer(options = {}) {
 
     if (opcode === Opcode.LEAVE_ROOM) {
       leaveCurrentRoom(client);
+      return;
+    }
+
+    if (opcode === Opcode.AUTH_REGISTER) {
+      const req = decodeAuthRegister(payload);
+      if (!req) return;
+      const res = store.registerAccount({
+        username: req.username,
+        password: req.password,
+        displayName: req.displayName || client.nickname,
+        source: 'ps5',
+        mac: client.mac,
+      });
+      if (res.error) {
+        if (!client.socket.destroyed) {
+          client.socket.write(encodeAuthResult({ status: 2, message: res.error }));
+        }
+        return;
+      }
+      applyAccountToClient(client, res.account, res.token, 'Account created!');
+      return;
+    }
+
+    if (opcode === Opcode.AUTH_LOGIN) {
+      const req = decodeAuthLogin(payload);
+      if (!req) return;
+      const res = store.loginAccount({
+        username: req.username,
+        password: req.password,
+        source: 'ps5',
+        mac: client.mac,
+      });
+      if (res.error) {
+        if (!client.socket.destroyed) {
+          client.socket.write(encodeAuthResult({ status: 2, message: res.error }));
+        }
+        return;
+      }
+      applyAccountToClient(client, res.account, res.token, 'Welcome back!');
+      return;
+    }
+
+    if (opcode === Opcode.AUTH_TOKEN) {
+      const req = decodeAuthToken(payload);
+      if (!req) return;
+      const acc = store.getAccountByToken(req.token);
+      if (!acc) {
+        if (!client.socket.destroyed) {
+          client.socket.write(encodeAuthResult({ status: 0, message: 'Session expired' }));
+        }
+        return;
+      }
+      if (client.mac && !acc.linkedMacs.includes(client.mac)) {
+        acc.linkedMacs.push(client.mac);
+        store.save();
+      }
+      applyAccountToClient(client, acc, req.token, 'Auto signed in');
+      return;
+    }
+
+    if (opcode === Opcode.AUTH_LOGOUT) {
+      if (client.sessionToken) {
+        store.revokeSession(client.sessionToken);
+      }
+      applyAccountToClient(client, null, '', 'Signed out');
       return;
     }
 
@@ -264,6 +391,8 @@ export function createP5PspHubServer(options = {}) {
       gameTitle: '',
       roomId: 0,
       linkCode: null,
+      accountUsername: null,
+      sessionToken: null,
       udpEndpoint: null,
       lastSeen: Date.now(),
       rxBuf: Buffer.alloc(0),
@@ -366,6 +495,19 @@ export function createP5PspHubServer(options = {}) {
     return tok === apiSecret;
   }
 
+  function extractBearerToken(req) {
+    const h = String(req.headers.authorization || '');
+    if (h.toLowerCase().startsWith('bearer ')) return h.slice(7).trim();
+    return String(req.headers['x-p5psp-token'] || '').trim();
+  }
+
+  function getAuthAccount(req) {
+    const tok = extractBearerToken(req);
+    if (!tok) return null;
+    const acc = store.getAccountByToken(tok);
+    return acc ? { account: acc, token: tok } : null;
+  }
+
   const httpServer = http.createServer(async (req, res) => {
     const urlObj = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
     const pathname = urlObj.pathname;
@@ -374,10 +516,159 @@ export function createP5PspHubServer(options = {}) {
       res.writeHead(204, {
         'access-control-allow-origin': '*',
         'access-control-allow-methods': 'GET, POST, DELETE, OPTIONS',
-        'access-control-allow-headers': 'content-type, x-p5psp-secret',
+        'access-control-allow-headers': 'content-type, authorization, x-p5psp-secret, x-p5psp-token',
       });
       res.end();
       return;
+    }
+
+    // --- P5PSP User Accounts & Presence REST API ---
+    if (pathname === '/api/auth/register' && req.method === 'POST') {
+      try {
+        const body = await readJsonBody(req);
+        const result = store.registerAccount({
+          username: body.username,
+          password: body.password,
+          displayName: body.displayName,
+          source: 'web',
+        });
+        if (result.error) return sendJson(res, 400, { error: result.error });
+        broadcastSse('status', getStatusSnapshot());
+        return sendJson(res, 201, {
+          ok: true,
+          token: result.token,
+          account: store.publicAccount(result.account, getOnlineAccountMap()),
+        });
+      } catch {
+        return sendJson(res, 400, { error: 'Invalid JSON' });
+      }
+    }
+
+    if (pathname === '/api/auth/login' && req.method === 'POST') {
+      try {
+        const body = await readJsonBody(req);
+        const result = store.loginAccount({
+          username: body.username,
+          password: body.password,
+          source: 'web',
+        });
+        if (result.error) return sendJson(res, 401, { error: result.error });
+        return sendJson(res, 200, {
+          ok: true,
+          token: result.token,
+          account: store.publicAccount(result.account, getOnlineAccountMap()),
+        });
+      } catch {
+        return sendJson(res, 400, { error: 'Invalid JSON' });
+      }
+    }
+
+    if (pathname === '/api/auth/logout' && req.method === 'POST') {
+      const tok = extractBearerToken(req);
+      if (tok) store.revokeSession(tok);
+      return sendJson(res, 200, { ok: true });
+    }
+
+    if (pathname === '/api/auth/me' && req.method === 'GET') {
+      const auth = getAuthAccount(req);
+      if (!auth) return sendJson(res, 401, { error: 'Not signed in' });
+      const onlineMap = getOnlineAccountMap();
+      const pub = store.publicAccount(auth.account, onlineMap);
+      const friendProfiles = (auth.account.friends || [])
+        .map((uname) => store.accounts[HubStore.normalizeUsername(uname)])
+        .filter(Boolean)
+        .map((f) => store.publicAccount(f, onlineMap));
+      return sendJson(res, 200, { ok: true, account: pub, friendProfiles });
+    }
+
+    if (pathname === '/api/auth/profile' && req.method === 'POST') {
+      const auth = getAuthAccount(req);
+      if (!auth) return sendJson(res, 401, { error: 'Not signed in' });
+      try {
+        const body = await readJsonBody(req);
+        const canon = HubStore.normalizeUsername(auth.account.username);
+        const updated = store.updateAccountProfile(canon, body);
+        // Live-sync displayName to any connected PS5 console signed into this account!
+        for (const c of clients.values()) {
+          if (c.accountUsername && HubStore.normalizeUsername(c.accountUsername) === canon) {
+            applyAccountToClient(c, updated, c.sessionToken, 'Profile updated');
+          }
+        }
+        return sendJson(res, 200, { ok: true, account: store.publicAccount(updated, getOnlineAccountMap()) });
+      } catch {
+        return sendJson(res, 400, { error: 'Invalid JSON' });
+      }
+    }
+
+    if (pathname === '/api/auth/link-console' && req.method === 'POST') {
+      const auth = getAuthAccount(req);
+      if (!auth) return sendJson(res, 401, { error: 'Not signed in' });
+      try {
+        const body = await readJsonBody(req);
+        const canon = HubStore.normalizeUsername(auth.account.username);
+        const claimed = store.claimLinkCodeForAccount(body.code, canon);
+        if (!claimed) return sendJson(res, 404, { error: 'Invalid or expired 6-char PS5 Link Code' });
+        // Push live sign-in immediately to the connected PS5 console!
+        let pushedLive = false;
+        for (const c of clients.values()) {
+          if ((claimed.entry.clientId && c.id === claimed.entry.clientId) || c.mac === claimed.entry.mac) {
+            applyAccountToClient(c, claimed.account, claimed.token, 'Linked from Web!');
+            pushedLive = true;
+          }
+        }
+        return sendJson(res, 200, {
+          ok: true,
+          pushedLive,
+          mac: claimed.entry.mac,
+          account: store.publicAccount(claimed.account, getOnlineAccountMap()),
+        });
+      } catch {
+        return sendJson(res, 400, { error: 'Invalid JSON' });
+      }
+    }
+
+    if (pathname === '/api/auth/friends' && req.method === 'POST') {
+      const auth = getAuthAccount(req);
+      if (!auth) return sendJson(res, 401, { error: 'Not signed in' });
+      try {
+        const body = await readJsonBody(req);
+        const canon = HubStore.normalizeUsername(auth.account.username);
+        const result = store.toggleFriend(canon, body.username);
+        if (result.error) return sendJson(res, 400, { error: result.error });
+        const onlineMap = getOnlineAccountMap();
+        const friendProfiles = result.friends
+          .map((uname) => store.accounts[HubStore.normalizeUsername(uname)])
+          .filter(Boolean)
+          .map((f) => store.publicAccount(f, onlineMap));
+        return sendJson(res, 200, { ok: true, ...result, friendProfiles });
+      } catch {
+        return sendJson(res, 400, { error: 'Invalid JSON' });
+      }
+    }
+
+    if (pathname === '/api/accounts' && req.method === 'GET') {
+      const onlineMap = getOnlineAccountMap();
+      const qUser = (urlObj.searchParams.get('username') || '').trim();
+      const qDiscord = (urlObj.searchParams.get('discordUserId') || '').trim();
+      if (qUser) {
+        const acc = store.accounts[HubStore.normalizeUsername(qUser)];
+        if (!acc) return sendJson(res, 404, { error: 'Account not found' });
+        return sendJson(res, 200, { account: store.publicAccount(acc, onlineMap) });
+      }
+      if (qDiscord) {
+        const acc = Object.values(store.accounts).find((a) => a.discordUserId === qDiscord);
+        const linked = store.linkedProfiles[qDiscord] || null;
+        if (!acc && !linked) return sendJson(res, 404, { error: 'No linked P5PSP account found' });
+        return sendJson(res, 200, {
+          account: acc ? store.publicAccount(acc, onlineMap) : null,
+          linked,
+        });
+      }
+      const list = Object.values(store.accounts)
+        .map((a) => store.publicAccount(a, onlineMap))
+        .sort((a, b) => (b.online - a.online) || (b.stats.roomsHosted - a.stats.roomsHosted))
+        .slice(0, 50);
+      return sendJson(res, 200, { total: Object.keys(store.accounts).length, accounts: list });
     }
 
     // REST API Endpoints
@@ -425,7 +716,18 @@ export function createP5PspHubServer(options = {}) {
       if (!checkAuth(req)) return sendJson(res, 401, { error: 'Unauthorized' });
       try {
         const body = await readJsonBody(req);
-        const linked = store.claimLinkCode(body.code, body.discordUserId, body.discordTag);
+        const key = String(body.code || '').trim().toUpperCase();
+        const pending = store.pendingLinkCodes.get(key);
+        let acctUser = null;
+        if (pending) {
+          for (const c of clients.values()) {
+            if ((pending.clientId && c.id === pending.clientId) || c.mac === pending.mac) {
+              acctUser = c.accountUsername || null;
+              break;
+            }
+          }
+        }
+        const linked = store.claimLinkCode(body.code, body.discordUserId, body.discordTag, acctUser);
         if (!linked) return sendJson(res, 404, { error: 'Invalid or expired PS5 link code' });
         broadcastSse('status', getStatusSnapshot());
         return sendJson(res, 200, { ok: true, linked });

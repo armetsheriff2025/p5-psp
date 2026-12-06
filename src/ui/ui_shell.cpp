@@ -834,6 +834,7 @@ ShellStepResult UiShell::update_60hz(const platform::PadState& pad, UiSoundscape
             osk_open_ = false;
             osk_search_mode_ = false;
             osk_hub_mode_ = false;
+            osk_account_mode_ = 0u;
             play_sfx(UiSound::OverlayClose);
         } else if (p_left) {
             osk_col_ = (osk_col_ == 0u) ? 9u : static_cast<uint8_t>(osk_col_ - 1u);
@@ -875,19 +876,52 @@ ShellStepResult UiShell::update_60hz(const platform::PadState& pad, UiSoundscape
                         show_toast("Search Filter Applied", smsg, theme::kAccentPsBlue);
                     }
                     osk_search_mode_ = false;
+                    osk_open_ = false;
                 } else if (osk_hub_mode_) {
                     if (osk_buf_[0] != '\0') {
                         res.action = ShellActionKind::HubSetEndpoint;
                         std::snprintf(res.hub_endpoint, sizeof(res.hub_endpoint), "%s", osk_buf_);
                     }
                     osk_hub_mode_ = false;
+                    osk_open_ = false;
+                } else if (osk_account_mode_ == 1u || osk_account_mode_ == 3u) {
+                    if (std::strlen(osk_buf_) >= 3u) {
+                        std::snprintf(osk_auth_user_, sizeof(osk_auth_user_), "%s", osk_buf_);
+                        osk_buf_[0] = '\0';
+                        osk_account_mode_ = (osk_account_mode_ == 1u) ? 2u : 4u;
+                        osk_upper_ = false;
+                        play_sfx(UiSound::Confirm);
+                        if (sfx) sfx->tick_60hz();
+                        return res;
+                    } else {
+                        show_toast("USERNAME TOO SHORT", "Use 3-20 letters, digits, _ or -", theme::kAccentRose);
+                        play_sfx(UiSound::Error);
+                        if (sfx) sfx->tick_60hz();
+                        return res;
+                    }
+                } else if (osk_account_mode_ == 2u || osk_account_mode_ == 4u) {
+                    if (std::strlen(osk_buf_) >= 4u) {
+                        res.action = (osk_account_mode_ == 2u) ? ShellActionKind::HubAuthLogin
+                                                               : ShellActionKind::HubAuthRegister;
+                        std::snprintf(res.auth_username, sizeof(res.auth_username), "%s", osk_auth_user_);
+                        std::snprintf(res.auth_password, sizeof(res.auth_password), "%s", osk_buf_);
+                        osk_account_mode_ = 0u;
+                        osk_open_ = false;
+                    } else {
+                        show_toast("PASSWORD TOO SHORT", "Use at least 4 characters", theme::kAccentRose);
+                        play_sfx(UiSound::Error);
+                        if (sfx) sfx->tick_60hz();
+                        return res;
+                    }
                 } else if (osk_buf_[0] != '\0') {
                     std::snprintf(settings_.player_nickname, sizeof(settings_.player_nickname), "%s", osk_buf_);
                     persist_shell_settings();
                     res.settings_changed = true;
                     show_toast("Profile Updated", settings_.player_nickname, theme::kAccentPsBlue);
+                    osk_open_ = false;
+                } else {
+                    osk_open_ = false;
                 }
-                osk_open_ = false;
                 play_sfx(UiSound::Confirm);
             } else if (ch == '<') {
                 const size_t len = std::strlen(osk_buf_);
@@ -898,7 +932,7 @@ ShellStepResult UiShell::update_60hz(const platform::PadState& pad, UiSoundscape
                 play_sfx(UiSound::Back);
             } else {
                 const size_t len = std::strlen(osk_buf_);
-                const size_t max_chars = osk_hub_mode_ ? 24u : 18u;
+                const size_t max_chars = (osk_hub_mode_ || osk_account_mode_ != 0u) ? 24u : 18u;
                 if (len + 1u < sizeof(osk_buf_) && len < max_chars) {
                     osk_buf_[len] = (ch == '_' && osk_search_mode_) ? ' ' : ch;
                     osk_buf_[len + 1u] = '\0';
@@ -1451,15 +1485,49 @@ ShellStepResult UiShell::update_60hz(const platform::PadState& pad, UiSoundscape
             if (p_circ) {
                 tab_panel_open_ = false;
                 play_sfx(UiSound::Back);
-            } else if (net_menu_idx_ == 0u && (p_cross || p_sq)) {
-                std::snprintf(osk_buf_, sizeof(osk_buf_), "%s", settings_.player_nickname);
-                osk_row_ = 1u;
-                osk_col_ = 0u;
-                osk_upper_ = true;
-                osk_search_mode_ = false;
-                osk_hub_mode_ = false;
-                osk_open_ = true;
-                play_sfx(UiSound::OverlayOpen);
+            } else if (net_menu_idx_ == 0u) {
+                const uint8_t btn_count = hub_state_.account_signed_in ? 2u : 3u;
+                if (profile_btn_idx_ >= btn_count) profile_btn_idx_ = 0u;
+                if (p_left) {
+                    profile_btn_idx_ = (profile_btn_idx_ == 0u) ? static_cast<uint8_t>(btn_count - 1u)
+                                                                : static_cast<uint8_t>(profile_btn_idx_ - 1u);
+                    play_sfx(UiSound::Move);
+                } else if (p_right) {
+                    profile_btn_idx_ = static_cast<uint8_t>((profile_btn_idx_ + 1u) % btn_count);
+                    play_sfx(UiSound::Move);
+                } else if (p_cross || p_sq) {
+                    const uint8_t chosen = p_sq ? static_cast<uint8_t>(btn_count - 1u) : profile_btn_idx_;
+                    if (!hub_state_.account_signed_in && (chosen == 0u || chosen == 1u)) {
+                        if (!hub_state_.connected) {
+                            show_toast("HUB OFFLINE", "Connect to P5PSP Online Hub first", theme::kAccentRose);
+                            play_sfx(UiSound::Error);
+                        } else {
+                            osk_buf_[0] = '\0';
+                            osk_auth_user_[0] = '\0';
+                            osk_row_ = 1u;
+                            osk_col_ = 0u;
+                            osk_upper_ = false;
+                            osk_search_mode_ = false;
+                            osk_hub_mode_ = false;
+                            osk_account_mode_ = (chosen == 0u) ? 1u : 3u;
+                            osk_open_ = true;
+                            play_sfx(UiSound::OverlayOpen);
+                        }
+                    } else if (hub_state_.account_signed_in && chosen == 0u) {
+                        res.action = ShellActionKind::HubAuthLogout;
+                        play_sfx(UiSound::Back);
+                    } else {
+                        std::snprintf(osk_buf_, sizeof(osk_buf_), "%s", settings_.player_nickname);
+                        osk_row_ = 1u;
+                        osk_col_ = 0u;
+                        osk_upper_ = true;
+                        osk_search_mode_ = false;
+                        osk_hub_mode_ = false;
+                        osk_account_mode_ = 0u;
+                        osk_open_ = true;
+                        play_sfx(UiSound::OverlayOpen);
+                    }
+                }
             } else if (net_menu_idx_ != 0u) {
                 if (p_up && total_rows > 1u) {
                     net_room_cursor_ = (net_room_cursor_ == 0u) ? static_cast<uint8_t>(total_rows - 1u)
@@ -1477,7 +1545,7 @@ ShellStepResult UiShell::update_60hz(const platform::PadState& pad, UiSoundscape
                                       hub_state_.hub_host, static_cast<unsigned>(hub_state_.hub_port));
                     } else {
                         std::snprintf(osk_buf_, sizeof(osk_buf_), "%s",
-                                      hub_state_.hub_host[0] ? hub_state_.hub_host : "192.168.12.157");
+                                      hub_state_.hub_host[0] ? hub_state_.hub_host : "192.168.12.171");
                     }
                     osk_row_ = 0u;
                     osk_col_ = 0u;
@@ -2605,12 +2673,17 @@ void UiShell::draw_multiplayer_hub(UiCanvas& canvas, const UiFontAtlas& font) co
         canvas.fill_rect(lx + 42, ly + 82, kLW - 84, 1, theme::kGlassBorder);
 
         char prof_sub[96];
-        if (hub_state_.discord_link_code[0] != '\0') {
-            std::snprintf(prof_sub, sizeof(prof_sub), "Nickname: %s  |  Discord Link Code: %s",
+        if (hub_state_.account_signed_in && hub_state_.account_username[0] != '\0') {
+            std::snprintf(prof_sub, sizeof(prof_sub), "Signed in as @%s  |  Hosted %u, Joined %u",
+                          hub_state_.account_username,
+                          static_cast<unsigned>(hub_state_.account_rooms_hosted),
+                          static_cast<unsigned>(hub_state_.account_rooms_joined));
+        } else if (hub_state_.discord_link_code[0] != '\0') {
+            std::snprintf(prof_sub, sizeof(prof_sub), "Guest (%s)  |  Sign in or Link Code: %s",
                           settings_.player_nickname[0] ? settings_.player_nickname : "Player",
                           hub_state_.discord_link_code);
         } else {
-            std::snprintf(prof_sub, sizeof(prof_sub), "Nickname: %s  |  Virtual PSP MAC & Discord Link",
+            std::snprintf(prof_sub, sizeof(prof_sub), "Guest (%s)  |  P5PSP Account, MAC & Link Code",
                           settings_.player_nickname[0] ? settings_.player_nickname : "Player");
         }
         char online_sub[96];
@@ -2620,7 +2693,7 @@ void UiShell::draw_multiplayer_hub(UiCanvas& canvas, const UiFontAtlas& font) co
                           hub_state_.online_players, hub_state_.room_count);
         } else {
             std::snprintf(online_sub, sizeof(online_sub), "Server %s:%u  |  Live rooms, website & Discord sync",
-                          hub_state_.hub_host[0] ? hub_state_.hub_host : "192.168.12.157",
+                          hub_state_.hub_host[0] ? hub_state_.hub_host : "192.168.12.171",
                           static_cast<unsigned>(hub_state_.hub_port ? hub_state_.hub_port : 27312u));
         }
         const char* titles[3] = {"Player Profile", "Local LAN Lobbies", "P5PSP Online Hub"};
@@ -2681,26 +2754,59 @@ void UiShell::draw_multiplayer_hub(UiCanvas& canvas, const UiFontAtlas& font) co
         canvas.fill_circle(static_cast<float>(px + 134), static_cast<float>(py + 132), 8.5f,
                            diag_.net_connected ? theme::kAccentPsBlue : theme::kTextMuted);
 
-        font.draw_text_ellipsis(canvas, px + 168, py + 134, 620, settings_.player_nickname, FontSize::Heading, theme::kTextPrimary, true);
-        char status_sub[64];
-        if (diag_.net_connected) {
+        char header_name[64];
+        if (hub_state_.account_signed_in && hub_state_.account_username[0] != '\0') {
+            std::snprintf(header_name, sizeof(header_name), "%s  (@%s)",
+                          hub_state_.account_display_name[0] ? hub_state_.account_display_name : settings_.player_nickname,
+                          hub_state_.account_username);
+        } else {
+            std::snprintf(header_name, sizeof(header_name), "%s  (Guest)", settings_.player_nickname);
+        }
+        font.draw_text_ellipsis(canvas, px + 168, py + 130, 820, header_name, FontSize::Heading, theme::kTextPrimary, true);
+        char status_sub[96];
+        if (hub_state_.account_signed_in) {
+            std::snprintf(status_sub, sizeof(status_sub), "P5PSP Account Verified  -  Hosted: %u  |  Joined: %u  |  Friends Online: %u",
+                          static_cast<unsigned>(hub_state_.account_rooms_hosted),
+                          static_cast<unsigned>(hub_state_.account_rooms_joined),
+                          static_cast<unsigned>(hub_state_.account_friends_online));
+        } else if (diag_.net_connected) {
             if (diag_.net_is_wifi) {
-                std::snprintf(status_sub, sizeof(status_sub), "Online  -  Wi-Fi (%u%%)", static_cast<unsigned>(diag_.net_signal_percent));
+                std::snprintf(status_sub, sizeof(status_sub), "Online  -  Wi-Fi (%u%%)  |  Sign in or link at http://%s",
+                              static_cast<unsigned>(diag_.net_signal_percent),
+                              hub_state_.hub_host[0] ? hub_state_.hub_host : "192.168.12.171");
             } else {
-                std::snprintf(status_sub, sizeof(status_sub), "Online  -  Wired LAN");
+                std::snprintf(status_sub, sizeof(status_sub), "Online  -  Wired LAN  |  Sign in or link at http://%s",
+                              hub_state_.hub_host[0] ? hub_state_.hub_host : "192.168.12.171");
             }
         } else {
             std::snprintf(status_sub, sizeof(status_sub), "Offline  -  No Active Network Link");
         }
         font.draw_text(canvas, px + 168, py + 178, status_sub, FontSize::Body,
-                       diag_.net_connected ? theme::kAccentBlueSoft : theme::kTextMuted);
+                       hub_state_.account_signed_in ? theme::kAccentEmerald
+                                                    : (diag_.net_connected ? theme::kAccentBlueSoft : theme::kTextMuted));
 
-        canvas.fill_rounded_rect(px + 48, py + 238, 360, 58, 14, theme::kTextPrimary);
-        const char* edit_lbl = "Edit Nickname";
-        const int32_t edit_tw = font.measure_text(edit_lbl, FontSize::BodyBold);
-        font.draw_text(canvas, px + 48 + (360 - edit_tw) / 2, py + 255, edit_lbl, FontSize::BodyBold, theme::kBgAbyss);
+        const uint8_t btn_count = hub_state_.account_signed_in ? 2u : 3u;
+        const char* guest_btns[3] = {"Sign In", "Create Account", "Edit Nickname"};
+        const char* signed_btns[2] = {"Sign Out", "Edit Nickname"};
+        const int32_t btn_w = hub_state_.account_signed_in ? 320 : 280;
+        const int32_t btn_gap = 20;
+        for (uint8_t bi = 0u; bi < btn_count; ++bi) {
+            const int32_t bx0 = px + 48 + static_cast<int32_t>(bi) * (btn_w + btn_gap);
+            const bool sel = (bi == profile_btn_idx_);
+            const uint32_t fill = sel ? theme::kTextPrimary
+                                      : ((bi == 0u && !hub_state_.account_signed_in) ? with_alpha(theme::kAccentPsBlue, 180u)
+                                                                                     : rgba(255, 255, 255, 18));
+            canvas.fill_rounded_rect(bx0, py + 238, btn_w, 56, 14, fill);
+            if (!sel) {
+                canvas.stroke_rounded_rect(bx0, py + 238, btn_w, 56, 14, 1, theme::kGlassBorder);
+            }
+            const char* lbl = hub_state_.account_signed_in ? signed_btns[bi] : guest_btns[bi];
+            const int32_t tw = font.measure_text(lbl, FontSize::BodyBold);
+            font.draw_text(canvas, bx0 + (btn_w - tw) / 2, py + 254, lbl, FontSize::BodyBold,
+                           sel ? theme::kBgAbyss : theme::kTextPrimary);
+        }
 
-        canvas.fill_rect(px + 48, py + 324, kPW - 96, 1, theme::kGlassBorder);
+        canvas.fill_rect(px + 48, py + 320, kPW - 96, 1, theme::kGlassBorder);
 
         auto kv = [&](int32_t y, const char* k, const char* v, uint32_t vc) {
             font.draw_text(canvas, px + 52, y, k, FontSize::Body, theme::kTextSecondary);
@@ -2708,19 +2814,31 @@ void UiShell::draw_multiplayer_hub(UiCanvas& canvas, const UiFontAtlas& font) co
             font.draw_text(canvas, px + kPW - 52 - vw, y, v, FontSize::BodyBold, vc);
             canvas.fill_rect(px + 52, y + 40, kPW - 104, 1, rgba(255, 255, 255, 14));
         };
-        kv(py + 356, "Console IP Address", diag_.net_ip[0] ? diag_.net_ip : "Unavailable",
-           diag_.net_connected ? theme::kAccentEmerald : theme::kTextMuted);
-        kv(py + 428, "Virtual PSP MAC", hub_state_.local_mac[0] ? hub_state_.local_mac : "02:50:55:13:60:01",
-           theme::kTextPrimary);
-        char link_val[64];
-        if (hub_state_.discord_link_code[0] != '\0') {
-            std::snprintf(link_val, sizeof(link_val), "%s  (Run /link-ps5 in Discord)", hub_state_.discord_link_code);
+        char acct_val[80];
+        if (hub_state_.account_signed_in) {
+            std::snprintf(acct_val, sizeof(acct_val), "@%s  (Verified on %s)",
+                          hub_state_.account_username,
+                          hub_state_.hub_host[0] ? hub_state_.hub_host : "192.168.12.171");
         } else {
-            std::snprintf(link_val, sizeof(link_val), "Connect to Online Hub to generate");
+            std::snprintf(acct_val, sizeof(acct_val), "Not Signed In  (Press X on Sign In or Create Account)");
         }
-        kv(py + 500, "Discord Link Code", link_val,
+        kv(py + 350, "P5PSP Account", acct_val,
+           hub_state_.account_signed_in ? theme::kAccentEmerald : theme::kAccentAmber);
+        kv(py + 420, "Console IP / Virtual MAC",
+           diag_.net_ip[0] ? diag_.net_ip : (hub_state_.local_mac[0] ? hub_state_.local_mac : "02:50:55:13:60:01"),
+           diag_.net_connected ? theme::kAccentEmerald : theme::kTextMuted);
+        char link_val[80];
+        if (hub_state_.discord_link_code[0] != '\0') {
+            std::snprintf(link_val, sizeof(link_val), "%s  (Web http://%s or Discord /link-ps5)",
+                          hub_state_.discord_link_code,
+                          hub_state_.hub_host[0] ? hub_state_.hub_host : "192.168.12.171");
+        } else {
+            std::snprintf(link_val, sizeof(link_val), "Connect to Online Hub (%s) to generate",
+                          hub_state_.hub_host[0] ? hub_state_.hub_host : "192.168.12.171");
+        }
+        kv(py + 490, "Console Link Code", link_val,
            hub_state_.discord_link_code[0] ? theme::kAccentBlueSoft : theme::kTextSecondary);
-        kv(py + 572, "Custom Avatar", avatar_rgba_ ? "Loaded (/download0/avatar.png)" : "Place /download0/avatar.png",
+        kv(py + 560, "Custom Avatar", avatar_rgba_ ? "Loaded (/download0/avatar.png)" : "Place /download0/avatar.png",
            avatar_rgba_ ? theme::kAccentEmerald : theme::kTextSecondary);
     } else {
         const bool is_lan = (net_menu_idx_ == 1u);
@@ -2742,7 +2860,7 @@ void UiShell::draw_multiplayer_hub(UiCanvas& canvas, const UiFontAtlas& font) co
             conn_col = theme::kAccentAmber;
         } else {
             std::snprintf(conn_lbl, sizeof(conn_lbl), "HUB OFFLINE (%s:%u)  -  Press Square to edit IP",
-                          hub_state_.hub_host[0] ? hub_state_.hub_host : "192.168.12.157",
+                          hub_state_.hub_host[0] ? hub_state_.hub_host : "192.168.12.171",
                           static_cast<unsigned>(hub_state_.hub_port ? hub_state_.hub_port : 27312u));
             conn_col = theme::kAccentRose;
         }
@@ -3158,8 +3276,25 @@ void UiShell::draw_osk_modal(UiCanvas& canvas, const UiFontAtlas& font) const no
     canvas.fill_frosted_glass(kX, kY, kW, kH, 24, rgba(18, 21, 30, 236), 54u);
     canvas.stroke_rounded_rect(kX, kY, kW, kH, 24, 1, rgba(255, 255, 255, 48));
 
-    const char* osk_title = osk_search_mode_ ? "Search Game Library"
-                                             : (osk_hub_mode_ ? "Hub Server IP (e.g. 192.168.12.157)" : "Edit Nickname");
+    char osk_title_buf[80]{};
+    const char* osk_title = nullptr;
+    if (osk_search_mode_) {
+        osk_title = "Search Game Library";
+    } else if (osk_hub_mode_) {
+        osk_title = "Hub Server IP (e.g. 192.168.12.171)";
+    } else if (osk_account_mode_ == 1u) {
+        osk_title = "P5PSP Sign In  -  Enter Username";
+    } else if (osk_account_mode_ == 2u) {
+        std::snprintf(osk_title_buf, sizeof(osk_title_buf), "Sign In (@%s)  -  Enter Password", osk_auth_user_);
+        osk_title = osk_title_buf;
+    } else if (osk_account_mode_ == 3u) {
+        osk_title = "Create P5PSP Account  -  Choose Username";
+    } else if (osk_account_mode_ == 4u) {
+        std::snprintf(osk_title_buf, sizeof(osk_title_buf), "Create @%s  -  Choose Password", osk_auth_user_);
+        osk_title = osk_title_buf;
+    } else {
+        osk_title = "Edit Nickname";
+    }
     font.draw_text(canvas, kX + 36, kY + 28, osk_title, FontSize::Heading, theme::kTextPrimary);
     if (osk_search_mode_) {
         char mcnt[48];
@@ -3170,9 +3305,17 @@ void UiShell::draw_osk_modal(UiCanvas& canvas, const UiFontAtlas& font) const no
 
     canvas.fill_rounded_rect(kX + 36, kY + 80, kW - 72, 60, 14, rgba(9, 11, 16, 236));
     canvas.stroke_rounded_rect(kX + 36, kY + 80, kW - 72, 60, 14, 1, theme::kAccentPsBlue);
-    char preview[32];
+    char preview[36]{};
     const bool blink = (static_cast<uint32_t>(time_sec_ * 2.5f) & 1u) == 0u;
-    std::snprintf(preview, sizeof(preview), "%s%s", osk_buf_, blink ? "_" : "");
+    if (osk_account_mode_ == 2u || osk_account_mode_ == 4u) {
+        const size_t n = std::strlen(osk_buf_);
+        size_t i = 0u;
+        for (; i < n && i + 2u < sizeof(preview); ++i) preview[i] = '*';
+        if (blink && i + 1u < sizeof(preview)) preview[i++] = '_';
+        preview[i] = '\0';
+    } else {
+        std::snprintf(preview, sizeof(preview), "%s%s", osk_buf_, blink ? "_" : "");
+    }
     font.draw_text(canvas, kX + 56, kY + 96, preview, FontSize::Heading, theme::kTextPrimary);
 
     const char* const* rows = osk_upper_ ? kOskRowsUpper : kOskRowsLower;
