@@ -14,11 +14,11 @@ public:
     static constexpr uint32_t kScreenWidth = 480u;
     static constexpr uint32_t kScreenHeight = 272u;
     /// Maximum HD scale (backing-store geometry). The active scale is runtime-selectable
-    /// (2x = 960x544, 1.5x = 720x408, 1x = 480x272) via set_hd_scale(); HD buffers always use
-    /// a fixed row stride of kHdWidth pixels regardless of the active scale.
-    static constexpr uint32_t kHdScale = 2u;
-    static constexpr uint32_t kHdWidth = kScreenWidth * kHdScale;    // 960 (row stride)
-    static constexpr uint32_t kHdHeight = kScreenHeight * kHdScale;  // 544 (max rows)
+    /// (4x = 1920x1088 RDNA2 1080p, 2x = 960x544, 1.5x = 720x408, 1x = 480x272) via set_hd_scale();
+    /// HD buffers always use a fixed row stride of kHdWidth pixels regardless of the active scale.
+    static constexpr uint32_t kHdScale = 4u;
+    static constexpr uint32_t kHdWidth = kScreenWidth * kHdScale;    // 1920 (row stride)
+    static constexpr uint32_t kHdHeight = kScreenHeight * kHdScale;  // 1088 (max rows)
     static constexpr uint32_t kHdStrips = 16u;                       // parallel strip count
 
     /// Compact queued primitive for parallel 16-strip 2x HD (960x544 RGBA8888) rasterization.
@@ -82,7 +82,7 @@ public:
     struct HdRenderContext {
         static constexpr uint32_t kMaxPrims = 16384u;
         static constexpr uint32_t kMaxCluts = 512u;
-        static constexpr uint32_t kMaxTrxSaveDim = 128u;  // up to 128x128 PSP -> 256x256 HD lossless TRXKICK save/restore
+        static constexpr uint32_t kMaxTrxSaveDim = 64u;  // up to 64x64 PSP -> 256x256 HD lossless TRXKICK save/restore
         uint32_t color[2][kHdWidth * kHdHeight]{};
         uint16_t zbuf[kHdWidth * kHdHeight]{};
         uint32_t cluts[kMaxCluts][512]{};
@@ -116,6 +116,9 @@ public:
 
     /// Wait for any in-flight asynchronous HD rasterization job to finish before reading or mutating HD buffers.
     void wait_hd_idle() const noexcept;
+
+    /// Flush any deferred GPU/HD primitive batch immediately (call before presenting hd_frame_for()).
+    void flush_hd_for_present(core::PspMemory& mem) noexcept;
 
     /// Attach external zero-heap HD backing buffers (nullable to run purely in 1x native VRAM mode).
     void attach_hd_context(HdRenderContext* ctx) noexcept;
@@ -466,8 +469,8 @@ private:
     bool hd_enabled_ = true;
     uint32_t hd_num_ = 2u;
     uint32_t hd_den_ = 1u;
-    uint32_t hd_w_ = kHdWidth;
-    uint32_t hd_h_ = kHdHeight;
+    uint32_t hd_w_ = kScreenWidth * 2u;
+    uint32_t hd_h_ = kScreenHeight * 2u;
     float hd_scale_f_ = 2.0f;
     uint16_t hd_x_edge_[kScreenWidth + 1u]{};
     uint16_t hd_y_edge_[kScreenHeight + 1u]{};

@@ -642,7 +642,9 @@ bool Ps5Rdna2Gpu::present_psp_frame_to_videoout(uint32_t* dst_tiled_videoout,
                                                 bool src_already_gpu_visible) noexcept {
 #ifdef P5PSP_PLATFORM_PS5
     if (!ready_ || !arena_va_ || !dst_tiled_videoout || !src_rgba) return false;
-    if (src_w == 0u || src_h == 0u || src_w > kPspMaxSrcWidth || src_h > kPspMaxSrcHeight) return false;
+    if (src_w == 0u || src_h == 0u) return false;
+    if (!src_already_gpu_visible && (src_w > kPspMaxSrcWidth || src_h > kPspMaxSrcHeight)) return false;
+    if (src_already_gpu_visible && (src_w > 1920u || src_h > 1088u)) return false;
     auto* arena = static_cast<Rdna2Arena*>(arena_va_);
 
     uint64_t gpu_src_va = reinterpret_cast<uint64_t>(src_rgba);

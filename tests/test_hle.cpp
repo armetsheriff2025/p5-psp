@@ -1490,8 +1490,13 @@ P5_TEST(ge_hd_15x_and_1x_parallel_scales_and_trx_save_restore) {
     ge.attach_hd_context(hd_ctx.get());
     ge.set_hd_enabled(true);
 
-    // Unsupported ratio is rejected without changing current 2x scale.
-    P5_EXPECT_TRUE(!ge.set_hd_scale(4u, 1u));
+    // 4x (1920x1088 RDNA2 1080p) is supported; unsupported ratio 5/1 is rejected without changing scale.
+    P5_EXPECT_TRUE(ge.set_hd_scale(4u, 1u));
+    P5_EXPECT_EQ(ge.hd_width(), 1920u);
+    P5_EXPECT_EQ(ge.hd_height(), 1088u);
+    P5_EXPECT_TRUE(!ge.set_hd_scale(5u, 1u));
+    P5_EXPECT_EQ(ge.hd_width(), 1920u);
+    P5_EXPECT_TRUE(ge.set_hd_scale(2u, 1u));
     P5_EXPECT_EQ(ge.hd_width(), 960u);
     P5_EXPECT_EQ(ge.hd_height(), 544u);
 

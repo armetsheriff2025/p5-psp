@@ -15,7 +15,7 @@ struct GameConfig {
     uint16_t version = kVersion;
     uint16_t struct_size = 28u;
 
-    uint8_t render_mode = 0u;       // 0=HD1.5X (720x408), 1=HD2X (960x544), 2=1XPAR (480x272)
+    uint8_t render_mode = 0u;       // 0=HD1.5X (720x408), 1=HD2X (960x544), 2=1XPAR (480x272), 3=HD4X (1920x1088 RDNA2)
     uint8_t fullscreen_zoom = 0u;   // 0=3X+HUD, 1=4X Fullscreen
     uint8_t right_stick_mode = 0u;  // 0=Off, 1=DPad Camera, 2=Face Camera, 3=Swap Left
     uint8_t rumble_strength = 60u;  // 0..100

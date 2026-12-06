@@ -845,27 +845,30 @@ void blit_psp_3x_centered(std::uint32_t* ps5_fb,
 }
 
 enum class RenderMode : std::uint8_t {
-    Hd15x = 0u,     // 720x408 parallel 16-strip HD (56% of 2x pixels — locked 30 fps target)
-    Hd2x = 1u,      // 960x544 parallel 16-strip HD (maximum sharpness)
-    Native1x = 2u,  // 480x272 parallel 16-strip 1x (fastest software GE)
+    Hd15x = 0u,     // 720x408 HD
+    Hd2x = 1u,      // 960x544 HD
+    Native1x = 2u,  // 480x272 1x
+    Hd4x = 3u,      // 1920x1088 Native PS5 1080p RDNA2 Hardware GE!
 };
 
 RenderMode next_render_mode(RenderMode mode) noexcept {
     switch (mode) {
         case RenderMode::Hd15x: return RenderMode::Hd2x;
-        case RenderMode::Hd2x: return RenderMode::Native1x;
+        case RenderMode::Hd2x: return RenderMode::Hd4x;
+        case RenderMode::Hd4x: return RenderMode::Native1x;
         case RenderMode::Native1x: return RenderMode::Hd15x;
     }
-    return RenderMode::Hd15x;
+    return RenderMode::Hd2x;
 }
 
 RenderMode prev_render_mode(RenderMode mode) noexcept {
     switch (mode) {
         case RenderMode::Hd15x: return RenderMode::Native1x;
         case RenderMode::Hd2x: return RenderMode::Hd15x;
-        case RenderMode::Native1x: return RenderMode::Hd2x;
+        case RenderMode::Hd4x: return RenderMode::Hd2x;
+        case RenderMode::Native1x: return RenderMode::Hd4x;
     }
-    return RenderMode::Hd15x;
+    return RenderMode::Hd2x;
 }
 
 const char* right_stick_mode_label(std::uint8_t mode) noexcept {
@@ -912,6 +915,7 @@ void apply_render_mode(p5psp::gpu::PspGe& ge, RenderMode mode) noexcept {
         case RenderMode::Hd15x: (void)ge.set_hd_scale(3u, 2u); break;
         case RenderMode::Hd2x: (void)ge.set_hd_scale(2u, 1u); break;
         case RenderMode::Native1x: (void)ge.set_hd_scale(1u, 1u); break;
+        case RenderMode::Hd4x: (void)ge.set_hd_scale(4u, 1u); break;
     }
 }
 
@@ -920,8 +924,9 @@ const char* render_mode_hud_short(RenderMode mode) noexcept {
         case RenderMode::Hd15x: return "HD1.5X";
         case RenderMode::Hd2x: return "HD2X  ";
         case RenderMode::Native1x: return "1XPAR ";
+        case RenderMode::Hd4x: return "HD4X  ";
     }
-    return "HD1.5X";
+    return "HD2X  ";
 }
 
 const char* render_mode_tag(RenderMode mode) noexcept {
@@ -929,8 +934,9 @@ const char* render_mode_tag(RenderMode mode) noexcept {
         case RenderMode::Hd15x: return "HD1.5X";
         case RenderMode::Hd2x: return "HD2X";
         case RenderMode::Native1x: return "1XPAR";
+        case RenderMode::Hd4x: return "HD4X";
     }
-    return "HD1.5X";
+    return "HD2X";
 }
 
 const char* render_mode_menu_label(RenderMode mode) noexcept {
@@ -938,8 +944,9 @@ const char* render_mode_menu_label(RenderMode mode) noexcept {
         case RenderMode::Hd15x: return "HD 1.5X (720X408 BILINEAR)";
         case RenderMode::Hd2x: return "HD 2X (960X544 BILINEAR)";
         case RenderMode::Native1x: return "1X PARALLEL (480X272)";
+        case RenderMode::Hd4x: return "HD 4X (1920X1088 RDNA2 1080P)";
     }
-    return "HD 1.5X (720X408 BILINEAR)";
+    return "HD 2X (960X544 BILINEAR)";
 }
 
 const char* render_mode_toast(RenderMode mode) noexcept {
@@ -947,8 +954,9 @@ const char* render_mode_toast(RenderMode mode) noexcept {
         case RenderMode::Hd15x: return "P5PSP Mode: HD 1.5X (720x408 Bilinear)";
         case RenderMode::Hd2x: return "P5PSP Mode: HD 2X (960x544 Bilinear)";
         case RenderMode::Native1x: return "P5PSP Mode: 1X PARALLEL (480x272)";
+        case RenderMode::Hd4x: return "P5PSP Mode: HD 4X (1920x1088 Native RDNA2 1080p!)";
     }
-    return "P5PSP Mode: HD 1.5X (720x408 Bilinear)";
+    return "P5PSP Mode: HD 2X (960x544 Bilinear)";
 }
 
 struct HdBlitJob {
@@ -1764,8 +1772,10 @@ void run_live_hle_loop(int video,
         // If the previous frame overran 16.67 ms and already queued a flip for the upcoming VBlank,
         // skip overwriting the scanning-out front buffer while catching up the fast EVEN frame.
         if (!flip_pending_this_vblank) {
+            g_hle.ge_mut().flush_hd_for_present(mem);
             hd_fb = g_hle.ge().hd_frame_for(g_hle.display().framebuf_addr);
             const std::uint32_t hd_w = g_hle.ge().hd_width();
+            const std::uint32_t hd_h = g_hle.ge().hd_height();
             bool full_flush = false;
 
             if ((chrome_dirty & buf_bit) != 0u) {
@@ -1790,7 +1800,6 @@ void run_live_hle_loop(int video,
             if (fullscreen_4x) {
                 bool gpu_presented = false;
                 if (hd_fb && g_rdna2_gpu.ready()) {
-                    const std::uint32_t hd_h = (hd_w == 960u) ? 544u : (hd_w == 720u ? 408u : 272u);
                     gpu_presented = g_rdna2_gpu.present_psp_frame_to_videoout(
                         back_ptr,
                         hd_fb,
@@ -1834,7 +1843,6 @@ void run_live_hle_loop(int video,
                     if (full_flush) {
                         flush_range_parallel(back_ptr, kActiveFrameBytes);
                     }
-                    const std::uint32_t hd_h = (hd_w == 960u) ? 544u : (hd_w == 720u ? 408u : 272u);
                     gpu_presented = g_rdna2_gpu.present_psp_frame_to_videoout(
                         back_ptr,
                         hd_fb,
@@ -2937,7 +2945,7 @@ int main() {
             p5psp::platform::clear_audio_queue();
             bool def_zoom = (g_os->shell.settings().default_fullscreen_4x != 0u);
             RenderMode def_mode = static_cast<RenderMode>(
-                g_os->shell.settings().default_render_mode <= 2u ? g_os->shell.settings().default_render_mode : 0u);
+                g_os->shell.settings().default_render_mode <= 3u ? g_os->shell.settings().default_render_mode : 0u);
             (void)launch_selected_game(video,
                                        frame0,
                                        frame1,

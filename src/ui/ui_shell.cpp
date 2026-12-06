@@ -12,6 +12,7 @@ const char* render_mode_short(uint8_t m) noexcept {
     switch (m) {
         case 1u: return "HD 2X";
         case 2u: return "1X PAR";
+        case 3u: return "HD 4X";
         default: return "HD 1.5X";
     }
 }
@@ -20,6 +21,7 @@ const char* render_mode_long(uint8_t m) noexcept {
     switch (m) {
         case 1u: return "HD 2X (960x544 Bilinear)";
         case 2u: return "1X Parallel (480x272)";
+        case 3u: return "HD 4X (1920x1088 RDNA2 1080p)";
         default: return "HD 1.5X (720x408 Bilinear)";
     }
 }
@@ -266,7 +268,7 @@ ShellStepResult UiShell::update_60hz(const platform::PadState& pad, UiSoundscape
         } else if (p_left || p_right || p_cross) {
             const int dir = p_left ? -1 : 1;
             switch (game_drawer_row_) {
-                case 0u: active_game_cfg_.render_mode = static_cast<uint8_t>((active_game_cfg_.render_mode + dir + 3) % 3); break;
+                case 0u: active_game_cfg_.render_mode = static_cast<uint8_t>((active_game_cfg_.render_mode + dir + 4) % 4); break;
                 case 1u: active_game_cfg_.fullscreen_zoom = active_game_cfg_.fullscreen_zoom ? 0u : 1u; break;
                 case 2u: active_game_cfg_.right_stick_mode = static_cast<uint8_t>((active_game_cfg_.right_stick_mode + dir + 4) % 4); break;
                 case 3u: active_game_cfg_.rumble_strength = step_rumble(active_game_cfg_.rumble_strength, dir); break;
@@ -457,7 +459,7 @@ ShellStepResult UiShell::update_60hz(const platform::PadState& pad, UiSoundscape
             } else if (p_left || p_right || p_cross) {
                 const int dir = p_left ? -1 : 1;
                 if (sys_category_ == 0u) {
-                    if (sys_item_ == 0u) settings_.default_render_mode = static_cast<uint8_t>((settings_.default_render_mode + dir + 3) % 3);
+                    if (sys_item_ == 0u) settings_.default_render_mode = static_cast<uint8_t>((settings_.default_render_mode + dir + 4) % 4);
                     else if (sys_item_ == 1u) settings_.default_fullscreen_4x = settings_.default_fullscreen_4x ? 0u : 1u;
                     else settings_.show_waves = !settings_.show_waves;
                 } else if (sys_category_ == 1u) {

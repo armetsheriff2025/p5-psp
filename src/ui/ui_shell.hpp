@@ -66,7 +66,7 @@ struct ShellDiagnostics {
 };
 
 struct ShellSettings {
-    uint8_t default_render_mode = 0u;      // 0=HD1.5X, 1=HD2X, 2=1XPAR
+    uint8_t default_render_mode = 0u;      // 0=HD1.5X, 1=HD2X, 2=1XPAR, 3=HD4X (1080p RDNA2)
     uint8_t default_fullscreen_4x = 0u;    // 0=3X+HUD, 1=4X Fullscreen
     uint8_t default_right_stick_mode = 0u; // 0..3
     uint8_t default_rumble_strength = 60u; // 0/30/60/100

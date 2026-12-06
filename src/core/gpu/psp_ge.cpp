@@ -701,7 +701,8 @@ void PspGe::invalidate_hd_slots() noexcept {
 }
 
 bool PspGe::set_hd_scale(uint32_t num, uint32_t den) noexcept {
-    const bool supported = (num == 2u && den == 1u) || (num == 3u && den == 2u) || (num == 1u && den == 1u);
+    const bool supported = (num == 4u && den == 1u) || (num == 2u && den == 1u) ||
+                           (num == 3u && den == 2u) || (num == 1u && den == 1u);
     if (!supported) {
         return false;
     }
@@ -3032,7 +3033,10 @@ uint32_t PspGe::execute_list(core::PspMemory& mem,
         handle_command(mem, cmd, arg, pc, done);
         ++count;
     }
-    if (hd_prim_count_ > 0u) {
+    // Only flush on list END when running on CPU; when stalled mid-list (sceGeListUpdateStallAddr,
+    // which games like God of War invoke 200x/frame) or on the PS5 RDNA2 GPU backend, keep batching
+    // primitives across the whole frame and flush in 1 single GPU dispatch at present / slot-switch / TRXKICK!
+    if (done && hd_prim_count_ > 0u && hd_gpu_flush_fn_ == nullptr) {
         flush_hd_queue(mem, /*allow_async=*/true);
     }
     if (out_next_pc) *out_next_pc = pc;
@@ -4190,6 +4194,13 @@ void hd_strip_worker(uint32_t strip_idx, void* ctx_ptr) noexcept {
 }
 
 }  // namespace
+
+void PspGe::flush_hd_for_present(core::PspMemory& mem) noexcept {
+    if (hd_prim_count_ > 0u) {
+        flush_hd_queue(mem, /*allow_async=*/false);
+    }
+    wait_hd_idle();
+}
 
 void PspGe::flush_hd_queue(core::PspMemory& mem, bool allow_async) noexcept {
     wait_hd_idle();

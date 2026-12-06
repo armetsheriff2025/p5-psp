@@ -83,7 +83,7 @@ bool load_game_config(const char* disc_id, GameConfig& out_cfg) noexcept {
         return false;
     }
     // Clamp enum fields for safety against corrupted/out-of-range edits.
-    if (raw.render_mode > 2u) raw.render_mode = 0u;
+    if (raw.render_mode > 3u) raw.render_mode = 0u;
     if (raw.fullscreen_zoom > 1u) raw.fullscreen_zoom = 0u;
     if (raw.right_stick_mode > 3u) raw.right_stick_mode = 0u;
     if (raw.rumble_strength > 100u) raw.rumble_strength = 100u;
