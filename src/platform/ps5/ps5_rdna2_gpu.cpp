@@ -247,11 +247,20 @@ void flush_range_gpu_worker(uint32_t idx, void* ctx) noexcept {
     __asm__ volatile("sfence" ::: "memory");
 }
 
+void flush_range_nofence(const volatile void* ptr, size_t bytes) noexcept {
+    if (!ptr || bytes == 0u) return;
+    const uintptr_t start = reinterpret_cast<uintptr_t>(ptr) & ~uintptr_t{63u};
+    const uintptr_t end = (reinterpret_cast<uintptr_t>(ptr) + bytes + 63u) & ~uintptr_t{63u};
+    for (uintptr_t addr = start; addr < end; addr += 64u) {
+        __asm__ volatile("clflushopt (%0)" : : "r"(reinterpret_cast<const void*>(addr)) : "memory");
+    }
+}
+
 void flush_range_parallel_gpu(const volatile void* ptr, size_t bytes) noexcept {
     const uintptr_t start = reinterpret_cast<uintptr_t>(ptr) & ~uintptr_t{63u};
     const uintptr_t end = (reinterpret_cast<uintptr_t>(ptr) + bytes + 63u) & ~uintptr_t{63u};
     const size_t aligned_len = end - start;
-    if (worker_pool_size() <= 1u || aligned_len < 65536u) {
+    if (worker_pool_size() <= 1u || aligned_len < 262144u) {
         flush_range(ptr, bytes);
         return;
     }
@@ -949,8 +958,30 @@ bool Ps5Rdna2Gpu::rasterize_ge_hd_batch(uint32_t* dst_fb,
         return true;
     }
 
-    for (uint32_t t = 0u; t < tex_count; ++t) {
-        flush_range_parallel_gpu(tex_list[t].ptr, tex_list[t].bytes);
+    if (tex_count > 0u) {
+        size_t total_tex_bytes = 0u;
+        for (uint32_t t = 0u; t < tex_count; ++t) {
+            total_tex_bytes += tex_list[t].bytes;
+        }
+        __asm__ volatile("sfence" ::: "memory");
+        if (worker_pool_size() > 1u && tex_count >= 4u && total_tex_bytes >= 262144u) {
+            struct BatchTexFlushJob {
+                const TexFlushEntry* entries;
+            };
+            BatchTexFlushJob batch_job{tex_list};
+            parallel_for(
+                tex_count,
+                [](uint32_t idx, void* ctx) noexcept {
+                    const auto* j = static_cast<const BatchTexFlushJob*>(ctx);
+                    flush_range_nofence(j->entries[idx].ptr, j->entries[idx].bytes);
+                },
+                &batch_job);
+        } else {
+            for (uint32_t t = 0u; t < tex_count; ++t) {
+                flush_range_nofence(tex_list[t].ptr, tex_list[t].bytes);
+            }
+        }
+        __asm__ volatile("mfence" ::: "memory");
     }
 
     const uint32_t tile_x0 = static_cast<uint32_t>(bmin_x) >> 3;

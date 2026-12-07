@@ -27,32 +27,34 @@ Current status, production-verified milestones, and prioritized next steps for *
 ### C. PS5 Console OS UI, Cheats & Display Pipeline
 - Native 4K (`3840×2160`) VideoOut + 8K-class on-chip Oberon RDNA2 (`gfx1013`) 2×2 RGSS supersampling, 64-game library cap, Library-only filter, delete-game confirmation, CWCheats persistence & multiplayer cheat room flag, built-in `P5BREW` demo removed, Global Chat removed (Room Chat + Friend DMs only), and default public Hub endpoint set to `147.185.221.218:46999`.
 
-### D. Retail Media & Compatibility Harness + Core HLE Fixes (57/57 C++ Tests Passing)
+### D. Retail Media & Compatibility Harness + Core HLE & GE Performance Pass (59/59 C++ Tests Passing)
 - Added parallel headless harness (`tools/retail_compat_harness.py`) and 48-entry HLE syscall trace ring (`--diag`).
-- Fixed 6 major retail HLE bugs (with regression tests in `tests/test_hle.cpp`):
+- Fixed 8 major retail HLE & performance bottlenecks (with regression tests in `tests/test_hle.cpp`):
+  - **GE Direct-Texture & Blending Fast Path (`src/core/gpu/psp_ge.cpp`) + Batched PS5 RDNA2 Texture Flush (`src/platform/ps5/ps5_rdna2_gpu.cpp`):** Added inline `fast_direct` texel fetch for `5650/5551/4444/8888`, inline `REPLACE`/`MODULATE` bypass, inline SWAR `RGBA8888` alpha blending, precomputed `hx_lut` in `resolve_hd_slot_to_vram`, masked uncached GE stall address comparisons, and coalesced up to 512 per-texture GPU cache flushes into 1 parallel `sfence -> parallel_for -> mfence` batch. **Benchmark (600 frames):** *God of War: Ghost of Sparta* `6.39 -> 3.92 ms/f` (**1.63x faster / -39%**), *Mortal Kombat: Unchained* `1.13 -> 0.97 ms/f` (**+17% faster**).
+  - **Anti-Starvation Scheduler Quantum (`kAntiStarveQuantum = 500000` cycles) + `sceLibFont` Layout Fixes (`src/core/hle/psp_hle.cpp`):** Prevents spinning high-priority audio threads (`CRI Wave out`, prio 16) from starving `user_main` -> **Dragon Ball Z: Shin Budokai 2 (`ULES00789`)** promoted to **`RENDERING`** (`0` faults, `0.5 ms/f`, `130,560` visible pixels) and cut *GTA: Vice City Stories* bus faults by 4x (`20.7M -> 5.18M`).
   - `sceRtcConvertUtcToLocalTime` (`0x42842C77`) 16-byte stack overwrite -> **Prince of Persia: The Forgotten Sands** fixed (0 faults, rendering).
   - `sceMpegQueryAtracEsSize` & `sceMpegAvcQueryYCbCrSize` -> **Manhunt 2** launch exit fixed (0 faults, rendering).
   - `sceKernelAllocMemoryBlock`/`GetMemoryBlockAddr`/`FreeMemoryBlock`, `sceCtrl` VBlank pacing, `sceUmdGetDiscInfo`/`ReplaceProhibit`, `sceMp3`, `sceHprm` -> **Gran Turismo** fixed (0 unresolved, 0 faults, rendering).
   - `sceKernelReferEventFlagStatus`, `sceKernelSysClock2USec`, `sceKernelSuspendThread`/`ResumeThread`, `sceKernelSetAlarm`, and case-insensitive UMD path normalization.
 - **Current 16-ISO Retail Harness Baseline (240 frames):**
   - **16/16 titles:** `0` unresolved NIDs.
-  - **11/16 `RENDERING` (`0` faults):** Dead to Rights: Reckoning, Ghost Rider, God of War: Chains of Olympus, God of War: Ghost of Sparta, Gran Turismo, Manhunt 2, Mortal Kombat: Unchained, Naruto Shippuden: Ultimate Ninja Impact, Prince of Persia: The Forgotten Sands, Spider-Man: Web of Shadows, Spider-Man 3.
+  - **12/16 `RENDERING` (`0` faults):** Dead to Rights: Reckoning, Dragon Ball Z: Shin Budokai 2, Ghost Rider, God of War: Chains of Olympus, God of War: Ghost of Sparta, Gran Turismo, Manhunt 2, Mortal Kombat: Unchained, Naruto Shippuden: Ultimate Ninja Impact, Prince of Persia: The Forgotten Sands, Spider-Man: Web of Shadows, Spider-Man 3.
 
 ---
 
 ## 2. Active Next-Up Engineering Backlog (Prioritized)
 
 ### P0 — Speed & 60 FPS Performance on PS5 (Mortal Kombat, God of War: Ghost of Sparta & Chains of Olympus)
+- [x] **GE Direct-Texture/Blend Fast Paths & Batched PS5 RDNA2 Texture Flush:** Landed 1.63x faster GE rasterization on *God of War: Ghost of Sparta*, +17% on *Mortal Kombat: Unchained*, and single batched parallel `clflushopt` for PS5 RDNA2 texture lists.
 - [ ] **Live PS5 Frame Profiler (`klogsrv:3232`):** Measure per-frame time split (`Allegrex CPU` vs `GE list/software` vs `RDNA2 compute dispatch` vs `tiled VideoOut upload`) while running *Mortal Kombat: Unchained* and *God of War: Ghost of Sparta* on PS5 FW 13.60.
 - [ ] **Allegrex CPU Acceleration:** Optimize hot interpreter/block-cache loops, add Zen 2 x86-64 SIMD/AVX2 acceleration for VFPU vector/matrix ops, and evaluate an x86-64 JIT backend for PS5 Prospero.
-- [ ] **RDNA2 Compute GE Batching & Frame Pacing:** Reduce redundant CPU<->GPU stalls, coalesce draw batches, and verify smooth 30/60 FPS pacing on heavy 3D titles.
 
-### P1 — Push Retail Compatibility from 11/16 -> 16/16 Games
-- [ ] **Dragon Ball Z: Shin Budokai 2 (`ULES00789`)** — `0` faults, `0` unresolved; fix `CRI Wave out` (prio 16) audio spin loop starving `user_main` (prio 42).
+### P1 — Push Retail Compatibility from 12/16 -> 16/16 Games
+- [x] **Dragon Ball Z: Shin Budokai 2 (`ULES00789`)** — **FIXED (`RENDERING`, `0` faults, `0.5 ms/f`)** via anti-starvation scheduler quantum.
 - [ ] **Call of Duty: Roads to Victory (`ULUS10218`)** — `0` faults, `0` unresolved; cleanly advance past its async `sceMpegRingbufferPut` intro PMF loop (and/or decode FMV).
-- [ ] **Grand Theft Auto: Vice City Stories (`ULUS10160`)** — `0` unresolved; trace first bus-fault PC (`last_fault=0x0000000C`) to fix NULL pointer dereference after UMD path fix.
-- [ ] **Dante's Inferno (`ULUS10469`)** — `0` unresolved; trace first bus-fault PC (`last_fault=0x002FFFDC`, 1,192 faults) while engine & FMOD threads run cleanly.
-- [ ] **Assassin's Creed: Bloodlines (`ULUS10455`)** — `0` unresolved; renders initial pixels, trace first bus-fault PC (`last_fault=0x0`) to eliminate memory faults.
+- [ ] **Grand Theft Auto: Vice City Stories (`ULUS10160`)** — `0` unresolved; faults reduced 4x (`20.7M -> 5.18M`, frame 5 first fault `0x00000000`), trace first NULL deref after `sceKernelVolatileMemTryLock`/`AllocateFpl`.
+- [ ] **Dante's Inferno (`ULUS10469`)** — `0` unresolved; frame 5 first fault `0x0000000C` (456 -> 1,192 faults) around uncached GE list `0x48F98180`, trace first faulting instruction/GE read.
+- [ ] **Assassin's Creed: Bloodlines (`ULUS10455`)** — `0` unresolved; frame 29 first fault `0x00000002` at `0x0890A15C` right after `sceFontGetFontList`, implement full `sceLibFont` alloc callback / PGF glyph atlas support.
 
 ### P2 — FMV Cutscenes & In-Game Graphics/Audio Accuracy
 - [ ] **M7.2 PMF / H.264 & ATRAC3+ Cutscene Decoder:** Real intro movie and story cutscene video+audio playback instead of EOF skip.

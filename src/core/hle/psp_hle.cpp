@@ -755,9 +755,20 @@ bool PspHleKernel::run_frame(core::PspMemory& mem,
     vblank_waited_this_frame_ = false;
     yield_requested_ = false;
     active_cpu_ = &cpu;
+    constexpr uint32_t kAntiStarveQuantum = 500000u;
     while (executed < max_cycles_per_frame && !exit_requested_) {
         stop_slice_ = false;
-        const uint32_t ran = cpu.run_slice(max_cycles_per_frame - executed, &stop_slice_);
+        const uint32_t rem = max_cycles_per_frame - executed;
+        // Check if another Ready thread is waiting so a tight spin-loop cannot starve lower-priority threads forever.
+        bool other_ready = false;
+        for (size_t i = 0u; i < kMaxThreads; ++i) {
+            if (i != current_thread_idx_ && threads_[i].status == ThreadStatus::Ready) {
+                other_ready = true;
+                break;
+            }
+        }
+        const uint32_t slice_cap = (other_ready && rem > kAntiStarveQuantum) ? kAntiStarveQuantum : rem;
+        const uint32_t ran = cpu.run_slice(slice_cap, &stop_slice_);
         executed += ran;
         total_cycles_ += ran;
 
@@ -770,6 +781,14 @@ bool PspHleKernel::run_frame(core::PspMemory& mem,
             std::snprintf(msg, sizeof(msg), "Guest CPU halted at PC=0x%08X instr=0x%08X", halt_pc_, halt_instr_);
             log_line(msg);
             break;
+        }
+
+        if (!yield_requested_ && other_ready && ran >= kAntiStarveQuantum &&
+            threads_[current_thread_idx_].status == ThreadStatus::Running) {
+            // Yield rest of this VBlank frame so starved Ready threads (e.g. user_main / CRI ADX) can progress.
+            threads_[current_thread_idx_].status = ThreadStatus::WaitingDelay;
+            threads_[current_thread_idx_].wakeup_vblank = display_.vblank_count + 1u;
+            yield_requested_ = true;
         }
 
         if (yield_requested_) {
@@ -4940,15 +4959,121 @@ bool PspHleKernel::dispatch_nid(core::AllegrexState& st,
     }
 
     if (std::strcmp(lib, "sceLibFont") == 0) {
+        auto write_f32 = [&](uint32_t addr, float v) noexcept {
+            uint32_t bits = 0u;
+            std::memcpy(&bits, &v, 4u);
+            if (mem.is_valid_range(addr, 4u)) mem.write32(addr, bits);
+        };
+        auto write_font_style = [&](uint32_t base) noexcept {
+            if (base == 0u || !mem.is_valid_range(base, 0xA8u)) return;
+            for (uint32_t off = 0u; off < 0xA8u; off += 4u) mem.write32(base + off, 0u);
+            write_f32(base + 0x00u, 12.0f);   // fontH
+            write_f32(base + 0x04u, 12.0f);   // fontV
+            write_f32(base + 0x08u, 128.0f);  // fontHRes
+            write_f32(base + 0x0Cu, 128.0f);  // fontVRes
+            write_f32(base + 0x10u, 1.0f);    // fontWeight
+            mem.write16(base + 0x14u, 1u);    // fontFamily (sans-serif)
+            mem.write16(base + 0x16u, 1u);    // fontStyle (regular)
+            mem.write16(base + 0x18u, 0u);    // fontStyleSub
+            mem.write16(base + 0x1Au, 2u);    // fontLanguage (2 = Latin / 1 = Japanese)
+            mem.write16(base + 0x1Cu, 1u);    // fontRegion
+            mem.write16(base + 0x1Eu, 1u);    // fontCountry
+            write_guest_cstr(mem, base + 0x20u, "NewRodin", 64u);   // fontName
+            write_guest_cstr(mem, base + 0x60u, "ltn0.pgf", 64u);   // fontFileName
+        };
+        auto write_font_info = [&](uint32_t base) noexcept {
+            if (base == 0u || !mem.is_valid_range(base, 0x108u)) return;
+            for (uint32_t off = 0u; off < 0x108u; off += 4u) mem.write32(base + off, 0u);
+            // Fixed-point 26.6 metrics (+0x00..+0x27)
+            mem.write32(base + 0x00u, 16u << 6);  // maxGlyphWidthI
+            mem.write32(base + 0x04u, 16u << 6);  // maxGlyphHeightI
+            mem.write32(base + 0x08u, 14u << 6);  // maxGlyphAscenderI
+            mem.write32(base + 0x0Cu, 2u << 6);   // maxGlyphDescenderI
+            mem.write32(base + 0x10u, 0u);        // maxGlyphLeftXI
+            mem.write32(base + 0x14u, 14u << 6);  // maxGlyphBaseYI
+            mem.write32(base + 0x18u, 8u << 6);   // minGlyphCenterXI
+            mem.write32(base + 0x1Cu, 14u << 6);  // maxGlyphTopYI
+            mem.write32(base + 0x20u, 16u << 6);  // maxGlyphAdvanceXI
+            mem.write32(base + 0x24u, 16u << 6);  // maxGlyphAdvanceYI
+            // Float metrics (+0x28..+0x4F)
+            write_f32(base + 0x28u, 16.0f);
+            write_f32(base + 0x2Cu, 16.0f);
+            write_f32(base + 0x30u, 14.0f);
+            write_f32(base + 0x34u, 2.0f);
+            write_f32(base + 0x38u, 0.0f);
+            write_f32(base + 0x3Cu, 14.0f);
+            write_f32(base + 0x40u, 8.0f);
+            write_f32(base + 0x44u, 14.0f);
+            write_f32(base + 0x48u, 16.0f);
+            write_f32(base + 0x4Cu, 16.0f);
+            mem.write16(base + 0x50u, 16u);       // maxGlyphWidth
+            mem.write16(base + 0x52u, 16u);       // maxGlyphHeight
+            mem.write32(base + 0x54u, 256u);      // numChars
+            mem.write32(base + 0x58u, 0u);        // numSubChars
+            write_font_style(base + 0x5Cu);       // embedded FontStyle (0xA8 bytes)
+            mem.write8(base + 0x104u, 4u);        // BPP
+        };
         switch (nid) {
-            case 0x67F17ED7u:  // sceFontNewLib
-            case 0xA834319Du:  // sceFontOpen
-            case 0xBB8E7FE6u:  // sceFontOpenUserMemory
-            case 0x0DA7535Eu:  // sceFontOpenUserFile
+            case 0x67F17ED7u:  // sceFontNewLib(params, errOut)
+                if (a1 != 0u && mem.is_valid_range(a1, 4u)) mem.write32(a1, 0u);
                 st.set_reg(2u, static_cast<uint32_t>(next_uid_++));
                 return true;
-            case 0x27F6E642u:  // sceFontGetNumFontList
+            case 0xA834319Du:  // sceFontOpen(lib, index, mode, errOut)
+            case 0xBB8E7FE6u:  // sceFontOpenUserMemory(lib, addr, size, errOut)
+            case 0x02D7F94Bu:  // sceFontOpenUserFile(lib, file, mode, errOut)
+                if (a3 != 0u && mem.is_valid_range(a3, 4u)) mem.write32(a3, 0u);
+                st.set_reg(2u, static_cast<uint32_t>(next_uid_++));
+                return true;
+            case 0x27F6E642u:  // sceFontGetNumFontList(lib, errOut)
+                if (a1 != 0u && mem.is_valid_range(a1, 4u)) mem.write32(a1, 0u);
                 st.set_reg(2u, 1u);
+                return true;
+            case 0xBC75D85Bu:  // sceFontGetFontList(lib, styles, num)
+                if (a1 != 0u && a2 > 0u) {
+                    write_font_style(a1);
+                }
+                st.set_reg(2u, 0u);
+                return true;
+            case 0x099EF33Cu:  // sceFontFindOptimumFont(lib, style, errOut)
+            case 0x3AEA8CB6u:  // sceFontFindFont(lib, style, errOut)
+                if (a2 != 0u && mem.is_valid_range(a2, 4u)) mem.write32(a2, 0u);
+                st.set_reg(2u, 0u);  // Index 0
+                return true;
+            case 0x0DA7535Eu:  // sceFontGetFontInfo(font, FontInfo* info)
+                write_font_info(a1);
+                st.set_reg(2u, 0u);
+                return true;
+            case 0x5333322Du:  // sceFontGetFontInfoByIndexNumber(lib, FontInfo* info, index)
+                write_font_info(a1);
+                st.set_reg(2u, 0u);
+                return true;
+            case 0xDCC80C2Fu:  // sceFontGetCharInfo(font, charCode, CharInfo* info)
+                if (a2 != 0u && mem.is_valid_range(a2, 0x3Cu)) {
+                    for (uint32_t off = 0u; off < 0x3Cu; off += 4u) mem.write32(a2 + off, 0u);
+                    mem.write32(a2 + 0x00u, 10u);        // bitmapWidth
+                    mem.write32(a2 + 0x04u, 12u);        // bitmapHeight
+                    mem.write32(a2 + 0x08u, 1u);         // bitmapLeft
+                    mem.write32(a2 + 0x0Cu, 11u);        // bitmapTop
+                    mem.write32(a2 + 0x10u, 10u << 6);   // sfp26Width
+                    mem.write32(a2 + 0x14u, 12u << 6);   // sfp26Height
+                    mem.write32(a2 + 0x18u, 11u << 6);   // sfp26Ascender
+                    mem.write32(a2 + 0x1Cu, 2u << 6);    // sfp26Descender
+                    mem.write32(a2 + 0x20u, 1u << 6);    // sfp26BearingHX
+                    mem.write32(a2 + 0x24u, 11u << 6);   // sfp26BearingHY
+                    mem.write32(a2 + 0x30u, 12u << 6);   // sfp26AdvanceH
+                    mem.write32(a2 + 0x34u, 14u << 6);   // sfp26AdvanceV
+                }
+                st.set_reg(2u, 0u);
+                return true;
+            case 0x2F67356Au:  // sceFontCalcMemorySize
+                st.set_reg(2u, 0x40000u);
+                return true;
+            case 0x472694CDu:  // sceFontPointToPixelH
+            case 0x3C4B7E82u:  // sceFontPointToPixelV
+            case 0x74B21701u:  // sceFontPixelToPointH
+            case 0xF8F0752Eu:  // sceFontPixelToPointV
+                st.fpr[0] = st.fpr[12];  // Pass float arg through ($f12 -> $f0)
+                st.set_reg(2u, 0u);
                 return true;
             default:
                 st.set_reg(2u, 0u);

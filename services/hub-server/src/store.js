@@ -127,9 +127,9 @@ const DEFAULT_COMPAT = [
     discId: 'ULES00789',
     title: 'Dragon Ball Z: Shin Budokai 2',
     region: 'EUR',
-    status: 'Boots',
-    fps: 'Booting',
-    notes: '0 unresolved NIDs, 0 bus faults. Investigating CRI Wave Out thread pacing.',
+    status: 'In-Game',
+    fps: '30–60 FPS (HD 4X)',
+    notes: '0 unresolved NIDs, 0 bus faults. Fixed CRI Wave Out spin starvation via anti-starvation scheduler quantum.',
     multiplayer: '2P Ad-Hoc Versus',
     updatedAt: '2026-12-06',
   },
@@ -166,6 +166,17 @@ const DEFAULT_COMPAT = [
 ];
 
 const DEFAULT_RELEASES = [
+  {
+    version: 'v0.9.6-ps5',
+    date: '2026-12-06',
+    firmware: 'PS5 FW 13.60 (ShadowMountPlus / etaHEN / kstuff-ng)',
+    format: 'PPSA99201.ffpfsc',
+    highlights: [
+      'GE & PS5 RDNA2 Performance Pass: 1.63x faster rasterization on God of War: Ghost of Sparta (6.39 -> 3.92 ms/f), +17% on Mortal Kombat: Unchained, single batched parallel GPU texture cache flush',
+      'Retail Compatibility 12/16 Rendering (16/16 0 unresolved NIDs): Dragon Ball Z: Shin Budokai 2 promoted to In-Game via anti-starvation scheduler quantum + sceLibFont layout fixes',
+      'Live PS5 Ad-Hoc Multiplayer Proven over Playit.gg Free UDP (play.p5psp.dpdns.org:46999): full sceNetAdhocMatching handshake + 8,817 bidirectional in-game packets in Naruto Shippuden',
+    ],
+  },
   {
     version: 'v0.9.5-ps5',
     date: '2026-12-06',
@@ -218,13 +229,17 @@ export class HubStore {
       if (!fs.existsSync(this.stateFile)) return;
       const raw = JSON.parse(fs.readFileSync(this.stateFile, 'utf8'));
       if (Array.isArray(raw.compat) && raw.compat.length > 0) {
+        const COMPAT_RANK = { Broken: 0, Boots: 1, 'In-Game': 2, Playable: 3 };
         const merged = raw.compat.filter((g) => g && g.discId !== 'P5BREW');
         const byId = new Map(merged.map((g) => [String(g.discId || '').toUpperCase(), g]));
         for (const def of DEFAULT_COMPAT) {
           const key = def.discId.toUpperCase();
-          if (!byId.has(key)) {
+          const cur = byId.get(key);
+          if (!cur) {
             merged.push({ ...def });
             byId.set(key, def);
+          } else if ((COMPAT_RANK[def.status] ?? 0) > (COMPAT_RANK[cur.status] ?? 0)) {
+            Object.assign(cur, def);
           }
         }
         this.compat = merged;

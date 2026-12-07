@@ -814,6 +814,11 @@ void PspGe::resolve_hd_slot_to_vram(core::PspMemory& mem, uint32_t slot) noexcep
     const uint32_t bpp = (fmt == 3u) ? 4u : 2u;
     uint32_t* const hd_src = hd_ctx_->color[slot];
 
+    uint32_t hx_lut[kScreenWidth];
+    for (uint32_t x = 0u; x < kScreenWidth; ++x) {
+        hx_lut[x] = std::min<uint32_t>(hd_w_ - 1u, static_cast<uint32_t>(hd_x_edge(static_cast<int32_t>(x))));
+    }
+
     for (uint32_t y = 0u; y < kScreenHeight; ++y) {
         const uint32_t hy = std::min<uint32_t>(hd_h_ - 1u, static_cast<uint32_t>(hd_y_edge(static_cast<int32_t>(y))));
         const uint32_t row_off = fb_off + y * stride * bpp;
@@ -826,14 +831,12 @@ void PspGe::resolve_hd_slot_to_vram(core::PspMemory& mem, uint32_t slot) noexcep
         uint8_t* const dst_row = vram + row_off;
         if (fmt == 3u) {
             for (uint32_t x = 0u; x < kScreenWidth; ++x) {
-                const uint32_t hx = std::min<uint32_t>(hd_w_ - 1u, static_cast<uint32_t>(hd_x_edge(static_cast<int32_t>(x))));
-                const uint32_t c = src_row[hx];
+                const uint32_t c = src_row[hx_lut[x]];
                 std::memcpy(dst_row + x * 4u, &c, 4u);
             }
         } else {
             for (uint32_t x = 0u; x < kScreenWidth; ++x) {
-                const uint32_t hx = std::min<uint32_t>(hd_w_ - 1u, static_cast<uint32_t>(hd_x_edge(static_cast<int32_t>(x))));
-                const uint16_t c16 = static_cast<uint16_t>(abgr8_to_psp_pixel(src_row[hx], fmt));
+                const uint16_t c16 = static_cast<uint16_t>(abgr8_to_psp_pixel(src_row[hx_lut[x]], fmt));
                 std::memcpy(dst_row + x * 2u, &c16, 2u);
             }
         }
@@ -1889,7 +1892,7 @@ void PspGe::rasterize_triangle(core::PspMemory& mem,
     const bool clamp_v = (tex_wrap_ & 0x100u) != 0u;
     const int32_t tw_max = static_cast<int32_t>(tw - 1u);
     const int32_t th_max = static_cast<int32_t>(th - 1u);
-    const uint32_t bpp_bits = (tex_fmt == 4u) ? 4u : 8u;
+    const uint32_t bpp_bits = (tex_fmt == 4u) ? 4u : ((tex_fmt == 5u) ? 8u : ((tex_fmt == 3u) ? 32u : 16u));
     const uint32_t row_bytes = std::max(1u, (bufw * bpp_bits) >> 3);
     const uint32_t tiles_per_row = std::max(1u, row_bytes >> 4);
     const uint32_t max_tex_needed = swizzled
@@ -1897,6 +1900,11 @@ void PspGe::rasterize_triangle(core::PspMemory& mem,
         : (th * row_bytes);
     const bool fast_clut = use_tex && (tex_ptr != nullptr) && (tex_fmt == 4u || tex_fmt == 5u) &&
                            (tw <= bufw) && (max_tex_needed <= tex_limit);
+    const bool fast_direct = use_tex && (tex_ptr != nullptr) && (tex_fmt <= 3u) &&
+                             (tw <= bufw) && (max_tex_needed <= tex_limit);
+    const bool fast_tex_replace = ((tex_func_ & 7u) == 3u) && ((tex_func_ & 0x100u) != 0u);
+    const bool fast_tex_mod_white = ((tex_func_ & 7u) == 0u) && ((tex_func_ & 0x100u) != 0u) &&
+                                    flat_col && (const_abgr == 0xFFFFFFFFu);
     const uint32_t c_shift = (clut_format_ >> 2) & 0x1Fu;
     const uint32_t c_mask = (clut_format_ >> 8) & 0xFFu;
     const uint32_t c_start = ((clut_format_ >> 16) & 0x1Fu) << 4;
@@ -1976,10 +1984,36 @@ void PspGe::rasterize_triangle(core::PspMemory& mem,
                         const uint32_t idx = (tex_fmt == 4u) ? ((ux & 1u) ? (raw_b >> 4) : (raw_b & 0xFu)) : raw_b;
                         const uint32_t ci = (((idx >> c_shift) & c_mask) + c_start) & c_wrap;
                         tex_abgr = clut_rgba_[ci];
+                    } else if (fast_direct) {
+                        int32_t tx = static_cast<int32_t>(u_tex);
+                        if (u_tex < static_cast<float>(tx)) --tx;
+                        int32_t ty = static_cast<int32_t>(v_tex);
+                        if (v_tex < static_cast<float>(ty)) --ty;
+                        if (clamp_u) { if (tx < 0) tx = 0; else if (tx > tw_max) tx = tw_max; }
+                        else { tx &= tw_max; }
+                        if (clamp_v) { if (ty < 0) ty = 0; else if (ty > th_max) ty = th_max; }
+                        else { ty &= th_max; }
+                        const uint32_t ux = static_cast<uint32_t>(tx);
+                        const uint32_t uy = static_cast<uint32_t>(ty);
+                        const uint32_t bx = (tex_fmt == 3u) ? (ux << 2) : (ux << 1);
+                        const uint32_t byte_off = swizzled
+                            ? ((((uy >> 3) * tiles_per_row + (bx >> 4)) << 7) + ((uy & 7u) << 4) + (bx & 15u))
+                            : (uy * row_bytes + bx);
+                        if (tex_fmt == 3u) {
+                            std::memcpy(&tex_abgr, tex_ptr + byte_off, 4u);
+                        } else {
+                            uint16_t raw16 = 0u;
+                            std::memcpy(&raw16, tex_ptr + byte_off, 2u);
+                            tex_abgr = psp_pixel_to_abgr8(raw16, tex_fmt);
+                        }
                     } else {
                         tex_abgr = sample_texture(mem, tex_ptr, tex_limit, u_tex, v_tex);
                     }
-                    frag_abgr = combine_tex_func(tex_abgr, vert_abgr, tex_func_, tex_env_color_);
+                    if (fast_tex_replace || fast_tex_mod_white) {
+                        frag_abgr = tex_abgr;
+                    } else {
+                        frag_abgr = combine_tex_func(tex_abgr, vert_abgr, tex_func_, tex_env_color_);
+                    }
                 }
 
                 if (fast_fb) {
@@ -2020,6 +2054,15 @@ void PspGe::rasterize_triangle(core::PspMemory& mem,
                                 const uint16_t packed = static_cast<uint16_t>(abgr8_to_psp_pixel(frag_abgr, fmt));
                                 std::memcpy(fb_row + static_cast<uint32_t>(x) * 2u, &packed, 2u);
                             }
+                        } else if (std_blend && fmt == 3u) {
+                            uint32_t d32 = 0u;
+                            std::memcpy(&d32, fb_row + static_cast<uint32_t>(x) * 4u, 4u);
+                            const uint32_t inv_a = 255u - sa;
+                            const uint32_t rr = mul255(frag_abgr & 0xFFu, sa) + mul255(d32 & 0xFFu, inv_a);
+                            const uint32_t rg = mul255((frag_abgr >> 8) & 0xFFu, sa) + mul255((d32 >> 8) & 0xFFu, inv_a);
+                            const uint32_t rb = mul255((frag_abgr >> 16) & 0xFFu, sa) + mul255((d32 >> 16) & 0xFFu, inv_a);
+                            const uint32_t out32 = (d32 & 0xFF000000u) | (rb << 16) | (rg << 8) | rr;
+                            std::memcpy(fb_row + static_cast<uint32_t>(x) * 4u, &out32, 4u);
                         } else if (std_blend && fmt == 1u) {
                             uint16_t d16 = 0u;
                             std::memcpy(&d16, fb_row + static_cast<uint32_t>(x) * 2u, 2u);
@@ -3233,8 +3276,9 @@ uint32_t PspGe::execute_list(core::PspMemory& mem,
     last_finish_arg_ = 0u;
     signal_count_ = 0u;
 
+    const uint32_t stall_masked = stall_addr & 0x1FFFFFFCu;
     while (!done && count < kMaxCommands) {
-        if (stall_addr != 0u && pc == (stall_addr & ~3u)) {
+        if (stall_addr != 0u && (pc & 0x1FFFFFFCu) == stall_masked) {
             break;
         }
         if (!mem.is_valid_range(pc, 4u)) {

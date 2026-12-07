@@ -2278,3 +2278,176 @@ P5_TEST(hle_retail_compat_nids_and_rtc_safety) {
     P5_EXPECT_EQ(hle->unresolved_nid_count(), 0u);
     P5_EXPECT_EQ(mem.bus_fault_count(), 0u);
 }
+
+P5_TEST(hle_libfont_metrics_and_style_layout) {
+    using p5psp::core::LoadedElfInfo;
+    PspMemory mem;
+    AllegrexCpu cpu(mem);
+    auto hle = std::make_unique<PspHleKernel>();
+
+    constexpr uint32_t kEntry = 0x08804000u;
+    constexpr uint32_t kNidBase = 0x08808000u;
+    constexpr uint32_t kStubBase = 0x08808400u;
+    mem.write32(kEntry, 0x03E00008u);  // jr $ra
+    mem.write32(kEntry + 4u, 0u);
+
+    const uint32_t nids[] = {
+        0x67F17ED7u,  // 0: sceFontNewLib
+        0x27F6E642u,  // 1: sceFontGetNumFontList
+        0xBC75D85Bu,  // 2: sceFontGetFontList
+        0xA834319Du,  // 3: sceFontOpen
+        0x0DA7535Eu,  // 4: sceFontGetFontInfo
+        0xDCC80C2Fu,  // 5: sceFontGetCharInfo
+        0x472694CDu,  // 6: sceFontPointToPixelH
+    };
+    for (uint32_t i = 0u; i < 7u; ++i) {
+        mem.write32(kNidBase + i * 4u, nids[i]);
+    }
+
+    LoadedElfInfo elf{};
+    elf.status = ElfLoadStatus::Ok;
+    elf.entry_pc = kEntry;
+    elf.load_base = kEntry;
+    elf.image_end = 0x08809000u;
+    elf.library_count = 1u;
+    std::snprintf(elf.libraries[0].name, sizeof(elf.libraries[0].name), "sceLibFont");
+    elf.libraries[0].nid_table_addr = kNidBase;
+    elf.libraries[0].func_table_addr = kStubBase;
+    elf.libraries[0].func_count = 7u;
+
+    P5_EXPECT_TRUE(hle->start_program(mem, cpu, elf));
+    auto sc_at = [&](uint32_t idx) noexcept -> uint32_t {
+        return (mem.read32(kStubBase + idx * 8u + 4u) >> 6) & 0xFFFFFu;
+    };
+    auto& st = cpu.state();
+
+    constexpr uint32_t kErrOut = 0x08900000u;
+    constexpr uint32_t kStyleBuf = 0x08900100u;
+    constexpr uint32_t kFontInfo = 0x08900300u;
+    constexpr uint32_t kCharInfo = 0x08900500u;
+
+    // sceFontNewLib -> valid positive handle, err=0
+    st.set_reg(4u, 0x08900040u);
+    st.set_reg(5u, kErrOut);
+    PspHleKernel::syscall_trampoline(st, mem, sc_at(0u), hle.get());
+    const uint32_t lib_h = st.reg(2u);
+    P5_EXPECT_TRUE(static_cast<int32_t>(lib_h) > 0);
+    P5_EXPECT_EQ(mem.read32(kErrOut), 0u);
+
+    // sceFontGetNumFontList -> 1
+    st.set_reg(4u, lib_h);
+    st.set_reg(5u, kErrOut);
+    PspHleKernel::syscall_trampoline(st, mem, sc_at(1u), hle.get());
+    P5_EXPECT_EQ(st.reg(2u), 1u);
+
+    // sceFontGetFontList -> 0, fontName at +0x20, fontFileName at +0x60
+    st.set_reg(4u, lib_h);
+    st.set_reg(5u, kStyleBuf);
+    st.set_reg(6u, 1u);
+    PspHleKernel::syscall_trampoline(st, mem, sc_at(2u), hle.get());
+    P5_EXPECT_EQ(st.reg(2u), 0u);
+    P5_EXPECT_EQ(mem.read8(kStyleBuf + 0x20u), static_cast<uint8_t>('N'));  // "NewRodin"
+    P5_EXPECT_EQ(mem.read8(kStyleBuf + 0x60u), static_cast<uint8_t>('l'));  // "ltn0.pgf"
+
+    // sceFontOpen -> valid handle
+    st.set_reg(4u, lib_h);
+    st.set_reg(5u, 0u);
+    st.set_reg(6u, 0u);
+    st.set_reg(7u, kErrOut);
+    PspHleKernel::syscall_trampoline(st, mem, sc_at(3u), hle.get());
+    const uint32_t font_h = st.reg(2u);
+    P5_EXPECT_TRUE(static_cast<int32_t>(font_h) > 0);
+
+    // sceFontGetFontInfo -> returns 0 (not a UID!) and populates metrics + numChars
+    st.set_reg(4u, font_h);
+    st.set_reg(5u, kFontInfo);
+    PspHleKernel::syscall_trampoline(st, mem, sc_at(4u), hle.get());
+    P5_EXPECT_EQ(st.reg(2u), 0u);
+    P5_EXPECT_EQ(mem.read16(kFontInfo + 0x50u), 16u);
+    P5_EXPECT_EQ(mem.read32(kFontInfo + 0x54u), 256u);
+    P5_EXPECT_EQ(mem.read8(kFontInfo + 0x104u), 4u);
+
+    // sceFontGetCharInfo -> returns 0 and populates bitmapWidth/Height/Advance
+    st.set_reg(4u, font_h);
+    st.set_reg(5u, static_cast<uint32_t>('A'));
+    st.set_reg(6u, kCharInfo);
+    PspHleKernel::syscall_trampoline(st, mem, sc_at(5u), hle.get());
+    P5_EXPECT_EQ(st.reg(2u), 0u);
+    P5_EXPECT_EQ(mem.read32(kCharInfo + 0x00u), 10u);
+    P5_EXPECT_EQ(mem.read32(kCharInfo + 0x30u), 12u << 6);
+
+    // sceFontPointToPixelH -> passes $f12 through to $f0
+    st.fpr[12] = std::bit_cast<uint32_t>(14.5f);
+    PspHleKernel::syscall_trampoline(st, mem, sc_at(6u), hle.get());
+    P5_EXPECT_EQ(st.reg(2u), 0u);
+    P5_EXPECT_EQ(st.fpr[0], std::bit_cast<uint32_t>(14.5f));
+    P5_EXPECT_EQ(mem.bus_fault_count(), 0u);
+}
+
+P5_TEST(hle_scheduler_anti_starvation_preempts_spinning_high_prio) {
+    using p5psp::core::LoadedElfInfo;
+    PspMemory mem;
+    AllegrexCpu cpu(mem);
+    auto hle = std::make_unique<PspHleKernel>();
+
+    constexpr uint32_t kEntry = 0x08804000u;
+    constexpr uint32_t kSpinEntry = 0x08804200u;
+    constexpr uint32_t kNameAddr = 0x08804300u;
+    constexpr uint32_t kFlagAddr = 0x08900000u;
+    constexpr uint32_t kNidBase = 0x08808000u;
+    constexpr uint32_t kStubBase = 0x08808400u;
+
+    // Import sceKernelCreateThread (0x446D8DE6) and sceKernelStartThread (0xF475845D)
+    mem.write32(kNidBase + 0u, 0x446D8DE6u);
+    mem.write32(kNidBase + 4u, 0xF475845Du);
+    mem.write32(kNameAddr, 0x4E495053u);  // "SPIN"
+    mem.write8(kNameAddr + 4u, 0u);
+
+    auto jal_to = [](uint32_t va) -> uint32_t { return 0x0C000000u | ((va >> 2) & 0x03FFFFFFu); };
+
+    // High-priority spinner thread at kSpinEntry: infinite tight loop (never yields!)
+    mem.write32(kSpinEntry + 0u, 0x1000FFFFu);  // beq $zero, $zero, -1
+    mem.write32(kSpinEntry + 4u, 0x00000000u);  // nop
+
+    // Main thread (prio 32): creates & starts high-prio (16) spinner thread,
+    // then writes 0xCAFE1234 to kFlagAddr and loops forever.
+    // Without anti-starvation, main thread would never reach the store after StartThread!
+    uint32_t pc = kEntry;
+    auto emit = [&](uint32_t w) { mem.write32(pc, w); pc += 4u; };
+    emit(0x3C040880u);                  // lui   $a0, 0x0880
+    emit(0x34844300u);                  // ori   $a0, $a0, 0x4300 (kNameAddr)
+    emit(0x3C050880u);                  // lui   $a1, 0x0880
+    emit(0x34A54200u);                  // ori   $a1, $a1, 0x4200 (kSpinEntry)
+    emit(0x24060010u);                  // addiu $a2, $zero, 16   (prio=16, higher than main=32!)
+    emit(0x24071000u);                  // addiu $a3, $zero, 4096 (stackSize)
+    emit(0x00004025u);                  // move  $t0, $zero       (attr)
+    emit(jal_to(kStubBase + 0u));       // jal   sceKernelCreateThread
+    emit(0x00004825u);                  // move  $t1, $zero       (opt)
+    emit(0x00402025u);                  // move  $a0, $v0         (tid)
+    emit(0x00002825u);                  // move  $a1, $zero
+    emit(jal_to(kStubBase + 8u));       // jal   sceKernelStartThread
+    emit(0x00003025u);                  // move  $a2, $zero
+    // After StartThread preempts into spinner, anti-starvation must resume main thread here!
+    emit(0x3C080890u);                  // lui   $t0, 0x0890 (kFlagAddr)
+    emit(0x3C09CAFEu);                  // lui   $t1, 0xCAFE
+    emit(0x35291234u);                  // ori   $t1, $t1, 0x1234
+    emit(0xAD090000u);                  // sw    $t1, 0($t0)
+    emit(0x1000FFFFu);                  // beq   $zero, $zero, -1
+    emit(0x00000000u);                  // nop
+
+    LoadedElfInfo elf{};
+    elf.status = ElfLoadStatus::Ok;
+    elf.entry_pc = kEntry;
+    elf.load_base = kEntry;
+    elf.image_end = 0x08809000u;
+    elf.library_count = 1u;
+    std::snprintf(elf.libraries[0].name, sizeof(elf.libraries[0].name), "ThreadManForUser");
+    elf.libraries[0].nid_table_addr = kNidBase;
+    elf.libraries[0].func_table_addr = kStubBase;
+    elf.libraries[0].func_count = 2u;
+
+    P5_EXPECT_TRUE(hle->start_program(mem, cpu, elf));
+    P5_EXPECT_TRUE(hle->run_frame(mem, cpu));
+    P5_EXPECT_EQ(mem.read32(kFlagAddr), 0xCAFE1234u);
+    P5_EXPECT_EQ(mem.bus_fault_count(), 0u);
+}
